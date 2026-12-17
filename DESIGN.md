@@ -4,7 +4,7 @@
 
 **Theme:** follows the system appearance, light or dark, and switches live. There is no default of our own and no in-app theme setting.
 
-monirust should look like it shipped with macOS. Every colour, font and control comes from AppKit's semantic APIs, so the app inherits the system accent colour, light and dark mode, Increase Contrast and Reduce Transparency without code of its own. The table carries the interface: compact rows, alternating backgrounds, figures in monospaced digits aligned right, the app's own icon at the start of each group. There is no brand colour inside the window; the purple of the app icon stays in the Dock. Nothing moves unless the data does, and rows change in place rather than animating.
+monirust should look like it shipped with macOS. Every colour, font and control comes from AppKit's semantic APIs, so the app inherits the system accent colour, light and dark mode, Increase Contrast and Reduce Transparency without code of its own. The table carries the interface: compact rows, alternating backgrounds, figures in monospaced digits aligned right, the app's own icon at the start of each group. There is no brand colour inside the window; the orange of the app icon stays in the Dock. Nothing moves unless the data does, and rows change in place rather than animating.
 
 The second rule is cost. monirust exists to show what other apps spend, so it must spend close to nothing itself: no custom drawing, no animation, no work while the window cannot be seen.
 

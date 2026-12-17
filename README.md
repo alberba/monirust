@@ -1,69 +1,68 @@
 <div align="center">
 
-<img src="assets/icon.svg" width="96" height="96" alt="monirust icon">
+<img src="assets/banner.svg" alt="monirust: 600 processes, 36 rows. See what every app really costs." width="100%">
 
-# monirust
-
-**The activity monitor that shows what each app really costs.**
-
-One row per application, with the CPU and memory of all its processes added up.<br>
-Native, written in Rust, and lighter than the tool it replaces.
+<br><br>
 
 [![Checks](https://github.com/alberba/monirust/actions/workflows/ci.yml/badge.svg)](https://github.com/alberba/monirust/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform: macOS 11+](https://img.shields.io/badge/platform-macOS%2011%2B-lightgrey.svg)
 ![Built with Rust](https://img.shields.io/badge/built%20with-Rust-orange.svg)
 
+### Your Mac runs 600 processes. You only care about 30 apps.
+
+**monirust** is the activity monitor that adds it all up:<br>
+one row per app, with the CPU and memory of every helper it spawns.
+
+[**Get it**](#install) · [How it groups](#how-processes-are-grouped) · [Why it is light](#light-by-design)
+
+<br>
+
+<img src="assets/screenshots/window.png" alt="The monirust window: one row per application with its total CPU and memory" width="820">
+
 </div>
 
----
+## Stop adding up helper processes
 
-## The problem
+Activity Monitor shows your browser as forty separate rows scattered through a
+list of six hundred. To know what it costs, you find each one and do the sum
+yourself. A process that should not be there hides in the noise.
 
-Open Activity Monitor with a browser running and you get this:
+monirust does the sum for you, and puts the strangers on rows of their own.
 
-```text
-Google Chrome Helper (Renderer)      0.3    228.6 MB
-Google Chrome Helper (Renderer)      0.0    217.2 MB
-Google Chrome                        1.1    421.1 MB
-Google Chrome Helper (GPU)           0.3    219.4 MB
-Google Chrome Helper (Renderer)      0.0    188.3 MB
-…30 more rows, scattered across a list of 600
-```
+<table>
+<tr>
+<td align="center" width="25%"><h3>600 → 36</h3>processes folded into rows you recognise</td>
+<td align="center" width="25%"><h3>~40 MB</h3>of memory, a quarter of Activity Monitor's</td>
+<td align="center" width="25%"><h3>0 %</h3>CPU while the window is out of sight</td>
+<td align="center" width="25%"><h3>No root</h3>no installer, no background service</td>
+</tr>
+</table>
 
-How much memory is the browser using? You would have to find every row and add
-them up. And a process that does not belong hides easily among hundreds.
+## Everything you expect, nothing you have to learn
 
-monirust answers the question directly:
+<table>
+<tr>
+<td width="50%"><img src="assets/screenshots/expanded.png" alt="A group expanded to show each of its processes"></td>
+<td width="50%"><img src="assets/screenshots/quit.png" alt="The confirmation shown before quitting a process"></td>
+</tr>
+<tr>
+<td valign="top"><b>Open any app to see inside.</b><br>Every helper, renderer and background service it owns, each with its own figures and PID.</td>
+<td valign="top"><b>Quit one process, or the whole app.</b><br>A polite Quit or an immediate Force Quit, always after a confirmation.</td>
+</tr>
+</table>
 
-```text
-  Name                    % CPU      Memory   Processes
-› Docker Desktop            5.9     4.56 GB           2
-› Google Chrome             2.2     3.32 GB          35
-› Slack                     0.0     2.39 GB          15
-› macOS                     9.8     2.21 GB         401
-› Spotify                   0.3    304.2 MB           9
-```
-
-<sub>Illustrative output.</sub>
-
-On the Mac where it was built, about **600 processes become 36 rows**.
-
-## Features
-
-- **One row per app.** Icon, total % CPU, total memory and process count.
-  Expand a row to see every process and its PID.
-- **Looks like it belongs.** A real AppKit window with system colours, light
-  and dark mode, and the layout you already know from Activity Monitor.
-- **Sort and search.** Click any column header; press ⌘F to filter by name or
-  PID.
-- **System summary.** CPU split, memory used, cached files and swap below the
-  table.
-- **Quit or force quit** a single process or a whole app, after a confirmation.
-- **Honest memory figures.** It reports the physical footprint, the same
-  number as Activity Monitor's Memory column, so adding helpers up does not
-  count shared memory twice.
-- **No root, no installer, no background service.**
+- **It looks like it shipped with your Mac.** A real AppKit window: system
+  colours, light and dark mode, the layout you know from Activity Monitor.
+- **The true total.** Memory is the physical footprint, the same figure as
+  Activity Monitor's Memory column, so helpers that share memory are not
+  counted twice.
+- **Find the culprit in a second.** Click a column to sort; press ⌘F to filter
+  by name or PID.
+- **Spot what does not belong.** Anything that is not part of an app or of
+  macOS gets a row of its own, named after its executable.
+- **The whole machine at a glance.** CPU split, memory used, cached files and
+  swap sit below the table.
 
 ## Light by design
 
@@ -71,14 +70,12 @@ A monitor should not show up in its own list.
 
 | | monirust | Activity Monitor |
 | --- | --- | --- |
-| Memory | 35–43 MB | 164 MB |
-| CPU, window visible | 1.4–1.9 % of one core | 2.6 % (in the background) |
-| CPU, window hidden | ~0 %, no sampling at all | — |
+| Memory | **35–43 MB** | 164 MB |
+| CPU, window visible | **1.4–1.9 %** of one core | 2.6 % (in the background) |
+| CPU, window hidden | **~0 %**, no sampling at all | — |
 
 <sub>Measured once on an Apple Silicon Mac with about 600 processes. Your
 numbers will differ.</sub>
-
-How it gets there:
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
   web view, no GUI toolkit, no threads of its own.

@@ -1,4 +1,18 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#9333ea"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">M</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2b33"/>
+      <stop offset="1" stop-color="#101014"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#ffb84d"/>
+      <stop offset="1" stop-color="#ff5a36"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
+  <!-- An expanded group: disclosure chevron, the app's total, its processes. -->
+  <path d="M92 146 L124 178 L156 146" fill="none" stroke="#ffb84d" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="196" y="130" width="224" height="60" rx="30" fill="url(#bar)"/>
+  <rect x="196" y="234" width="168" height="44" rx="22" fill="#ffffff" fill-opacity="0.42"/>
+  <rect x="196" y="322" width="112" height="44" rx="22" fill="#ffffff" fill-opacity="0.24"/>
 </svg>
