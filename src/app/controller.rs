@@ -1,0 +1,982 @@
+//! The one object AppKit talks to: application, window, toolbar and outline
+//! delegate, outline data source, and target of the menu actions.
+//!
+//! Refreshing works in three steps that keep the table's own state (selection,
+//! expanded rows, scroll position) intact:
+//! 1. [`Monitor::refresh`] takes a sample;
+//! 2. [`Controller::sync_rows`] turns the old row order into the new one with
+//!    removals, moves and insertions;
+//! 3. [`Controller::update_cells`] rewrites the text of rows that are loaded
+//!    and whose displayed figures changed.
+//!
+//! Nothing is sampled while the window is not visible.
+
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
+use std::fmt::Write;
+
+use libc::pid_t;
+use monirust::diff::{Differ, Op};
+use monirust::format::{Cpu, MISSING, Memory};
+use monirust::group::Kind;
+use monirust::monitor::{Filter, GroupId, Monitor, Sort};
+use monirust::sys::Identity;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
+use objc2_app_kit::{
+    NSApplication, NSApplicationDelegate, NSColor, NSControlTextEditingDelegate, NSImage, NSMenu,
+    NSMenuItem, NSMenuItemValidation, NSOutlineView, NSOutlineViewDataSource,
+    NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem, NSTableCellView, NSTableColumn,
+    NSTableRowView, NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate,
+    NSToolbar, NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemValidation, NSView, NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSIndexSet, NSInteger, NSLocale, NSNotification, NSNumber,
+    NSObjectNSDelayedPerforming, NSRunLoop, NSRunLoopCommonModes, NSSize, NSSortDescriptor,
+    NSString, NSTimer, ns_string,
+};
+
+use super::cells::Col;
+use super::quit;
+use super::rows::Row;
+use super::window::{self, Ui};
+
+/// Seconds between samples while the window is visible.
+const INTERVAL: f64 = 2.0;
+
+/// What a loaded row currently displays, so unchanged rows are skipped.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Shown {
+    /// For process rows; a new process under the same pid needs every
+    /// column rewritten, not only the figures.
+    identity: Option<Identity>,
+    cpu: Option<Cpu>,
+    memory: Option<Memory>,
+    count: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum IconKey {
+    Group(GroupId),
+    /// One shared icon for command-line programs.
+    Executable,
+}
+
+pub struct State {
+    pub monitor: Monitor,
+    sort: Sort,
+    filter: Filter,
+    /// Groups as the outline currently shows them, in order.
+    root: Vec<GroupId>,
+    /// Processes as the outline currently shows them, for each group whose
+    /// children it has asked for.
+    children: HashMap<GroupId, Vec<pid_t>>,
+    items: HashMap<Row, Retained<NSNumber>>,
+    shown: HashMap<Row, Shown>,
+    icons: HashMap<IconKey, Retained<NSImage>>,
+    /// Groups the search expanded, to collapse again when it changes.
+    auto_expanded: Vec<GroupId>,
+    decimal: char,
+    summary_text: [String; 3],
+    // Buffers reused on every refresh.
+    text: String,
+    next_groups: Vec<GroupId>,
+    next_members: Vec<pid_t>,
+    loaded: Vec<GroupId>,
+    group_ops: Vec<Op<GroupId>>,
+    member_ops: Vec<Op<pid_t>>,
+    group_differ: Differ<GroupId>,
+    member_differ: Differ<pid_t>,
+    rows: Vec<(NSInteger, Row)>,
+}
+
+impl State {
+    fn new() -> Self {
+        let decimal = NSLocale::currentLocale()
+            .decimalSeparator()
+            .to_string()
+            .chars()
+            .next()
+            .unwrap_or('.');
+        State {
+            monitor: Monitor::new(),
+            sort: Sort::default(),
+            filter: Filter::default(),
+            root: Vec::new(),
+            children: HashMap::new(),
+            items: HashMap::new(),
+            shown: HashMap::new(),
+            icons: HashMap::new(),
+            auto_expanded: Vec::new(),
+            decimal,
+            summary_text: Default::default(),
+            text: String::new(),
+            next_groups: Vec::new(),
+            next_members: Vec::new(),
+            loaded: Vec::new(),
+            group_ops: Vec::new(),
+            member_ops: Vec::new(),
+            group_differ: Differ::default(),
+            member_differ: Differ::default(),
+            rows: Vec::new(),
+        }
+    }
+
+    fn item(&mut self, row: Row) -> Retained<NSNumber> {
+        self.items
+            .entry(row)
+            .or_insert_with(|| row.new_item())
+            .clone()
+    }
+
+    fn exists(&self, row: Row) -> bool {
+        match row {
+            Row::Group(id) => self.monitor.group(id).is_some(),
+            Row::Process(pid) => self.monitor.process(pid).is_some(),
+        }
+    }
+
+    fn shown(&self, row: Row) -> Shown {
+        match row {
+            Row::Group(id) => match self.monitor.group(id) {
+                Some(group) => Shown {
+                    identity: None,
+                    cpu: group.readable_cpu().map(Cpu::new),
+                    memory: group.readable_memory().map(Memory::new),
+                    count: group.members.len(),
+                },
+                None => Shown::default(),
+            },
+            Row::Process(pid) => match self.monitor.process(pid) {
+                Some(process) => Shown {
+                    identity: Some(process.identity),
+                    cpu: process.cpu.map(Cpu::new),
+                    memory: process.memory.map(Memory::new),
+                    count: 0,
+                },
+                None => Shown::default(),
+            },
+        }
+    }
+
+    /// Writes the text of `col` for `row` into `self.text`; returns whether
+    /// it is the placeholder for an undisclosed figure.
+    fn write_text(&mut self, row: Row, col: Col) -> bool {
+        self.text.clear();
+        let shown = self.shown(row);
+        let decimal = self.decimal;
+        let out = &mut self.text;
+        match col {
+            Col::Name => match row {
+                Row::Group(id) => {
+                    if let Some(group) = self.monitor.group(id) {
+                        out.push_str(&group.name);
+                    }
+                }
+                Row::Process(pid) => {
+                    if let Some(process) = self.monitor.process(pid) {
+                        out.push_str(&process.name);
+                    }
+                }
+            },
+            Col::Cpu => match shown.cpu {
+                Some(cpu) => cpu.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::Memory => match shown.memory {
+                Some(memory) => memory.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::Count => {
+                if let Row::Group(_) = row {
+                    let _ = write!(out, "{}", shown.count);
+                }
+            }
+            Col::Pid => {
+                if let Row::Process(pid) = row {
+                    let _ = write!(out, "{pid}");
+                }
+            }
+        }
+        false
+    }
+
+    fn icon(&mut self, row: Row) -> Option<Retained<NSImage>> {
+        let Row::Group(id) = row else {
+            return None;
+        };
+        let group = self.monitor.group(id)?;
+        let key = match group.kind() {
+            Kind::Other => IconKey::Executable,
+            Kind::App | Kind::System => IconKey::Group(id),
+        };
+        if let Some(icon) = self.icons.get(&key) {
+            return Some(icon.clone());
+        }
+        let icon = match (group.kind(), group.key.bundle()) {
+            (Kind::App, Some(bundle)) => {
+                NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(bundle))
+            }
+            (Kind::System, _) => NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                ns_string!("apple.logo"),
+                Some(ns_string!("macOS")),
+            )?,
+            _ => NSWorkspace::sharedWorkspace().iconForFile(ns_string!("/bin/sh")),
+        };
+        icon.setSize(NSSize::new(16.0, 16.0));
+        self.icons.insert(key, icon.clone());
+        Some(icon)
+    }
+
+    /// Drops cached objects of rows that no longer exist.
+    fn prune(&mut self) {
+        let monitor = &self.monitor;
+        let exists = |row: &Row| match *row {
+            Row::Group(id) => monitor.group(id).is_some(),
+            Row::Process(pid) => monitor.process(pid).is_some(),
+        };
+        self.items.retain(|row, _| exists(row));
+        self.shown.retain(|row, _| exists(row));
+        self.icons.retain(|key, _| match *key {
+            IconKey::Group(id) => monitor.group(id).is_some(),
+            IconKey::Executable => true,
+        });
+    }
+}
+
+pub struct Ivars {
+    state: RefCell<State>,
+    ui: OnceCell<Ui>,
+    search: OnceCell<Retained<NSSearchField>>,
+    timer: RefCell<Option<Retained<NSTimer>>>,
+    /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
+    /// steps and rewritten rows in the last refresh.
+    samples: Cell<u64>,
+    steps: Cell<usize>,
+    rewritten: Cell<usize>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and `Controller`
+    // does not implement Drop.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    pub struct Controller;
+
+    /// Actions, reached through the responder chain or as explicit targets.
+    impl Controller {
+        #[unsafe(method(tick:))]
+        fn tick(&self, _sender: Option<&AnyObject>) {
+            self.refresh();
+        }
+
+        #[unsafe(method(search:))]
+        fn search(&self, sender: Option<&AnyObject>) {
+            let Some(field) = sender.and_then(|sender| sender.downcast_ref::<NSSearchField>())
+            else {
+                return;
+            };
+            let text = field.stringValue().to_string();
+            self.ivars().state.borrow_mut().filter = Filter::new(&text);
+            autoreleasepool(|_| {
+                self.sync_rows();
+                self.expand_search_matches();
+                self.update_cells();
+            });
+        }
+
+        #[unsafe(method(focusSearch:))]
+        fn focus_search(&self, _sender: Option<&AnyObject>) {
+            if let (Some(ui), Some(search)) = (self.ivars().ui.get(), self.ivars().search.get()) {
+                ui.window.makeFirstResponder(Some(search));
+            }
+        }
+
+        #[unsafe(method(quitProcess:))]
+        fn quit_process(&self, _sender: Option<&AnyObject>) {
+            quit::confirm(self);
+        }
+
+        #[unsafe(method(showQuitFailure:))]
+        fn show_quit_failure(&self, message: &NSString) {
+            quit::show_failure(self, message);
+        }
+    }
+
+    unsafe impl NSObjectProtocol for Controller {}
+
+    unsafe impl NSApplicationDelegate for Controller {
+        #[unsafe(method(applicationDidFinishLaunching:))]
+        fn did_finish_launching(&self, _notification: &NSNotification) {
+            let mtm = self.mtm();
+            let ui = window::build(self, mtm);
+            let _ = self.ivars().ui.set(ui);
+            // Fill the table before the window first appears.
+            self.refresh();
+            let ui = self.ui();
+            ui.window.makeKeyAndOrderFront(None);
+            self.start_timer();
+            NSApplication::sharedApplication(mtm).activate();
+        }
+
+        #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
+        fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
+            true
+        }
+
+        #[unsafe(method(applicationSupportsSecureRestorableState:))]
+        fn supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
+            true
+        }
+    }
+
+    unsafe impl NSWindowDelegate for Controller {
+        #[unsafe(method(windowDidChangeOcclusionState:))]
+        fn occlusion_changed(&self, _notification: &NSNotification) {
+            let visible = self
+                .ui()
+                .window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible);
+            if visible {
+                if self.ivars().timer.borrow().is_none() {
+                    // Catch up at once, then resume the regular pace.
+                    self.refresh();
+                    self.start_timer();
+                }
+            } else {
+                self.stop_timer();
+            }
+        }
+    }
+
+    unsafe impl NSTableViewDataSource for Controller {}
+
+    unsafe impl NSOutlineViewDataSource for Controller {
+        #[unsafe(method(outlineView:numberOfChildrenOfItem:))]
+        fn number_of_children(
+            &self,
+            _outline: &NSOutlineView,
+            item: Option<&AnyObject>,
+        ) -> NSInteger {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            let count = match item.and_then(Row::from_item) {
+                None => state.root.len(),
+                Some(Row::Group(id)) => {
+                    // The outline asks when it loads a group's children; from
+                    // then on refreshes keep this list in step with it.
+                    if !state.children.contains_key(&id) {
+                        let mut members = Vec::new();
+                        state
+                            .monitor
+                            .visible_members(id, state.sort, &state.filter, &mut members);
+                        state.children.insert(id, members);
+                    }
+                    state.children[&id].len()
+                }
+                Some(Row::Process(_)) => 0,
+            };
+            count as NSInteger
+        }
+
+        #[unsafe(method_id(outlineView:child:ofItem:))]
+        fn child(
+            &self,
+            _outline: &NSOutlineView,
+            index: NSInteger,
+            item: Option<&AnyObject>,
+        ) -> Retained<NSNumber> {
+            let mut state = self.ivars().state.borrow_mut();
+            let index = index as usize;
+            let row = match item.and_then(Row::from_item) {
+                None => state.root.get(index).map(|&id| Row::Group(id)),
+                Some(Row::Group(id)) => state
+                    .children
+                    .get(&id)
+                    .and_then(|members| members.get(index))
+                    .map(|&pid| Row::Process(pid)),
+                Some(Row::Process(_)) => None,
+            };
+            // Only reached if the outline and the lists disagree, which
+            // `sync_rows` prevents; a placeholder beats a crash.
+            state.item(row.unwrap_or(Row::Process(0)))
+        }
+
+        #[unsafe(method(outlineView:isItemExpandable:))]
+        fn is_expandable(&self, _outline: &NSOutlineView, item: &AnyObject) -> bool {
+            matches!(Row::from_item(item), Some(Row::Group(_)))
+        }
+
+        #[unsafe(method(outlineView:sortDescriptorsDidChange:))]
+        fn sort_changed(&self, outline: &NSOutlineView, _old: &NSArray<NSSortDescriptor>) {
+            let Some(descriptor) = outline.sortDescriptors().firstObject() else {
+                return;
+            };
+            let Some(col) = descriptor.key().and_then(|key| Col::from_identifier(&key)) else {
+                return;
+            };
+            self.ivars().state.borrow_mut().sort = Sort {
+                column: col.sort_column(),
+                ascending: descriptor.ascending(),
+            };
+            autoreleasepool(|_| {
+                self.sync_rows();
+                self.update_cells();
+            });
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for Controller {}
+
+    unsafe impl NSTableViewDelegate for Controller {}
+
+    unsafe impl NSOutlineViewDelegate for Controller {
+        #[unsafe(method_id(outlineView:viewForTableColumn:item:))]
+        fn view_for(
+            &self,
+            outline: &NSOutlineView,
+            column: Option<&NSTableColumn>,
+            item: &AnyObject,
+        ) -> Option<Retained<NSView>> {
+            self.cell_view(outline, column, item)
+        }
+    }
+
+    unsafe impl NSToolbarDelegate for Controller {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn toolbar_item(
+            &self,
+            _toolbar: &NSToolbar,
+            identifier: &NSString,
+            _will_insert: bool,
+        ) -> Option<Retained<NSToolbarItem>> {
+            let mtm = self.mtm();
+            if identifier.isEqualToString(ns_string!("quit")) {
+                let item =
+                    NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+                item.setLabel(ns_string!("Quit"));
+                item.setPaletteLabel(ns_string!("Quit Process"));
+                item.setToolTip(Some(ns_string!("Quit the selected process or app")));
+                item.setImage(
+                    NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                        ns_string!("xmark.octagon"),
+                        Some(ns_string!("Quit Process")),
+                    )
+                    .as_deref(),
+                );
+                item.setBordered(true);
+                // SAFETY: `quitProcess:` takes a sender, as actions do.
+                unsafe {
+                    item.setTarget(Some(self));
+                    item.setAction(Some(sel!(quitProcess:)));
+                }
+                Some(item)
+            } else if identifier.isEqualToString(ns_string!("search")) {
+                let item = NSSearchToolbarItem::initWithItemIdentifier(
+                    NSSearchToolbarItem::alloc(mtm),
+                    identifier,
+                );
+                item.setPreferredWidthForSearchField(180.0);
+                let field = item.searchField();
+                field.setPlaceholderString(Some(ns_string!("Search")));
+                // SAFETY: `search:` takes the field as its sender.
+                unsafe {
+                    field.setTarget(Some(self));
+                    field.setAction(Some(sel!(search:)));
+                }
+                let _ = self.ivars().search.set(field);
+                Some(Retained::into_super(item))
+            } else {
+                None
+            }
+        }
+
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            toolbar_items()
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            toolbar_items()
+        }
+    }
+
+    unsafe impl NSMenuItemValidation for Controller {
+        #[unsafe(method(validateMenuItem:))]
+        fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            item.action() != Some(sel!(quitProcess:)) || quit::can_quit(self)
+        }
+    }
+
+    unsafe impl NSToolbarItemValidation for Controller {
+        #[unsafe(method(validateToolbarItem:))]
+        fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
+            item.action() != Some(sel!(quitProcess:)) || quit::can_quit(self)
+        }
+    }
+);
+
+impl Controller {
+    pub fn new(mtm: MainThreadMarker) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Ivars {
+            state: RefCell::new(State::new()),
+            ui: OnceCell::new(),
+            search: OnceCell::new(),
+            timer: RefCell::new(None),
+            samples: Cell::new(0),
+            steps: Cell::new(0),
+            rewritten: Cell::new(0),
+        });
+        // SAFETY: NSObject's `init` has this signature.
+        unsafe { msg_send![super(this), init] }
+    }
+
+    pub fn ui(&self) -> &Ui {
+        self.ivars().ui.get().expect("window is built at launch")
+    }
+
+    pub fn state(&self) -> std::cell::Ref<'_, State> {
+        self.ivars().state.borrow()
+    }
+
+    /// The right-click menu of the table.
+    pub fn context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
+        let menu = NSMenu::new(mtm);
+        // SAFETY: `quitProcess:` takes a sender, as actions do.
+        let item = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Quit Process…"),
+                Some(sel!(quitProcess:)),
+                ns_string!(""),
+            )
+        };
+        // SAFETY: the controller outlives the menu.
+        unsafe { item.setTarget(Some(self)) };
+        menu.addItem(&item);
+        menu
+    }
+
+    /// Samples and brings the window up to date.
+    pub fn refresh(&self) {
+        autoreleasepool(|_| {
+            let started = std::time::Instant::now();
+            self.ivars().steps.set(0);
+            self.ivars().rewritten.set(0);
+            self.ivars().state.borrow_mut().monitor.refresh();
+            let sampled = started.elapsed();
+            self.sync_rows();
+            self.update_cells();
+            self.update_summary();
+            self.ivars().state.borrow_mut().prune();
+            let samples = self.ivars().samples.get() + 1;
+            self.ivars().samples.set(samples);
+            if std::env::var_os("MONIRUST_DEBUG").is_some() {
+                let state = self.state();
+                eprintln!(
+                    "sample {samples}: {} processes, {} groups, {} row steps, {} rows rewritten, \
+                     sampled in {sampled:?}, total {:?}",
+                    state.monitor.process_count(),
+                    state.monitor.group_count(),
+                    self.ivars().steps.get(),
+                    self.ivars().rewritten.get(),
+                    started.elapsed()
+                );
+            }
+        });
+    }
+
+    /// Refreshes again shortly, e.g. after quitting a process.
+    pub fn refresh_soon(&self) {
+        // SAFETY: `tick:` takes one object argument.
+        unsafe { self.performSelector_withObject_afterDelay(sel!(tick:), None, 0.5) };
+    }
+
+    fn start_timer(&self) {
+        let mut timer = self.ivars().timer.borrow_mut();
+        if timer.is_some() {
+            return;
+        }
+        // SAFETY: `tick:` takes the timer as its only argument.
+        let new = unsafe {
+            NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                INTERVAL,
+                self,
+                sel!(tick:),
+                None,
+                true,
+            )
+        };
+        // Lets macOS batch our wake-ups with others to save energy.
+        new.setTolerance(INTERVAL / 10.0);
+        // SAFETY: the common modes keep refreshing during scrolls and menus.
+        unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&new, NSRunLoopCommonModes) };
+        *timer = Some(new);
+    }
+
+    fn stop_timer(&self) {
+        if let Some(timer) = self.ivars().timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+    }
+
+    /// Brings the outline's rows in line with the monitor without reloading.
+    ///
+    /// Each step is applied to our copy of the row lists right before the
+    /// outline view applies it, so whenever the outline calls back into the
+    /// data source the two agree.
+    fn sync_rows(&self) {
+        let outline = &self.ui().outline;
+        let mut updating = false;
+
+        {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            state
+                .monitor
+                .visible_groups(state.sort, &state.filter, &mut state.next_groups);
+            state
+                .group_differ
+                .diff(&state.root, &state.next_groups, &mut state.group_ops);
+        }
+        let count = self.state().group_ops.len();
+        for index in 0..count {
+            let op = {
+                let mut guard = self.ivars().state.borrow_mut();
+                let state = &mut *guard;
+                let op = state.group_ops[index];
+                if let Op::Remove(at) = op {
+                    // The outline forgets the children of a removed row.
+                    let id = state.root[at];
+                    state.children.remove(&id);
+                }
+                op.apply(&mut state.root);
+                op
+            };
+            if !updating {
+                outline.beginUpdates();
+                updating = true;
+            }
+            apply(outline, op, None);
+            self.ivars().steps.set(self.ivars().steps.get() + 1);
+        }
+
+        // Children of the groups the outline has loaded, in two passes: all
+        // removals first, so a pid that moves to another group (a reused pid,
+        // or an `exec` that changes group) is never in two places at once.
+        {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            state.loaded.clear();
+            state.loaded.extend(state.children.keys().copied());
+        }
+        for removals_only in [true, false] {
+            let loaded = self.state().loaded.len();
+            for index in 0..loaded {
+                let (parent, count) = {
+                    let mut guard = self.ivars().state.borrow_mut();
+                    let state = &mut *guard;
+                    let id = state.loaded[index];
+                    let Some(shown) = state.children.get(&id) else {
+                        continue;
+                    };
+                    state.monitor.visible_members(
+                        id,
+                        state.sort,
+                        &state.filter,
+                        &mut state.next_members,
+                    );
+                    state
+                        .member_differ
+                        .diff(shown, &state.next_members, &mut state.member_ops);
+                    if removals_only {
+                        state.member_ops.retain(|op| matches!(op, Op::Remove(_)));
+                    }
+                    (state.item(Row::Group(id)), state.member_ops.len())
+                };
+                for step in 0..count {
+                    let op = {
+                        let mut guard = self.ivars().state.borrow_mut();
+                        let state = &mut *guard;
+                        let op = state.member_ops[step];
+                        let id = state.loaded[index];
+                        if let Some(shown) = state.children.get_mut(&id) {
+                            op.apply(shown);
+                        }
+                        op
+                    };
+                    if !updating {
+                        outline.beginUpdates();
+                        updating = true;
+                    }
+                    apply(outline, op, Some(&parent));
+                    self.ivars().steps.set(self.ivars().steps.get() + 1);
+                }
+            }
+        }
+
+        if updating {
+            outline.endUpdates();
+        }
+    }
+
+    /// Rewrites the cells of loaded rows whose displayed values changed.
+    fn update_cells(&self) {
+        let outline = &self.ui().outline;
+        let rows = RefCell::new(std::mem::take(&mut self.ivars().state.borrow_mut().rows));
+        rows.borrow_mut().clear();
+        let collect =
+            block2::StackBlock::new(|_view: std::ptr::NonNull<NSTableRowView>, row: NSInteger| {
+                if let Some(item) = outline.itemAtRow(row)
+                    && let Some(kind) = Row::from_item(&item)
+                {
+                    rows.borrow_mut().push((row, kind));
+                }
+            });
+        outline.enumerateAvailableRowViewsUsingBlock(&collect);
+        let rows = rows.into_inner();
+
+        let columns = Col::ALL.map(|col| outline.columnWithIdentifier(col.identifier()));
+        for &(index, row) in &rows {
+            let (before, now) = {
+                let state = self.state();
+                (state.shown.get(&row).copied(), state.shown(row))
+            };
+            if before == Some(now) {
+                continue;
+            }
+            // A different process under the same pid: rewrite every column.
+            let all = before.is_none_or(|before| before.identity != now.identity);
+            for (col, &column) in Col::ALL.iter().zip(&columns) {
+                if column < 0 || (!all && matches!(col, Col::Name | Col::Pid)) {
+                    continue;
+                }
+                let Some(cell) = outline
+                    .viewAtColumn_row_makeIfNecessary(column, index, false)
+                    .and_then(|view| view.downcast::<NSTableCellView>().ok())
+                else {
+                    continue;
+                };
+                fill(&cell, *col, row, &mut self.ivars().state.borrow_mut());
+            }
+            self.ivars().state.borrow_mut().shown.insert(row, now);
+            self.ivars().rewritten.set(self.ivars().rewritten.get() + 1);
+        }
+        self.ivars().state.borrow_mut().rows = rows;
+    }
+
+    fn update_summary(&self) {
+        let mut guard = self.ivars().state.borrow_mut();
+        let state = &mut *guard;
+        let summary = *state.monitor.summary();
+        let decimal = state.decimal;
+        let mut texts: [String; 3] = Default::default();
+        let percent = |out: &mut String, value: f32| {
+            let _ = write!(out, "{value:.2}");
+            if decimal != '.' {
+                *out = out.replace('.', &decimal.to_string());
+            }
+            out.push_str(" %");
+        };
+        let mut line = String::new();
+        for (index, value) in [summary.cpu_system, summary.cpu_user, summary.cpu_idle]
+            .into_iter()
+            .enumerate()
+        {
+            line.clear();
+            percent(&mut line, value);
+            if index > 0 {
+                texts[0].push('\n');
+            }
+            texts[0].push_str(&line);
+        }
+        let memory = summary.memory;
+        for (index, bytes) in [
+            memory.physical,
+            memory.used,
+            memory.cached,
+            memory.swap_used,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            if index > 0 {
+                texts[1].push('\n');
+            }
+            Memory::new(bytes).write(&mut texts[1], decimal);
+        }
+        let apps = state.monitor.app_count();
+        let _ = write!(texts[2], "{}\n{apps}", state.monitor.process_count());
+
+        let ui = self.ui();
+        for ((field, text), last) in ui.summary.iter().zip(texts).zip(&mut state.summary_text) {
+            if *last != text {
+                field.setStringValue(&NSString::from_str(&text));
+                *last = text;
+            }
+        }
+    }
+
+    /// While searching, opens the groups shown only for some of their
+    /// processes, so the matches are visible; closes them again after.
+    fn expand_search_matches(&self) {
+        let outline = &self.ui().outline;
+        let (collapse, expand) = {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            let previous = std::mem::take(&mut state.auto_expanded);
+            let collapse: Vec<_> = previous
+                .into_iter()
+                .filter(|id| state.root.contains(id))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .map(|id| state.item(Row::Group(id)))
+                .collect();
+            if !state.filter.is_empty() {
+                let filter = &state.filter;
+                let matches: Vec<GroupId> = state
+                    .root
+                    .iter()
+                    .copied()
+                    .filter(|&id| !state.monitor.group_name_matches(id, filter))
+                    .collect();
+                state.auto_expanded = matches;
+            }
+            let expand: Vec<_> = state
+                .auto_expanded
+                .clone()
+                .into_iter()
+                .map(|id| state.item(Row::Group(id)))
+                .collect();
+            (collapse, expand)
+        };
+        for item in collapse {
+            // SAFETY: the item is a row of this outline.
+            unsafe { outline.collapseItem(Some(&item)) };
+        }
+        for item in expand {
+            // SAFETY: as above.
+            unsafe { outline.expandItem(Some(&item)) };
+        }
+    }
+
+    fn cell_view(
+        &self,
+        outline: &NSOutlineView,
+        column: Option<&NSTableColumn>,
+        item: &AnyObject,
+    ) -> Option<Retained<NSView>> {
+        let column = column?;
+        let col = Col::from_identifier(&column.identifier())?;
+        let row = Row::from_item(item)?;
+        // SAFETY: the owner is only used for outlets of nib-based cells.
+        let reused = unsafe { outline.makeViewWithIdentifier_owner(col.identifier(), None) };
+        let cell = match reused.and_then(|view| view.downcast::<NSTableCellView>().ok()) {
+            Some(cell) => cell,
+            None => col.make_cell(column.width(), self.mtm()),
+        };
+        let mut state = self.ivars().state.borrow_mut();
+        fill(&cell, col, row, &mut state);
+        let shown = state.shown(row);
+        state.shown.insert(row, shown);
+        Some(Retained::into_super(cell))
+    }
+
+    /// The row a quit command applies to: the right-clicked row, else the
+    /// selected one.
+    pub fn target_row(&self) -> Option<Row> {
+        let outline = &self.ivars().ui.get()?.outline;
+        let clicked = outline.clickedRow();
+        let row = if clicked >= 0 {
+            clicked
+        } else {
+            outline.selectedRow()
+        };
+        if row < 0 {
+            return None;
+        }
+        let item = outline.itemAtRow(row)?;
+        let row = Row::from_item(&item)?;
+        self.state().exists(row).then_some(row)
+    }
+}
+
+fn toolbar_items() -> Retained<NSArray<NSString>> {
+    // SAFETY: reading an AppKit constant.
+    let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
+    NSArray::from_slice(&[ns_string!("quit"), space, ns_string!("search")])
+}
+
+fn apply<T>(outline: &NSOutlineView, op: Op<T>, parent: Option<&AnyObject>) {
+    let none = NSTableViewAnimationOptions::EffectNone;
+    // SAFETY: `parent` is a row of this outline (or nil for the root) and
+    // the indexes follow the lists the data source reports.
+    unsafe {
+        match op {
+            Op::Remove(index) => outline.removeItemsAtIndexes_inParent_withAnimation(
+                &NSIndexSet::indexSetWithIndex(index),
+                parent,
+                none,
+            ),
+            Op::Insert(index, _) => outline.insertItemsAtIndexes_inParent_withAnimation(
+                &NSIndexSet::indexSetWithIndex(index),
+                parent,
+                none,
+            ),
+            Op::Move { from, to } => outline.moveItemAtIndex_inParent_toIndex_inParent(
+                from as NSInteger,
+                parent,
+                to as NSInteger,
+                parent,
+            ),
+        }
+    }
+}
+
+/// Puts the content of `row` in a cell of column `col`.
+fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
+    let missing = state.write_text(row, col);
+    // SAFETY: reading the outlet set up in `Col::make_cell`.
+    if let Some(text) = unsafe { cell.textField() } {
+        text.setStringValue(&NSString::from_str(&state.text));
+        let color = if missing {
+            NSColor::secondaryLabelColor()
+        } else {
+            NSColor::labelColor()
+        };
+        text.setTextColor(Some(&color));
+    }
+    if col == Col::Name {
+        // SAFETY: reading the outlet set up in `Col::make_cell`.
+        if let Some(image) = unsafe { cell.imageView() } {
+            image.setImage(state.icon(row).as_deref());
+        }
+        let tip = match row {
+            Row::Group(id) => state.monitor.group(id).and_then(|group| {
+                (group.unreadable > 0).then(|| {
+                    format!(
+                        "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                        group.unreadable,
+                        group.members.len()
+                    )
+                })
+            }),
+            Row::Process(pid) => state
+                .monitor
+                .process(pid)
+                .and_then(|process| process.path.clone()),
+        };
+        cell.setToolTip(tip.map(|tip| NSString::from_str(&tip)).as_deref());
+    }
+}

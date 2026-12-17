@@ -1,0 +1,25 @@
+//! The native window, built on AppKit.
+
+mod cells;
+mod controller;
+mod menu;
+mod quit;
+mod rows;
+mod window;
+
+use objc2::runtime::ProtocolObject;
+use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+use objc2_foundation::MainThreadMarker;
+
+use controller::Controller;
+
+pub fn run() {
+    let mtm = MainThreadMarker::new().expect("AppKit must run on the main thread");
+    let app = NSApplication::sharedApplication(mtm);
+    // Gives a Dock icon and menu bar even when started outside a bundle.
+    app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    menu::install(&app, mtm);
+    let controller = Controller::new(mtm);
+    app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
+    app.run();
+}

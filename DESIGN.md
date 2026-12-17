@@ -1,0 +1,191 @@
+# monirust — Style reference
+
+> Activity Monitor, one row per app: the same quiet table, nothing added on top.
+
+**Theme:** follows the system appearance, light or dark, and switches live. There is no default of our own and no in-app theme setting.
+
+monirust should look like it shipped with macOS. Every colour, font and control comes from AppKit's semantic APIs, so the app inherits the system accent colour, light and dark mode, Increase Contrast and Reduce Transparency without code of its own. The table carries the interface: compact rows, alternating backgrounds, figures in monospaced digits aligned right, the app's own icon at the start of each group. There is no brand colour inside the window; the purple of the app icon stays in the Dock. Nothing moves unless the data does, and rows change in place rather than animating.
+
+The second rule is cost. monirust exists to show what other apps spend, so it must spend close to nothing itself: no custom drawing, no animation, no work while the window cannot be seen.
+
+## Tokens — Colours
+
+Only semantic `NSColor`s. They adapt to appearance, contrast settings and selection (white text on the accent-coloured selected row) on their own, so no pair below needs checking by hand.
+
+| Name | Value | Role |
+| --- | --- | --- |
+| Window background | `NSColor.windowBackgroundColor` | Behind the summary bar |
+| Table rows | `NSTableView` alternating row colours | Even and odd rows of the outline |
+| Separator | `NSBox` of type `.separator` | Line between table and summary bar |
+| Text | `NSColor.labelColor` | Names and figures |
+| Secondary text | `NSColor.secondaryLabelColor` | Summary labels, and "—" for figures macOS does not disclose |
+| Selection | System accent, drawn by `NSTableRowView` | Selected row |
+| Toolbar and title bar | Unified window toolbar | Title, subtitle, quit button, search |
+
+No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here.
+
+## Themes
+
+| | Light | Dark |
+| --- | --- | --- |
+| Source | System appearance | System appearance |
+| Switch | Live, no relaunch | Live, no relaunch |
+| Differences | None in code: every colour above resolves per appearance | Same |
+
+## Tokens — Typography
+
+- **Family:** the system font (SF Pro) everywhere; no bundled fonts.
+- **Figures:** `monospacedDigitSystemFont`, so columns of numbers line up digit by digit.
+
+| Role | Font | Weight | Size | Where |
+| --- | --- | --- | --- | --- |
+| Window title and subtitle | System (title bar) | System | System | "monirust" / "All Processes by App" |
+| Column header | System (header cell) | Regular | System | Name, % CPU, Memory, Processes, PID |
+| Row name | `systemFont` | Regular | `systemFontSize` (13 pt) | Group and process names |
+| Row figure | `monospacedDigitSystemFont` | Regular | 13 pt | % CPU, Memory, Processes, PID |
+| Summary label | `systemFont` | Regular | `smallSystemFontSize` (11 pt) | "System:", "Memory Used:"… |
+| Summary value | `monospacedDigitSystemFont` | Regular | 11 pt | The figures next to them |
+
+Bold is not used inside the table. Groups and processes are told apart by the disclosure triangle, the indentation and the icon.
+
+## Tokens — Spacing and shapes
+
+Points, on a 4-point rhythm where AppKit does not decide for us.
+
+| Token | Value | Use |
+| --- | --- | --- |
+| Row height | 20 | Every outline row (custom row size, close to Activity Monitor) |
+| Icon | 16 × 16 | Group icon in the name column |
+| Icon to text | 6 | Gap between icon and name |
+| Cell inset | 2 | Text inside numeric cells |
+| Summary bar height | 84 | Fits four lines of 11 pt text |
+| Summary padding | 12 vertical, 24 horizontal | Around the three panels |
+| Label to value | 12 | Inside each summary panel |
+| Search field | 180 preferred | Toolbar search item |
+
+Window: 760 × 560 at first launch, minimum 480 × 300; size and position are remembered (`frameAutosaveName`). Column widths and order are remembered too (`autosaveTableColumns`).
+
+| Column | Width | Alignment | First click sorts |
+| --- | --- | --- | --- |
+| Name | 280, min 120, absorbs window resizing | Left | A to Z |
+| % CPU | 64 | Right | Highest first |
+| Memory | 84 | Right | Highest first (default sort) |
+| Processes | 72 | Right | Highest first |
+| PID | 64 | Right | Highest first |
+
+Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none.
+
+## Components
+
+### Window and toolbar
+
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button, flexible space, the search field. Closing the window quits the app, so nothing keeps running in the background.
+
+### Process outline
+
+`NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column).
+
+- **Group row:** disclosure triangle, icon, name, summed % CPU, summed memory, process count. PID is blank.
+- **Process row:** indented under its group, no icon, name, its own % CPU, memory and PID. Process count is blank.
+- **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
+- **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort. Only the text of loaded rows whose rounded figures changed is rewritten.
+
+### Search
+
+`NSSearchToolbarItem`, placeholder "Search", filters as the user types. Matching is case-insensitive on group and process names; a number also matches that PID. A group whose own name matches shows all its processes; a group shown only for some of its processes shows just those, and is expanded while the search lasts. ⌘F focuses the field; Escape clears it.
+
+### Quit button and command
+
+SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group with at least one such process. The **macOS** group can never be quit as a whole: it contains `loginwindow`, and quitting it would log the user out.
+
+### Confirmation sheet
+
+`NSAlert` as a window sheet, warning style. Buttons, in order: **Quit** (default, Return), **Force Quit**, **Cancel** (Escape).
+
+- Title: `Quit “Safari” and its 12 processes?` or `Quit “node” (PID 4242)?`
+- Body: what Quit does (asks the app or process to close as it normally would), what Force Quit does (stops it at once, unsaved changes are lost), and how many processes belong to another user and will keep running.
+- If some processes refuse for lack of rights, a second sheet says how many and why.
+
+### Summary bar
+
+Three panels below the table, spread evenly, labels in secondary text on the left and figures aligned right:
+
+1. **CPU:** System, User, Idle, as percentages of the whole machine over the last interval.
+2. **Memory:** Physical Memory, Memory Used, Cached Files, Swap Used, computed as Activity Monitor does.
+3. **Counts:** Processes, Apps.
+
+### Menu bar
+
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
+
+## Do and don't
+
+### Do
+
+- Use semantic system colours and system fonts only; let AppKit handle appearance, contrast and selection.
+- Put figures in monospaced digits, aligned right, rounded to what is shown.
+- Show "—" when macOS does not disclose a figure; never show 0 for unknown.
+- Keep the user's place: selection, expanded groups and scroll position survive refreshes.
+- Name things as Activity Monitor does (% CPU, Memory, PID, Quit, Force Quit) so nothing needs learning.
+- Confirm before quitting anything, and say plainly what Force Quit loses.
+- Stop sampling whenever the window cannot be seen.
+
+### Don't
+
+- Add a brand colour, gradient, custom background or custom-drawn control to the window.
+- Animate row changes, add charts that redraw on every sample, or use any timer while hidden.
+- Bold or colour rows to signal state; the table stays uniform.
+- Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
+
+## Surfaces and elevation
+
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation sheet (system sheet). Only the sheet floats with a shadow, drawn by AppKit.
+
+## Iconography
+
+- **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
+- **Process rows:** no icon; indentation marks them.
+- **Toolbar:** SF Symbols only (`xmark.octagon`), rendered by the toolbar in the system style.
+- **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
+
+## Layout
+
+macOS only; no mobile layout. One window, two regions stacked: the outline fills the space below the toolbar and takes all resizing; the summary bar keeps its height at the bottom. The name column absorbs width changes; the numeric columns keep theirs.
+
+## Numbers
+
+| Value | Format | Example |
+| --- | --- | --- |
+| % CPU | One decimal; 100 is one full core, so busy apps exceed 100 | `12.3`, `245.0` |
+| Memory below 1 MB | Whole KB | `976 KB` |
+| Memory below 1 GB | One decimal, MB | `412.5 MB` |
+| Memory from 1 GB | Two decimals, GB | `3.62 GB` |
+| Summary percentages | Two decimals and ` %` | `16.84 %` |
+| Counts and PIDs | Integer, no grouping | `619`, `10392` |
+| Undisclosed | Em dash | `—` |
+
+Units are binary (1 GB = 1024 MB), as in Activity Monitor. The decimal separator follows the user's locale (`12,3` in Spain). All numeric columns are right-aligned.
+
+## Motion
+
+| Name | From | Duration | Curve | Use |
+| --- | --- | --- | --- | --- |
+| Row changes | Data refresh | None | — | Rows are moved, inserted and removed without animation |
+| Disclosure | User click | System | System | Expanding and collapsing groups |
+| Sheet | Quit command | System | System | Confirmation and error sheets |
+
+Everything that moves is drawn by AppKit, which already honours Reduce Motion. Keyboard focus uses the system focus ring.
+
+## Implementation map
+
+Where each part of this reference lives in the code:
+
+| Part | File |
+| --- | --- |
+| Window, toolbar layout, summary bar | `src/app/window.rs` |
+| Columns, cell views, row height, fonts | `src/app/cells.rs` |
+| Data source, refresh, search, sort, toolbar items | `src/app/controller.rs` |
+| Confirmation sheet and quitting | `src/app/quit.rs` |
+| Menu bar | `src/app/menu.rs` |
+| Number formats | `src/format.rs` |
+| App icon rendering | `examples/render_icon.rs`, `scripts/bundle.sh` |

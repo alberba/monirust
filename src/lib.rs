@@ -1,0 +1,11 @@
+//! Core of monirust: process sampling and grouping by application.
+//!
+//! Everything here is independent of the user interface: the window
+//! (`src/main.rs`) and the command line (`src/bin/monirust-cli.rs`) both
+//! build on it.
+
+pub mod diff;
+pub mod format;
+pub mod group;
+pub mod monitor;
+pub mod sys;
