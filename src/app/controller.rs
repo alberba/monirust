@@ -46,6 +46,8 @@ use super::window::{self, Ui};
 
 /// Seconds between samples while the window is visible.
 const INTERVAL: f64 = 2.0;
+/// Time between the baseline sample on becoming visible and the next one.
+const RESUME_DELAY: f64 = 0.2;
 
 /// What a loaded row currently displays, so unchanged rows are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -281,7 +283,10 @@ define_class!(
     impl Controller {
         #[unsafe(method(tick:))]
         fn tick(&self, _sender: Option<&AnyObject>) {
-            self.refresh();
+            // A delayed refresh may arrive after the window was hidden.
+            if self.ivars().timer.borrow().is_some() {
+                self.refresh();
+            }
         }
 
         #[unsafe(method(search:))]
@@ -354,8 +359,12 @@ define_class!(
                 .contains(NSWindowOcclusionState::Visible);
             if visible {
                 if self.ivars().timer.borrow().is_none() {
-                    // Catch up at once, then resume the regular pace.
+                    // Memory is current at once. CPU figures need two samples
+                    // a short time apart: the first would average the whole
+                    // time hidden, so it is only a baseline.
+                    self.ivars().state.borrow_mut().monitor.resume();
                     self.refresh();
+                    self.refresh_after(RESUME_DELAY);
                     self.start_timer();
                 }
             } else {
@@ -611,8 +620,12 @@ impl Controller {
 
     /// Refreshes again shortly, e.g. after quitting a process.
     pub fn refresh_soon(&self) {
+        self.refresh_after(0.5);
+    }
+
+    fn refresh_after(&self, seconds: f64) {
         // SAFETY: `tick:` takes one object argument.
-        unsafe { self.performSelector_withObject_afterDelay(sel!(tick:), None, 0.5) };
+        unsafe { self.performSelector_withObject_afterDelay(sel!(tick:), None, seconds) };
     }
 
     fn start_timer(&self) {

@@ -44,6 +44,8 @@ pub struct TrackedGroup {
     pub memory: u64,
     /// Members whose CPU and memory the kernel would not disclose.
     pub unreadable: usize,
+    /// Members with a CPU figure for the last interval.
+    measured: usize,
     lowest_pid: pid_t,
 }
 
@@ -56,9 +58,10 @@ impl TrackedGroup {
         self.unreadable < self.members.len()
     }
 
-    /// `None` when no member is readable.
+    /// `None` when no member has a CPU figure: none is readable, or the
+    /// sample was only a baseline (see [`Monitor::resume`]).
     pub fn readable_cpu(&self) -> Option<f32> {
-        self.any_readable().then_some(self.cpu)
+        (self.measured > 0).then_some(self.cpu)
     }
 
     /// `None` when no member is readable.
@@ -163,6 +166,8 @@ pub struct Monitor {
     fresh_state: Vec<Fresh>,
     cpu_ticks: Option<CpuTicks>,
     summary: Summary,
+    /// Set by [`Monitor::resume`]: the next sample is only a baseline.
+    resuming: bool,
 }
 
 impl Monitor {
@@ -174,9 +179,20 @@ impl Monitor {
         }
     }
 
+    /// Declares that sampling stopped for a while. The next [`refresh`] only
+    /// sets the baseline for CPU figures: existing processes show none
+    /// rather than their average over the whole pause, and the summary keeps
+    /// its last shares. Memory figures are current as usual.
+    ///
+    /// [`refresh`]: Monitor::refresh
+    pub fn resume(&mut self) {
+        self.resuming = true;
+    }
+
     /// Takes a new sample. CPU figures cover the time since the previous
     /// one; on the first, each process's average over its lifetime.
     pub fn refresh(&mut self) {
+        let baseline = std::mem::take(&mut self.resuming);
         self.generation += 1;
         let generation = self.generation;
         let now = sys::now_ns();
@@ -192,7 +208,7 @@ impl Monitor {
                 Some(process) if process.identity == identity => {
                     process.seen = generation;
                     if process.readable {
-                        update_usage(process, now, self.sampled_at);
+                        update_usage(process, now, self.sampled_at, baseline);
                     }
                     continue;
                 }
@@ -200,7 +216,7 @@ impl Monitor {
                 Some(_) => self.forget(pid),
                 None => {}
             }
-            self.discover(pid, identity, now);
+            self.discover(pid, identity, now, baseline);
         }
 
         let groups = &mut self.groups;
@@ -216,7 +232,7 @@ impl Monitor {
         let groups = &self.groups;
         self.by_key.retain(|_, id| groups.contains_key(id));
         self.add_up();
-        self.sample_system();
+        self.sample_system(baseline);
         self.sampled_at = now;
     }
 
@@ -227,7 +243,7 @@ impl Monitor {
     }
 
     /// Reads what does not change for a newly seen process.
-    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64) {
+    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64, baseline: bool) {
         let Some(info) = sys::short_info(pid) else {
             return;
         };
@@ -239,9 +255,12 @@ impl Monitor {
             .filter(|file| !file.is_empty())
             .map_or(info.name, str::to_owned);
         let usage = sys::usage(pid);
-        // A newcomer has no previous sample: average over its lifetime.
+        // A newcomer has no previous sample: average over its lifetime. Not
+        // in a baseline sample, where it would be the only figure in a group
+        // whose other members show none.
         let cpu = usage
             .as_ref()
+            .filter(|_| !baseline)
             .map(|usage| rate(usage.cpu_ns, now.saturating_sub(usage.start_ns)));
         self.fresh_state.push(Fresh {
             identity,
@@ -296,6 +315,7 @@ impl Monitor {
                             cpu: 0.0,
                             memory: 0,
                             unreadable: 0,
+                            measured: 0,
                             lowest_pid: 0,
                         },
                     );
@@ -329,13 +349,17 @@ impl Monitor {
             group.cpu = 0.0;
             group.memory = 0;
             group.unreadable = 0;
+            group.measured = 0;
             group.lowest_pid = pid_t::MAX;
         }
         for process in self.processes.values() {
             let Some(group) = self.groups.get_mut(&process.group) else {
                 continue;
             };
-            group.cpu += process.cpu.unwrap_or(0.0);
+            if let Some(cpu) = process.cpu {
+                group.cpu += cpu;
+                group.measured += 1;
+            }
             match process.memory {
                 Some(memory) => group.memory += memory,
                 None => group.unreadable += 1,
@@ -344,10 +368,15 @@ impl Monitor {
         }
     }
 
-    fn sample_system(&mut self) {
+    fn sample_system(&mut self, baseline: bool) {
         if let Some(ticks) = sys::cpu_ticks() {
             // Since boot on the first sample, since the previous one after.
             let before = self.cpu_ticks.unwrap_or_default();
+            if baseline && self.cpu_ticks.is_some() {
+                // The shares would average the whole pause.
+                self.cpu_ticks = Some(ticks);
+                return self.sample_memory();
+            }
             let user = ticks.user.wrapping_sub(before.user) + ticks.nice.wrapping_sub(before.nice);
             let system = ticks.system.wrapping_sub(before.system);
             let idle = ticks.idle.wrapping_sub(before.idle);
@@ -357,6 +386,10 @@ impl Monitor {
             self.summary.cpu_idle = idle as f32 / total * 100.0;
             self.cpu_ticks = Some(ticks);
         }
+        self.sample_memory();
+    }
+
+    fn sample_memory(&mut self) {
         if let Some(memory) = sys::memory_stats() {
             self.summary.memory = memory;
         }
@@ -435,12 +468,12 @@ impl Monitor {
     }
 }
 
-fn update_usage(process: &mut TrackedProcess, now: u64, sampled_at: u64) {
+fn update_usage(process: &mut TrackedProcess, now: u64, sampled_at: u64, baseline: bool) {
     match sys::usage(process.pid) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
             let spent = usage.cpu_ns.saturating_sub(process.cpu_ns);
-            process.cpu = Some(rate(spent, now.saturating_sub(since)));
+            process.cpu = (!baseline).then(|| rate(spent, now.saturating_sub(since)));
             process.cpu_ns = usage.cpu_ns;
             process.memory = Some(usage.footprint);
         }
@@ -548,6 +581,30 @@ mod tests {
         let members: usize = monitor.groups.values().map(|g| g.members.len()).sum();
         assert_eq!(members, monitor.process_count());
         assert!(monitor.summary().memory.physical > 0);
+    }
+
+    #[test]
+    fn first_sample_after_a_pause_only_sets_the_baseline() {
+        let mut monitor = Monitor::new();
+        monitor.refresh();
+        let pid = std::process::id() as pid_t;
+        let group = monitor.process(pid).unwrap().group;
+
+        monitor.resume();
+        monitor.refresh();
+        let me = monitor.process(pid).unwrap();
+        assert_eq!(me.cpu, None, "no average over the pause");
+        assert!(me.memory.is_some(), "memory is current");
+        assert_eq!(monitor.group(group).unwrap().readable_cpu(), None);
+        assert!(
+            monitor.groups.values().all(|g| g.readable_cpu().is_none()),
+            "no group shows a partial sum"
+        );
+
+        // The next sample measures from the baseline.
+        monitor.refresh();
+        assert!(monitor.process(pid).unwrap().cpu.is_some());
+        assert!(monitor.group(group).unwrap().readable_cpu().is_some());
     }
 
     #[test]
