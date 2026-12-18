@@ -181,9 +181,9 @@ Three sections of selectable label/value rows, plus an action row:
 
 1. **Identity and Origin:** process rows show name, PID, app, parent process, responsible process, user, executable path, arguments, start time and running time; group rows show name and bundle path.
 2. **Signature and Provenance:** who signed the executable (Apple, Developer ID or App Store with name and team, ad hoc, unsigned), bundle identifier and version. Group rows describe their `.app` bundle.
-3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory over the members the table shows, naming any members Hide Apple Apps hides. Figures are updated on every sample while the sheet is open, in the same format and semantic colours as the table.
+3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory over the members the table shows, naming any members the hide option leaves out (Hide Apple Apps, or Hide macOS Processes for the macOS group). Figures update on every sample while the sheet is open, in the same format and semantic colours as the table, in every view: while the sheet is open the sample fills the sheet's usage figures from the usage read the views already take, and reads `sys::threads` only for the sheet's process when the current view does not read thread counts.
 
-The action row has **Show in Finder**, **Search the Web**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape), in that order. **Search the Web** opens the default browser for the same name as View › Search the Web (the executable name of a process, the app name of a group) and leaves the sheet open; like the command, it is absent on the **macOS** group, which is no app to search for. On the main window the table keeps refreshing behind the sheet; nothing extra is read for processes whose sheet is not open. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
+The action row has **Show in Finder**, **Search the Web**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape), in that order. **Search the Web** opens the default browser for the same name as View › Search the Web (the executable name of a process, the app name of a group) and leaves the sheet open; like the command, it is absent on the **macOS** group, which is no app to search for. On the main window the table keeps refreshing behind the sheet; the usage fields come from the read every view already takes (only the open process's thread count is read on demand when the view does not show threads), so nothing extra is read for other processes. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
 
 ### What's New sheet
 
@@ -237,7 +237,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Decide whether an app is Apple's from its code signature, not from where it is installed.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop sampling whenever the window cannot be seen.
-- Read only the figures the visible view shows.
+- Read only the figures the visible view or an open information sheet shows.
 - Check GitHub for a newer release only at launch (at most once a day) or from Check for Updates…, and download only after Update is clicked.
 - Say plainly when an update fails, and leave the installed app untouched.
 - Use semantic system colours for graph series and its area; redraw a history graph once per sample, only while the window is visible.
@@ -248,7 +248,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 
 - Add a brand colour, gradient, custom background or custom-drawn control beyond the history graphs.
 - Animate row changes, redraw a graph while the window cannot be seen, or use any timer while hidden.
-- Sample figures no view shows, or read counters for one resource while another view is open.
+- Sample figures no view or open information sheet shows, or read counters for one resource while another view is open.
 - Bold or colour rows to signal state; the table stays uniform.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
 - Send any identifier of the user or machine, or make a request while the window is hidden beyond the single launch check.

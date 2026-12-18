@@ -1,9 +1,11 @@
 //! Information sheet for a process or a group row.
 //!
 //! The sheet is attached to the main window and updates its live figures on
-//! every sample while it is open. Anything macOS only discloses for the
-//! current user, and the extra reads (arguments, threads, parent and
-//! responsible process), are read only for the row whose sheet is open.
+//! every sample while it is open. While it is open the sample also reads the
+//! usage figures the sheet shows, even in a view that does not display them.
+//! Anything macOS only discloses for the current user, and the extra reads
+//! (arguments, parent and responsible process, start time), are read only for
+//! the row whose sheet is open.
 
 use std::cell::Cell;
 
@@ -11,7 +13,7 @@ use block2::RcBlock;
 use libc::pid_t;
 use monirust::format::{Cpu, MISSING, Memory};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId};
+use monirust::monitor::{Filter, GroupId, Needs};
 use monirust::sys::{self, Identity};
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, Message, sel};
@@ -131,6 +133,19 @@ fn next_id() -> u64 {
     })
 }
 
+/// Figures the sheet shows live that the current view might not read.
+/// These come from the usage read every view already takes. Thread counts are
+/// not requested here: `sys::threads` is read only for the sheet's process
+/// when the current view does not already read them.
+pub fn needs() -> Needs {
+    Needs {
+        cpu: true,
+        cpu_time: true,
+        memory: true,
+        ..Needs::NONE
+    }
+}
+
 /// Opens the sheet for the selected row, if there is one.
 pub fn open_selected(controller: &Controller) {
     let row = {
@@ -237,7 +252,9 @@ fn open(controller: &Controller, row: Row) {
     let id = sheet.id;
     let sheet_window = sheet.window.clone();
     controller.info_mut(|slot| *slot = Some(sheet));
-    update(controller);
+    // The current view may not read every figure the sheet shows; sample
+    // them now with the sheet's needs before showing its first values.
+    controller.refresh();
 
     let this = controller.retain();
     let handler = RcBlock::new(move |_response: NSModalResponse| {
@@ -390,10 +407,12 @@ fn live_value(
             match field {
                 LiveField::Cpu => format_cpu(process.and_then(|process| process.cpu)),
                 LiveField::CpuTime => process
-                    .and_then(|process| process.cpu_time_ns())
+                    .and_then(|process| process.cpu_time)
                     .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
                 LiveField::Memory => format_memory(process.and_then(|process| process.memory)),
-                LiveField::Threads => sys::thread_count(*pid)
+                LiveField::Threads => process
+                    .and_then(|process| process.threads)
+                    .or_else(|| sys::threads(*pid))
                     .map_or_else(|| MISSING.to_owned(), |count| count.to_string()),
                 LiveField::RunningTime => start_unix_ns
                     .and_then(|start| {
@@ -432,8 +451,8 @@ fn live_value(
                 LiveField::GroupMemory => {
                     format_memory(figures.and_then(|figures| figures.readable_memory()))
                 }
-                LiveField::GroupCpuTime => group
-                    .and_then(|group| group.cpu_time_ns(&state.monitor, state.hidden))
+                LiveField::GroupCpuTime => figures
+                    .and_then(|figures| figures.readable_cpu_time())
                     .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
                 _ => MISSING.to_owned(),
             }
@@ -1091,6 +1110,14 @@ fn system_font(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sheet_needs_cover_the_usage_fields_it_shows() {
+        let needs = needs();
+        assert!(needs.cpu && needs.cpu_time && needs.memory);
+        assert!(!needs.threads && !needs.compressed);
+        assert!(!needs.system_cpu && !needs.system_memory && !needs.system_threads);
+    }
 
     #[test]
     fn durations_are_compact_and_readable() {

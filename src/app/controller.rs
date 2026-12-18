@@ -20,7 +20,7 @@ use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
+use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort};
 use monirust::sys::{self, Identity};
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
@@ -1181,12 +1181,23 @@ impl Controller {
         }
     }
 
+    /// Figures to sample: the current view's, plus what an open information
+    /// sheet shows live so its figures stay current in every view.
+    fn refresh_needs(&self) -> Needs {
+        let needs = self.state().view().needs();
+        if self.ivars().info.borrow().is_some() {
+            needs.union(info::needs())
+        } else {
+            needs
+        }
+    }
+
     fn refresh_sample(&self, record_history: bool, keep_rates: bool) {
         autoreleasepool(|_| {
             let started = std::time::Instant::now();
             self.ivars().steps.set(0);
             self.ivars().rewritten.set(0);
-            let needs = self.state().view().needs();
+            let needs = self.refresh_needs();
             {
                 let mut state = self.ivars().state.borrow_mut();
                 if keep_rates {
