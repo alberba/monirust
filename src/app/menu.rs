@@ -82,6 +82,10 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     );
     app.setWindowsMenu(Some(&window));
 
+    let help = submenu(&bar, "Help", mtm);
+    add(&help, "What's New", sel!(whatsNew:), "", mtm);
+    app.setHelpMenu(Some(&help));
+
     app.setMainMenu(Some(&bar));
 }
 

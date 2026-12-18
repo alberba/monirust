@@ -145,6 +145,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
+| See what changed | Help › What's New |
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
 hides every app whose code is signed by Apple (Finder, Safari, Mail, Xcode…),
@@ -218,7 +219,9 @@ cargo test --locked
 scripts/bundle.sh
 ```
 
-The visual rules live in [DESIGN.md](DESIGN.md).
+The visual rules live in [DESIGN.md](DESIGN.md). User-facing release notes
+for each version live in [`release-notes/`](release-notes/README.md), where
+their writing rules are documented too.
 
 ## License
 

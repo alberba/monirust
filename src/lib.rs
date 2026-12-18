@@ -9,5 +9,6 @@ pub mod expansion;
 pub mod format;
 pub mod group;
 pub mod monitor;
+pub mod release_notes;
 pub mod signature;
 pub mod sys;
