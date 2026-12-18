@@ -2084,18 +2084,25 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
         if let Some(image) = unsafe { cell.imageView() } {
             image.setImage(state.icon(row).as_deref());
         }
+        let network = state.view().needs().network;
         let tip = match row {
-            Row::Group(id) => state
-                .monitor
-                .visible_group_figures(id, &state.filter, state.hidden)
-                .and_then(|figures| {
-                    (figures.unreadable > 0).then(|| {
-                        format!(
-                            "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                            figures.unreadable, figures.members
-                        )
-                    })
-                }),
+            Row::Group(id) => {
+                if network && !state.monitor.network_available() {
+                    Some("Per-process network figures are unavailable right now.".to_owned())
+                } else {
+                    state
+                        .monitor
+                        .visible_group_figures(id, &state.filter, state.hidden)
+                        .and_then(|figures| {
+                            (figures.unreadable > 0).then(|| {
+                                format!(
+                                    "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                                    figures.unreadable, figures.members
+                                )
+                            })
+                        })
+                }
+            }
             Row::Process(pid) => state.monitor.process(pid).and_then(|process| {
                 process
                     .abandoned_reason(sys::now_ns())

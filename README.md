@@ -437,9 +437,13 @@ carry. Rule 6 is where an unknown process stands out on its own row.
   Apple's private `NetworkStatistics.framework` (the one Activity Monitor and
   `nettop` use), loaded at runtime and never called unless every symbol it
   needs is present. If the framework or a symbol is missing, per-process
-  network columns show "—" and the machine totals remain. The Network view
-  makes no network connection itself, and its counters are read only while it
-  is shown and the window is visible.
+  network columns show "—" and the machine totals remain. Without root the
+  framework reports only your own processes' sockets, so processes owned by
+  other users (including many in the **macOS** group) show "—" in the
+  per-process Network columns and count as unreadable in their group's tooltip,
+  like the other usage columns; a process of yours with no connections shows
+  0. The Network view makes no network connection itself, and its counters are
+  read only while it is shown and the window is visible.
 - **Network totals have limits.** Whole-machine Data Sent and Data Received
   are the 64-bit interface counters since boot from the public
   `net.link.generic` MIB, excluding loopback, as Activity Monitor reports them.

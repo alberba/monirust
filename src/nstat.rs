@@ -28,9 +28,11 @@ const FRAMEWORK_PATH: &CStr =
     c"/System/Library/PrivateFrameworks/NetworkStatistics.framework/Versions/A/NetworkStatistics";
 const FRAMEWORK_FALLBACK_PATH: &CStr =
     c"/System/Library/PrivateFrameworks/NetworkStatistics.framework/NetworkStatistics";
-/// Longest a sample waits for the framework's update completion before
-/// giving up and tearing the manager down.
-const QUERY_TIMEOUT_NS: i64 = 2_000_000_000;
+/// Longest a sample waits on the main thread for the framework's update
+/// completion before giving up and tearing the manager down. Normal queries
+/// finish in a few milliseconds; the timeout is generous for a loaded machine
+/// while keeping a stalled framework from freezing the UI for seconds.
+const QUERY_TIMEOUT_NS: i64 = 250_000_000;
 /// `kCFNumberSInt64Type` from `<CoreFoundation/CFNumber.h>`.
 const CF_NUMBER_SINT64_TYPE: isize = 4;
 const DISPATCH_TIME_NOW: u64 = 0;
@@ -256,6 +258,7 @@ pub struct NetworkStatistics {
     /// late framework invocation never touches a freed block or semaphore.
     pending: Vec<RcBlock<dyn Fn()>>,
     broken: bool,
+    timeout_ns: i64,
 }
 
 impl NetworkStatistics {
@@ -263,7 +266,10 @@ impl NetworkStatistics {
     /// `None`, without calling into the framework, when any symbol is missing
     /// or the manager cannot be created.
     pub fn new() -> Option<Self> {
-        let api = api()?;
+        Self::start(api()?, QUERY_TIMEOUT_NS)
+    }
+
+    fn start(api: &'static Api, timeout_ns: i64) -> Option<Self> {
         // SAFETY: plain libdispatch serial queue creation.
         let queue =
             unsafe { dispatch_queue_create(c"monirust.network".as_ptr(), std::ptr::null()) };
@@ -305,12 +311,13 @@ impl NetworkStatistics {
             _source_block: source_block,
             pending: Vec::new(),
             broken: false,
+            timeout_ns,
         })
     }
 
     /// Queries all sources and returns cumulative per-process traffic.
     /// `None` means the manager failed or timed out; the caller should drop it
-    /// and fall back to "—" until the next sample.
+    /// and fall back to "—" until a later retry.
     pub fn sample(&mut self) -> Option<Vec<ProcessTraffic>> {
         if self.broken {
             return None;
@@ -324,7 +331,7 @@ impl NetworkStatistics {
         // SAFETY: the manager and completion block are valid for the call.
         unsafe {
             (self.api.query_update)(self.manager, RcBlock::as_ptr(&completion).cast::<c_void>());
-            let timeout = dispatch_time(DISPATCH_TIME_NOW, QUERY_TIMEOUT_NS);
+            let timeout = dispatch_time(DISPATCH_TIME_NOW, self.timeout_ns);
             if dispatch_semaphore_wait(semaphore.0, timeout) != 0 {
                 self.pending.push(completion);
                 self.broken = true;
@@ -337,15 +344,9 @@ impl NetworkStatistics {
         }
         // Drop traffic recorded for processes that have exited or whose PID
         // was reused.
-        let stale: Vec<(pid_t, Identity)> = shared
-            .closed
-            .keys()
-            .copied()
-            .filter(|&(pid, identity)| sys::identity(pid) != Some(identity))
-            .collect();
-        for key in stale {
-            shared.closed.remove(&key);
-        }
+        prune_closed(&mut shared.closed, |pid, identity| {
+            sys::identity(pid) == Some(identity)
+        });
         let mut traffic = aggregate(&shared);
         traffic.sort_by_key(|entry| (entry.pid, entry.identity.unique_id));
         Some(traffic)
@@ -354,7 +355,8 @@ impl NetworkStatistics {
 
 impl Drop for NetworkStatistics {
     fn drop(&mut self) {
-        if let Ok(mut shared) = self.shared.lock() {
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             shared.alive = false;
             shared.sources.clear();
             shared.closed.clear();
@@ -482,6 +484,13 @@ impl RegisterSource {
     }
 }
 
+fn prune_closed(
+    closed: &mut HashMap<(pid_t, Identity), (u64, u64)>,
+    is_alive: impl Fn(pid_t, Identity) -> bool,
+) {
+    closed.retain(|&(pid, identity), _| is_alive(pid, identity));
+}
+
 fn aggregate(shared: &Shared) -> Vec<ProcessTraffic> {
     let mut totals: HashMap<(pid_t, Identity), (u64, u64)> = HashMap::new();
     for entry in shared.sources.values() {
@@ -596,6 +605,94 @@ mod tests {
         assert!(load_key(handle, c"__monirust_missing_key__").is_none());
         type Fn = unsafe extern "C" fn();
         assert!(load_fn::<Fn>(handle, c"__monirust_missing_fn__").is_none());
+    }
+
+    #[test]
+    fn prunes_closed_traffic_when_a_pid_exits_or_is_reused() {
+        let mut closed = HashMap::new();
+        let pid = std::process::id() as pid_t;
+        let live = sys::identity(pid).expect("own identity");
+        closed.insert((pid, live), (10, 20));
+        closed.insert(
+            (
+                pid,
+                Identity {
+                    unique_id: live.unique_id + 1,
+                    ..live
+                },
+            ),
+            (30, 40),
+        );
+        closed.insert(
+            (
+                999_999,
+                Identity {
+                    unique_id: 1,
+                    version: 1,
+                },
+            ),
+            (50, 60),
+        );
+        prune_closed(&mut closed, |pid, identity| {
+            sys::identity(pid) == Some(identity)
+        });
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed.get(&(pid, live)), Some(&(10, 20)));
+    }
+
+    #[test]
+    fn timeout_returns_none_quickly_and_teardown_destroys_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static QUERIES: AtomicUsize = AtomicUsize::new(0);
+        static DESTROYS: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn create(
+            _: *const CfAllocator,
+            _: *mut c_void,
+            _: *mut c_void,
+        ) -> *mut NStatManager {
+            Box::into_raw(Box::new(0u8)).cast::<NStatManager>()
+        }
+        unsafe extern "C" fn destroy(manager: *mut NStatManager) {
+            DESTROYS.fetch_add(1, Ordering::SeqCst);
+            // SAFETY: `manager` came from `create` above.
+            drop(unsafe { Box::from_raw(manager.cast::<u8>()) });
+        }
+        unsafe extern "C" fn add(_: *mut NStatManager) {}
+        unsafe extern "C" fn query_update(_: *mut NStatManager, _: *mut c_void) {
+            QUERIES.fetch_add(1, Ordering::SeqCst);
+            // Intentionally never call the completion: simulates a stalled
+            // framework query.
+        }
+        unsafe extern "C" fn set_block(_: *mut NStatSource, _: *mut c_void) {}
+        unsafe extern "C" fn query_description(_: *mut NStatSource) {}
+
+        let api: &'static Api = Box::leak(Box::new(Api {
+            _handle: std::ptr::null_mut(),
+            create,
+            destroy,
+            add_tcp: add,
+            add_udp: add,
+            query_update,
+            set_description: set_block,
+            set_counts: set_block,
+            set_removed: set_block,
+            query_description,
+            key_pid: 0,
+            key_rx: 0,
+            key_tx: 0,
+        }));
+        let started = std::time::Instant::now();
+        let mut stats = NetworkStatistics::start(api, 5_000_000).expect("fake manager");
+        assert!(stats.sample().is_none(), "timeout returns no snapshot");
+        assert!(started.elapsed() < std::time::Duration::from_secs(1));
+        assert_eq!(QUERIES.load(Ordering::SeqCst), 1);
+        // A timed-out manager stays broken until the caller drops it.
+        assert!(stats.sample().is_none());
+        assert_eq!(QUERIES.load(Ordering::SeqCst), 1);
+        drop(stats);
+        assert_eq!(DESTROYS.load(Ordering::SeqCst), 1);
     }
 
     #[test]

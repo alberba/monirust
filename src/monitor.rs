@@ -28,6 +28,10 @@ type TrafficMap = HashMap<(pid_t, Identity), (u64, u64)>;
 /// (~10 s at the two-second refresh interval).
 const ABANDONED_RECHECK_SAMPLES: u64 = 5;
 
+/// Refreshes to skip recreating the network manager after a query times out
+/// (~10 s at the two-second refresh interval).
+const NETWORK_BACKOFF_REFRESHES: u32 = 5;
+
 pub struct TrackedProcess {
     pub pid: pid_t,
     pub uid: u32,
@@ -67,6 +71,10 @@ pub struct TrackedProcess {
     pub network_sent_rate: Option<f32>,
     /// Bytes received per second over the last interval.
     pub network_received_rate: Option<f32>,
+    /// Whether per-process network figures are disclosed for this process
+    /// (the current user's processes, or one the framework reported). Used
+    /// for the group unreadable count while the Network view is shown.
+    pub network_readable: bool,
     /// Counters at the previous sample, for the next interval's rate.
     network_sent_prev: u64,
     network_received_prev: u64,
@@ -509,6 +517,8 @@ pub struct Monitor {
     network_totals: Option<NetworkTotals>,
     /// Whether the previous sample read machine network counters.
     network_sampled_last: bool,
+    /// Refreshes left before retrying the network manager after a timeout.
+    network_backoff: u32,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -541,6 +551,7 @@ impl Monitor {
     /// Network view, so no manager or callback queue stays alive.
     pub fn stop_network(&mut self) {
         self.network = None;
+        self.network_backoff = 0;
         self.reads_network_last = false;
         self.network_sampled_last = false;
         self.summary.fresh.system_network = false;
@@ -548,6 +559,7 @@ impl Monitor {
         self.summary.network.received_rate = None;
         for process in self.processes.values_mut() {
             clear_network_figures(process);
+            process.network_readable = true;
         }
         for group in self.groups.values_mut() {
             group.network_sent = 0;
@@ -557,6 +569,12 @@ impl Monitor {
             group.network_readable = 0;
             group.network_rate_readable = 0;
         }
+    }
+
+    /// Whether the private framework manager is live and returning samples.
+    /// False when the framework is unavailable or after a timeout backoff.
+    pub fn network_available(&self) -> bool {
+        self.network.is_some()
     }
 
     /// Takes a new sample for a view showing `needs`. CPU figures cover the
@@ -598,18 +616,10 @@ impl Monitor {
         let generation = self.generation;
         let now = sys::now_ns();
         let network_traffic = if reads_network {
-            if self.network.is_none() {
-                self.network = NetworkStatistics::new();
-            }
-            let snapshot = self.network.as_mut().and_then(|stats| stats.sample());
-            if snapshot.is_none() {
-                // Unavailable or timed out: drop it so the next sample starts
-                // cleanly, and fall back to "—" for per-process figures.
-                self.network = None;
-            }
-            snapshot
+            self.sample_process_network()
         } else {
             self.network = None;
+            self.network_backoff = 0;
             None
         };
         let network_traffic: Option<TrafficMap> = network_traffic.map(|entries| {
@@ -640,8 +650,6 @@ impl Monitor {
                         update_usage(process, now, self.sampled_at, baseline, keep_rates, needs);
                     } else if !reads_usage {
                         clear_process_figures(process);
-                        // A view that reads no usage did not fail to read it.
-                        process.readable = true;
                     }
                     continue;
                 }
@@ -670,6 +678,7 @@ impl Monitor {
             reads_network,
             network_traffic.as_ref(),
             network_baseline,
+            self.uid,
             now,
             self.sampled_at,
         );
@@ -678,6 +687,42 @@ impl Monitor {
         self.sample_system(baseline, needs, keep_rates, now);
         self.sampled_at = now;
         self.retain_signatures();
+    }
+
+    /// Advances the post-timeout backoff and returns whether to try the
+    /// network manager on this refresh.
+    fn network_due(&mut self) -> bool {
+        if self.network_backoff > 0 {
+            self.network_backoff -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Queries per-process network counters while the manager is due and
+    /// healthy. On a timeout the manager is dropped and skipped for
+    /// [`NETWORK_BACKOFF_REFRESHES`] refreshes so a stalled framework cannot
+    /// freeze the UI on every tick.
+    fn sample_process_network(&mut self) -> Option<Vec<ProcessTraffic>> {
+        if !self.network_due() {
+            self.network = None;
+            return None;
+        }
+        if self.network.is_none() {
+            self.network = NetworkStatistics::new();
+        }
+        let had_manager = self.network.is_some();
+        let snapshot = self.network.as_mut().and_then(|stats| stats.sample());
+        if snapshot.is_some() {
+            self.network_backoff = 0;
+        } else {
+            if had_manager {
+                self.network_backoff = NETWORK_BACKOFF_REFRESHES;
+            }
+            self.network = None;
+        }
+        snapshot
     }
 
     /// Drops cached signatures for paths no live group or process uses, so
@@ -884,6 +929,7 @@ impl Monitor {
                     network_received: None,
                     network_sent_rate: None,
                     network_received_rate: None,
+                    network_readable: true,
                     network_sent_prev: 0,
                     network_received_prev: 0,
                     network_seen: false,
@@ -1005,6 +1051,7 @@ impl Monitor {
     }
 
     fn add_up(&mut self) {
+        let network_view = self.reads_network_last;
         for group in self.groups.values_mut() {
             group.cpu = 0.0;
             group.cpu_time = 0;
@@ -1029,7 +1076,12 @@ impl Monitor {
             let Some(group) = self.groups.get_mut(&process.group) else {
                 continue;
             };
-            if !process.readable {
+            let unreadable = if network_view {
+                !process.network_readable
+            } else {
+                !process.readable
+            };
+            if unreadable {
                 group.unreadable += 1;
             }
             if let Some(cpu) = process.cpu {
@@ -1136,26 +1188,19 @@ impl Monitor {
         self.summary.network.sent = totals.sent;
         self.summary.network.received = totals.received;
         let contiguous = self.network_totals.is_some() && self.network_sampled_last;
-        let restart = (baseline && self.network_totals.is_some())
-            || (keep_rates && self.network_totals.is_some())
-            || !contiguous;
-        if self.network_totals.is_some() && restart {
-            // Only set the baseline; rates show nothing until the next full
-            // interval, never a spike over the pause or view switch.
+        let restart = self.network_totals.is_none() || baseline || keep_rates || !contiguous;
+        if restart {
+            // The first sample, or the first after a pause or view switch,
+            // only sets the baseline: totals show, rates show nothing until
+            // the next full interval, never a since-boot average or a spike.
             self.network_totals = Some(totals);
             self.summary.network.sent_rate = None;
             self.summary.network.received_rate = None;
             self.network_sampled_last = true;
             return;
         }
-        // Since boot on the first sample, since the previous network sample
-        // after.
         let before = self.network_totals.unwrap_or_default();
-        let elapsed_ns = if contiguous {
-            now.saturating_sub(self.sampled_at)
-        } else {
-            now
-        };
+        let elapsed_ns = now.saturating_sub(self.sampled_at);
         if elapsed_ns > 0 {
             self.summary.network.sent_rate = Some(rate_bytes(
                 totals.sent.saturating_sub(before.sent),
@@ -1440,7 +1485,12 @@ impl Monitor {
                 continue;
             }
             figures.members += 1;
-            if !process.readable {
+            let unreadable = if self.reads_network_last {
+                !process.network_readable
+            } else {
+                !process.readable
+            };
+            if unreadable {
                 figures.unreadable += 1;
             }
             if let Some(cpu) = process.cpu {
@@ -1570,22 +1620,34 @@ fn apply_process_network(
     reads_network: bool,
     traffic: Option<&TrafficMap>,
     baseline: bool,
+    own_uid: u32,
     now: u64,
     sampled_at: u64,
 ) {
     for process in processes.values_mut() {
         if !reads_network {
             clear_network_figures(process);
+            process.network_readable = true;
             continue;
         }
         let Some(traffic) = traffic else {
             clear_network_figures(process);
+            process.network_readable = false;
             continue;
         };
-        let (sent, received) = traffic
-            .get(&(process.pid, process.identity))
-            .copied()
-            .unwrap_or((0, 0));
+        let (sent, received) = match traffic.get(&(process.pid, process.identity)).copied() {
+            Some(counters) => counters,
+            // The framework only reports sockets it can see; one of our own
+            // processes with no entry simply has no traffic. Another user's
+            // process is undisclosed, so keep its figures "—".
+            None if process.uid == own_uid => (0, 0),
+            None => {
+                clear_network_figures(process);
+                process.network_readable = false;
+                continue;
+            }
+        };
+        process.network_readable = true;
         let fresh = process.network_seen && !baseline;
         process.network_sent = Some(sent);
         process.network_received = Some(received);
@@ -2102,6 +2164,7 @@ mod tests {
             true,
             Some(&traffic),
             false,
+            501,
             now,
             after,
         );
@@ -2130,6 +2193,7 @@ mod tests {
             true,
             Some(&traffic),
             false,
+            501,
             now + 2_000_000_000,
             now,
         );
@@ -2152,6 +2216,7 @@ mod tests {
             true,
             Some(&more),
             true,
+            501,
             now + 10_000_000_000,
             now + 2_000_000_000,
         );
@@ -2161,9 +2226,90 @@ mod tests {
         assert_eq!(six.network_received_rate, None);
 
         // Without the framework every per-process figure is "—".
-        apply_process_network(&mut monitor.processes, true, None, false, now, now);
+        apply_process_network(&mut monitor.processes, true, None, false, 501, now, now);
         assert_eq!(monitor.process(6).unwrap().network_sent, None);
         assert_eq!(monitor.process(6).unwrap().network_sent_rate, None);
+        assert!(!monitor.process(6).unwrap().network_readable);
+    }
+
+    #[test]
+    fn network_other_user_figures_stay_unknown_and_count_unreadable() {
+        let mut monitor = fake_monitor();
+        // The fake macOS group member pid 1 is owned by root, not us.
+        monitor.processes.get_mut(&1).unwrap().uid = 0;
+        monitor.reads_network_last = true;
+        let after = sys::now_ns();
+        let now = 10_000_000_000u64;
+        let ids: HashMap<pid_t, Identity> = monitor
+            .processes
+            .iter()
+            .map(|(&pid, process)| (pid, process.identity))
+            .collect();
+        let mut traffic = HashMap::new();
+        traffic.insert((6, ids[&6]), (100u64, 200u64));
+        // A zero in the snapshot means the framework saw the process with no
+        // traffic; a missing own-user process also reads as 0.
+        traffic.insert((7, ids[&7]), (0u64, 0u64));
+        apply_process_network(
+            &mut monitor.processes,
+            true,
+            Some(&traffic),
+            false,
+            501,
+            now,
+            after,
+        );
+        let root = monitor.process(1).unwrap();
+        assert_eq!(root.network_sent, None, "root's traffic is undisclosed");
+        assert_eq!(root.network_received, None);
+        assert!(!root.network_readable);
+        let own_absent = monitor.process(2).unwrap();
+        assert_eq!(own_absent.network_sent, Some(0), "our process, no sockets");
+        assert!(own_absent.network_readable);
+        let seen_zero = monitor.process(7).unwrap();
+        assert_eq!(seen_zero.network_sent, Some(0));
+        assert!(seen_zero.network_readable);
+        let seen = monitor.process(6).unwrap();
+        assert_eq!(seen.network_sent, Some(100));
+        assert!(seen.network_readable);
+
+        monitor.add_up();
+        let macos = monitor
+            .visible_group_figures(1, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(macos.readable_network_sent(), Some(0));
+        assert_eq!(macos.unreadable, 1);
+        let terminal = monitor
+            .visible_group_figures(2, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(terminal.readable_network_sent(), Some(100));
+        assert_eq!(terminal.unreadable, 0);
+
+        // Without the framework every process is unreadable and "—".
+        apply_process_network(&mut monitor.processes, true, None, false, 501, now, now);
+        monitor.add_up();
+        let macos = monitor
+            .visible_group_figures(1, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(macos.readable_network_sent(), None);
+        assert_eq!(macos.unreadable, 3);
+    }
+
+    #[test]
+    fn network_backoff_skips_refreshes_after_a_timeout() {
+        let mut monitor = Monitor::new();
+        monitor.network_backoff = NETWORK_BACKOFF_REFRESHES;
+        for remaining in (0..NETWORK_BACKOFF_REFRESHES).rev() {
+            assert!(!monitor.network_due());
+            assert_eq!(monitor.network_backoff, remaining);
+        }
+        assert!(monitor.network_due());
+        // While backing off, the real framework is never touched.
+        monitor.network_backoff = 1;
+        monitor.network = None;
+        assert!(monitor.sample_process_network().is_none());
+        assert_eq!(monitor.network_backoff, 0);
+        assert!(monitor.network.is_none());
     }
 
     #[test]
@@ -2222,7 +2368,14 @@ mod tests {
     #[test]
     fn network_machine_rates_reset_after_a_pause() {
         let mut monitor = Monitor::new();
+        // The very first machine network sample is also only a baseline.
         monitor.sample_network(false, false, 1_000_000_000);
+        assert!(!monitor.summary().fresh.system_network);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        assert_eq!(monitor.summary().network.received_rate, None);
+        assert!(monitor.summary().network.sent > 0);
+        monitor.sampled_at = 1_000_000_000;
+        monitor.sample_network(false, false, 3_000_000_000);
         assert!(monitor.summary().fresh.system_network);
         assert!(monitor.summary().network.sent_rate.is_some());
         assert!(monitor.summary().network.received_rate.is_some());
@@ -2231,15 +2384,15 @@ mod tests {
         assert!(!monitor.summary().fresh.system_network);
         assert_eq!(monitor.summary().network.sent_rate, None);
         // First sample after the pause only sets the baseline.
-        monitor.sampled_at = 1_000_000_000;
-        monitor.sample_network(true, false, 3_000_000_000);
+        monitor.sampled_at = 3_000_000_000;
+        monitor.sample_network(true, false, 5_000_000_000);
         assert!(!monitor.summary().fresh.system_network);
         assert_eq!(monitor.summary().network.sent_rate, None);
         assert_eq!(monitor.summary().network.received_rate, None);
         assert!(monitor.summary().network.sent > 0);
         // The next full interval produces rates.
-        monitor.sampled_at = 3_000_000_000;
-        monitor.sample_network(false, false, 5_000_000_000);
+        monitor.sampled_at = 5_000_000_000;
+        monitor.sample_network(false, false, 7_000_000_000);
         assert!(monitor.summary().fresh.system_network);
         assert!(monitor.summary().network.sent_rate.is_some());
         assert!(monitor.summary().network.received_rate.is_some());
@@ -2260,14 +2413,23 @@ mod tests {
         if available {
             assert!(me.network_sent.is_some());
             assert_eq!(me.network_sent_rate, None, "first sample is a baseline");
-            monitor.refresh(network_view);
-            assert!(monitor.process(pid).unwrap().network_sent_rate.is_some());
         } else {
             assert_eq!(me.network_sent, None, "fallback shows — per process");
             assert_eq!(me.network_sent_rate, None);
         }
-        assert!(monitor.summary().fresh.system_network);
+        // The first machine network sample is a baseline too: no rates/gap.
+        assert!(!monitor.summary().fresh.system_network);
         assert!(monitor.summary().network.sent > 0);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        assert_eq!(monitor.summary().network.received_rate, None);
+
+        monitor.refresh(network_view);
+        assert!(monitor.summary().fresh.system_network);
+        assert!(monitor.summary().network.sent_rate.is_some());
+        assert!(monitor.summary().network.received_rate.is_some());
+        if available {
+            assert!(monitor.process(pid).unwrap().network_sent_rate.is_some());
+        }
 
         // Leaving the Network view drops the manager and clears its figures.
         monitor.refresh(Needs {
@@ -2275,6 +2437,7 @@ mod tests {
             ..Needs::NONE
         });
         assert!(monitor.network.is_none());
+        assert!(!monitor.network_available());
         assert_eq!(monitor.process(pid).unwrap().network_sent, None);
         assert_eq!(monitor.summary().network.sent_rate, None);
         assert!(!monitor.summary().fresh.system_network);
@@ -2574,6 +2737,7 @@ mod tests {
                 network_received: None,
                 network_sent_rate: None,
                 network_received_rate: None,
+                network_readable: true,
                 network_sent_prev: 0,
                 network_received_prev: 0,
                 network_seen: false,
