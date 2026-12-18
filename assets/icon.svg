@@ -4,15 +4,14 @@
       <stop offset="0" stop-color="#2b2b33"/>
       <stop offset="1" stop-color="#101014"/>
     </linearGradient>
-    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+    <linearGradient id="pulse" gradientUnits="userSpaceOnUse" x1="176" y1="0" x2="336" y2="0">
       <stop offset="0" stop-color="#ffb84d"/>
       <stop offset="1" stop-color="#ff5a36"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="116" fill="url(#bg)"/>
-  <!-- An expanded group: disclosure chevron, the app's total, its processes. -->
-  <path d="M92 146 L124 178 L156 146" fill="none" stroke="#ffb84d" stroke-width="22" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="196" y="130" width="224" height="60" rx="30" fill="url(#bar)"/>
-  <rect x="196" y="234" width="168" height="44" rx="22" fill="#ffffff" fill-opacity="0.42"/>
-  <rect x="196" y="322" width="112" height="44" rx="22" fill="#ffffff" fill-opacity="0.24"/>
+  <rect width="512" height="512" rx="114" fill="url(#bg)"/>
+  <!-- A processor with an activity trace: what the machine is busy with. -->
+  <rect x="136" y="136" width="240" height="240" rx="44" fill="none" stroke="#ffffff" stroke-opacity="0.75" stroke-width="22"/>
+  <path d="M196 84V110M256 84V110M316 84V110M196 402V428M256 402V428M316 402V428M84 196H110M84 256H110M84 316H110M402 196H428M402 256H428M402 316H428" fill="none" stroke="#ffffff" stroke-opacity="0.4" stroke-width="18" stroke-linecap="round"/>
+  <path d="M176 262H212L236 212L268 306L292 238L304 262H336" fill="none" stroke="url(#pulse)" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
 </svg>
