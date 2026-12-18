@@ -43,6 +43,7 @@ use objc2_foundation::{
 use super::cells::Col;
 use super::quit;
 use super::rows::Row;
+use super::web;
 use super::window::{self, Ui};
 
 /// Seconds between samples while the window is visible.
@@ -345,6 +346,11 @@ define_class!(
             self.toggle_hidden(|hidden| hidden.apple = !hidden.apple);
         }
 
+        #[unsafe(method(searchWeb:))]
+        fn search_web(&self, _sender: Option<&AnyObject>) {
+            web::open_target(self);
+        }
+
         #[unsafe(method(showQuitFailure:))]
         fn show_quit_failure(&self, message: &NSString) {
             quit::show_failure(self, message);
@@ -608,7 +614,21 @@ define_class!(
                     });
                     true
                 }
-                action => action != Some(sel!(quitProcess:)) || quit::can_quit(self),
+                Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
+                Some(action) if action == sel!(searchWeb:) => {
+                    let name = self.target_row().and_then(|row| web::row_name(self, row));
+                    match name {
+                        Some(name) => {
+                            item.setTitle(&NSString::from_str(&web::title(&name)));
+                            true
+                        }
+                        None => {
+                            item.setTitle(ns_string!("Search the Web"));
+                            false
+                        }
+                    }
+                }
+                _ => true,
             }
         }
     }
@@ -648,6 +668,19 @@ impl Controller {
     /// The right-click menu of the table.
     pub fn context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
+        // SAFETY: `searchWeb:` takes a sender, as actions do.
+        let search = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Search the Web"),
+                Some(sel!(searchWeb:)),
+                ns_string!(""),
+            )
+        };
+        // SAFETY: the controller outlives the menu.
+        unsafe { search.setTarget(Some(self)) };
+        menu.addItem(&search);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         // SAFETY: `quitProcess:` takes a sender, as actions do.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1118,8 +1151,8 @@ impl Controller {
         Some(Retained::into_super(cell))
     }
 
-    /// The row a quit command applies to: the right-clicked row, else the
-    /// selected one.
+    /// The row a row command (Quit, Search the Web) applies to: the
+    /// right-clicked row, else the selected one.
     pub fn target_row(&self) -> Option<Row> {
         let outline = &self.ivars().ui.get()?.outline;
         let clicked = outline.clickedRow();

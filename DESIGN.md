@@ -107,6 +107,10 @@ Both sit in the View menu with a checkmark and in the toolbar's filter control (
 
 SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group with at least one such process. The **macOS** group can never be quit as a whole: it contains `loginwindow`, and quitting it would log the user out.
 
+### Search the Web command
+
+View › Search the Web for “name” (⇧⌘G) and the row's context menu, above a separator and Quit Process…. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
+
 ### Confirmation sheet
 
 `NSAlert` as a window sheet, warning style. Buttons, in order: **Quit** (default, Return), **Force Quit**, **Cancel** (Escape).
@@ -125,7 +129,7 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
 
 ## Do and don't
 
@@ -198,6 +202,7 @@ Where each part of this reference lives in the code:
 | Visibility filtering and hidden counts | `src/monitor.rs` |
 | Code-signature classification (Apple, Developer ID, App Store, ad hoc, unsigned) | `src/signature.rs` |
 | Confirmation sheet and quitting | `src/app/quit.rs` |
+| Search the Web | `src/app/web.rs` |
 | Menu bar | `src/app/menu.rs` |
 | Number formats | `src/format.rs` |
 | App icon rendering | `examples/render_icon.rs`, `scripts/bundle.sh` |

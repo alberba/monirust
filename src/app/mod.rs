@@ -5,6 +5,7 @@ mod controller;
 mod menu;
 mod quit;
 mod rows;
+mod web;
 mod window;
 
 use objc2::runtime::ProtocolObject;
