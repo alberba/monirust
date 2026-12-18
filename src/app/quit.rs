@@ -284,7 +284,11 @@ pub fn has_abandoned(controller: &Controller) -> bool {
         let state = controller.state();
         state.monitor.abandoned_count(state.hidden)
     };
-    count > 0 && !controller.has_pending_abandoned()
+    // A second sheet would queue behind an open one and do nothing once
+    // confirmed, so the command waits until no sheet is attached.
+    count > 0
+        && !controller.has_pending_abandoned()
+        && controller.ui().window.attachedSheet().is_none()
 }
 
 fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {

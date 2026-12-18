@@ -68,8 +68,8 @@ struct Shown {
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
-    /// The age shown in an abandoned row's tooltip, in seconds, so the age
-    /// is refreshed when its displayed unit changes.
+    /// The age shown in an abandoned row's tooltip, rounded down to the unit
+    /// it is shown in, so the cell is rewritten only when the text changes.
     abandoned_age: Option<u64>,
 }
 
@@ -193,9 +193,9 @@ impl State {
                     memory: process.memory.map(Memory::new),
                     count: 0,
                     abandoned: process.abandoned,
-                    abandoned_age: process
-                        .abandoned
-                        .then(|| sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000),
+                    abandoned_age: process.abandoned.then(|| {
+                        shown_age(sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000)
+                    }),
                 },
                 None => Shown::default(),
             },
@@ -1448,6 +1448,21 @@ fn allowed_toolbar_items() -> Retained<NSArray<NSString>> {
     ])
 }
 
+/// An age in seconds rounded down to the largest whole unit `format::age`
+/// shows, so two ages with the same text compare equal.
+fn shown_age(seconds: u64) -> u64 {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let unit = match seconds {
+        s if s < MINUTE => 1,
+        s if s < HOUR => MINUTE,
+        s if s < DAY => HOUR,
+        _ => DAY,
+    };
+    seconds / unit * unit
+}
+
 fn abandoned_tooltip(count: usize) -> String {
     format!(
         "Quit {count} abandoned {}…",
@@ -1518,5 +1533,19 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
             }),
         };
         cell.setToolTip(tip.map(|tip| NSString::from_str(&tip)).as_deref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_age;
+
+    #[test]
+    fn shown_age_changes_only_with_its_text() {
+        assert_eq!(shown_age(59), 59);
+        assert_eq!(shown_age(61), shown_age(119));
+        assert_ne!(shown_age(119), shown_age(120));
+        assert_eq!(shown_age(3_600), shown_age(7_199));
+        assert_eq!(shown_age(86_400), shown_age(172_799));
     }
 }
