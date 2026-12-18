@@ -83,10 +83,10 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Graph sample | 1 point wide | One fixed-size ring buffer slot per point of graph width |
 | Search field | 180 preferred | Toolbar search item |
 | Sheet width | 600 | Information sheet |
-| Sheet margin | 24 | Around the information sheet content |
+| Sheet margin | 24 sides, 16 top and bottom | Around the information sheet content |
 | Sheet label column | 140 | Right-aligned field labels |
 | Sheet label gap | 12 | Between label and value |
-| Sheet row gap | 4 | Between field rows |
+| Sheet row gap | 2 | Between field rows |
 | Sheet section gap | 12 | Between the three parts |
 | Sheet max height | 560 | Taller content scrolls inside the sheet |
 | Notes list width | 400 fixed | Accessory view of What's New and update sheets |

@@ -415,7 +415,15 @@ fn live_value(
                     || MISSING.to_owned(),
                     |group| {
                         let visible = figures.map_or(0, |figures| figures.members);
-                        group_processes_text(group.members.len(), visible)
+                        // The macOS group is hidden whole by Hide macOS
+                        // Processes; other groups lose Apple-signed members
+                        // to Hide Apple Apps.
+                        let option = if group.kind() == Kind::System {
+                            "Hide macOS Processes"
+                        } else {
+                            "Hide Apple Apps"
+                        };
+                        group_processes_text(group.members.len(), visible, option)
                     },
                 ),
                 LiveField::GroupCpu => {
@@ -669,12 +677,12 @@ fn started_text(start_unix_ns: u64) -> String {
     .to_string()
 }
 
-/// Group process count as the row reports it, naming members Hide Apple
-/// Apps leaves out of the summed usage.
-fn group_processes_text(members: usize, visible: usize) -> String {
+/// Group process count as the row reports it, naming the members `option`
+/// leaves out of the summed usage.
+fn group_processes_text(members: usize, visible: usize, option: &str) -> String {
     let hidden = members.saturating_sub(visible);
     if hidden > 0 {
-        format!("{visible} ({hidden} hidden by Hide Apple Apps)")
+        format!("{visible} ({hidden} hidden by {option})")
     } else {
         visible.to_string()
     }
@@ -1103,10 +1111,14 @@ mod tests {
 
     #[test]
     fn group_processes_name_hidden_members() {
-        assert_eq!(group_processes_text(6, 6), "6");
+        assert_eq!(group_processes_text(6, 6, "Hide Apple Apps"), "6");
         assert_eq!(
-            group_processes_text(6, 1),
+            group_processes_text(6, 1, "Hide Apple Apps"),
             "1 (5 hidden by Hide Apple Apps)"
+        );
+        assert_eq!(
+            group_processes_text(470, 0, "Hide macOS Processes"),
+            "0 (470 hidden by Hide macOS Processes)"
         );
     }
 
