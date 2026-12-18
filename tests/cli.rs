@@ -265,10 +265,24 @@ fn quit_group_stops_matching_process_and_dry_run_stops_nothing() {
         .and_then(|tracked| monitor.group(tracked.group))
         .map(|group| group.name.clone());
     if group_name.as_deref() != Some(fixture.name.as_str()) {
-        eprintln!(
-            "skipping group quit assertion: fixture joined {:?}",
-            group_name
+        // Still exercise group resolution and the dry-run promise on whatever
+        // group the environment assigned, without signalling anything.
+        let group_name = group_name.expect("fixture is tracked");
+        let output = run_cli(&["quit", "--dry-run", "--group", &group_name, "--json"]);
+        assert_ne!(output.status.code(), Some(2), "{}", stdout(&output));
+        assert!(
+            output
+                .status
+                .code()
+                .is_none_or(|code| code == 0 || (3..=7).contains(&code)),
+            "unexpected exit {:?}",
+            output.status.code()
         );
+        let body = stdout(&output);
+        assert!(body.contains("\"dry_run\":true"), "{body}");
+        assert!(body.contains(&format!("\"pid\":{}", process.pid)), "{body}");
+        assert!(process.is_running(), "dry-run must not stop the group");
+        eprintln!("skipping group kill assertion: fixture joined {group_name:?}");
         return;
     }
 
