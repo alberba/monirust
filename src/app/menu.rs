@@ -9,6 +9,8 @@ use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSInteger, NSString};
 
+use super::updater;
+
 pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     let bar = NSMenu::new(mtm);
 
@@ -20,6 +22,22 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
         "",
         mtm,
     );
+    app_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    add(
+        &app_menu,
+        "Check for Updates…",
+        sel!(checkForUpdates:),
+        "",
+        mtm,
+    );
+    let automatic = add(
+        &app_menu,
+        "Check for Updates Automatically",
+        sel!(toggleAutomaticUpdates:),
+        "",
+        mtm,
+    );
+    automatic.setState(updater::automatic_menu_state());
     app_menu.addItem(&NSMenuItem::separatorItem(mtm));
     let services = submenu(&app_menu, "Services", mtm);
     app.setServicesMenu(Some(&services));

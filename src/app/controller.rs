@@ -48,6 +48,7 @@ use super::ignored;
 use super::prefs;
 use super::quit;
 use super::rows::Row;
+use super::updater;
 use super::web;
 use super::whats_new;
 use super::window::{self, Ui};
@@ -368,6 +369,7 @@ pub struct Ivars {
     search: OnceCell<Retained<NSSearchField>>,
     filter_item: OnceCell<Retained<NSToolbarItem>>,
     views: OnceCell<Retained<NSToolbarItemGroup>>,
+    updater: updater::Runtime,
     timer: RefCell<Option<Retained<NSTimer>>>,
     pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
     abandoned_item: RefCell<Option<Retained<NSToolbarItem>>>,
@@ -499,6 +501,21 @@ define_class!(
         fn whats_new(&self, _sender: Option<&AnyObject>) {
             whats_new::show(self);
         }
+
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            updater::check_manually(self);
+        }
+
+        #[unsafe(method(toggleAutomaticUpdates:))]
+        fn toggle_automatic_updates(&self, sender: Option<&AnyObject>) {
+            updater::toggle_automatic(sender);
+        }
+
+        #[unsafe(method(showUpdate:))]
+        fn show_update(&self, _sender: Option<&AnyObject>) {
+            updater::show_available(self);
+        }
     }
 
     unsafe impl NSObjectProtocol for Controller {}
@@ -529,6 +546,7 @@ define_class!(
             self.start_timer();
             NSApplication::sharedApplication(mtm).activate();
             whats_new::show_on_update(self, previous_install);
+            updater::check_at_launch(self);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -786,6 +804,8 @@ define_class!(
                 }
                 let _ = self.ivars().views.set(group.clone());
                 Some(Retained::into_super(group))
+            } else if identifier.isEqualToString(ns_string!("update")) {
+                Some(updater::toolbar_item(self, mtm))
             } else if identifier.isEqualToString(ns_string!("search")) {
                 let item = NSSearchToolbarItem::initWithItemIdentifier(
                     NSSearchToolbarItem::alloc(mtm),
@@ -839,7 +859,7 @@ define_class!(
 
         #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
         fn default_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
-            toolbar_items()
+            default_toolbar_items()
         }
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
@@ -851,6 +871,9 @@ define_class!(
     unsafe impl NSMenuItemValidation for Controller {
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            if item.action() == Some(sel!(toggleAutomaticUpdates:)) {
+                item.setState(updater::automatic_menu_state());
+            }
             match item.action() {
                 Some(action) if action == sel!(selectView:) => {
                     let current = self.state().view_index as NSInteger;
@@ -918,7 +941,7 @@ define_class!(
                         }
                     }
                 }
-                Some(action) if action == sel!(whatsNew:) => {
+                Some(action) if action == sel!(whatsNew:) || action == sel!(checkForUpdates:) => {
                     self.ui().window.attachedSheet().is_none()
                 }
                 _ => true,
@@ -946,6 +969,7 @@ impl Controller {
             search: OnceCell::new(),
             filter_item: OnceCell::new(),
             views: OnceCell::new(),
+            updater: updater::Runtime::new(),
             timer: RefCell::new(None),
             pending_abandoned: RefCell::new(None),
             abandoned_item: RefCell::new(None),
@@ -965,6 +989,10 @@ impl Controller {
 
     pub fn state(&self) -> std::cell::Ref<'_, State> {
         self.ivars().state.borrow()
+    }
+
+    pub fn updater(&self) -> &updater::Runtime {
+        &self.ivars().updater
     }
 
     /// The right-click menu of the table.
@@ -1833,7 +1861,7 @@ struct OutlineState {
 /// Width of the toolbar's search field, in points.
 const SEARCH_WIDTH: f64 = 180.0;
 
-fn toolbar_items() -> Retained<NSArray<NSString>> {
+fn default_toolbar_items() -> Retained<NSArray<NSString>> {
     // SAFETY: reading an AppKit constant.
     let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
     NSArray::from_slice(&[
@@ -1868,6 +1896,7 @@ fn allowed_toolbar_items() -> Retained<NSArray<NSString>> {
         ns_string!("views"),
         ns_string!("filter"),
         ns_string!("search"),
+        ns_string!("update"),
     ])
 }
 

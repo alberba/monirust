@@ -19,6 +19,7 @@ pub mod signature;
 pub mod sys;
 pub mod terminate;
 pub mod unknown;
+pub mod update;
 pub mod views;
 
 #[cfg(test)]
