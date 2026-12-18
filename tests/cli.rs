@@ -1,0 +1,398 @@
+//! End-to-end checks of the `monirust-cli` binary, including a real quit and
+//! the dry-run promise that nothing is signalled.
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use libc::pid_t;
+
+const CLI: &str = env!("CARGO_BIN_EXE_monirust-cli");
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(CLI)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run monirust-cli")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+/// A long-lived child that is always killed and reaped on drop, even when an
+/// assertion fails.
+struct SleepGuard {
+    child: Child,
+}
+
+impl SleepGuard {
+    fn spawn() -> Self {
+        Self::spawn_program(Path::new("/bin/sleep"), &["300"])
+    }
+
+    fn spawn_program(program: &Path, args: &[&str]) -> Self {
+        let child = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn child");
+        SleepGuard { child }
+    }
+
+    fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    fn is_running(&mut self) -> bool {
+        self.child.try_wait().expect("try_wait").is_none()
+    }
+
+    fn wait_for_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => return Some(status),
+                Ok(None) if Instant::now() < deadline => {
+                    sleep(Duration::from_millis(25));
+                }
+                Ok(None) => return None,
+                Err(error) => panic!("try_wait failed: {error}"),
+            }
+        }
+    }
+}
+
+impl Drop for SleepGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A copy of `/bin/sleep` with a unique executable name, so its process group
+/// cannot collide with other processes on the machine.
+struct Fixture {
+    dir: PathBuf,
+    name: String,
+    path: PathBuf,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("monirust-cli-fixture-{}-{id}", std::process::id());
+        let dir = std::env::temp_dir().join(&name);
+        fs::create_dir_all(&dir).expect("create fixture dir");
+        let path = dir.join(&name);
+        fs::copy("/bin/sleep", &path).expect("copy sleep fixture");
+        let mut permissions = fs::metadata(&path).expect("fixture metadata").permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&path, permissions).expect("make fixture executable");
+        // A moved platform binary is killed unless signed ad hoc again.
+        let status = Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&path)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("codesign fixture");
+        assert!(status.success(), "codesign fixture failed: {status:?}");
+        Fixture { dir, name, path }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// A process detached to launchd, so it does not inherit an app group from
+/// the test runner's ancestors. Always killed on drop.
+struct DetachedGuard {
+    pid: pid_t,
+}
+
+impl DetachedGuard {
+    fn spawn(program: &Path, arg: &str) -> Self {
+        let script = format!(
+            "\"{}\" {} >/dev/null 2>&1 & echo $!",
+            program.display(),
+            arg
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .expect("spawn detached child");
+        assert!(
+            output.status.success(),
+            "detached spawn failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let pid: pid_t = String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .parse()
+            .expect("detached pid");
+        // Wait until the shell exited and launchd adopted the process.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match monirust::sys::short_info(pid) {
+                Some(info) if info.ppid == 1 => break,
+                Some(_) if Instant::now() < deadline => {
+                    sleep(Duration::from_millis(20));
+                }
+                Some(_) => panic!("detached child was not reparented"),
+                None => panic!("detached child exited"),
+            }
+        }
+        DetachedGuard { pid }
+    }
+
+    fn is_running(&self) -> bool {
+        monirust::sys::short_info(self.pid).is_some_and(|info| !info.zombie)
+    }
+
+    fn wait_for_exit(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if !self.is_running() {
+                return true;
+            }
+            sleep(Duration::from_millis(25));
+        }
+        false
+    }
+}
+
+impl Drop for DetachedGuard {
+    fn drop(&mut self) {
+        // SAFETY: plain kill syscall; the pid is our own detached child.
+        unsafe {
+            libc::kill(self.pid, libc::SIGKILL);
+        }
+    }
+}
+
+fn token_for(pid: u32) -> String {
+    let output = run_cli(&["inspect", &pid.to_string(), "--json"]);
+    assert!(
+        output.status.success(),
+        "inspect {pid} failed: {}\nstdout: {}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let text = stdout(&output);
+    let marker = "\"token\":\"";
+    let start = text.find(marker).expect("token field in inspect JSON") + marker.len();
+    let end = text[start..].find('"').expect("closing quote of token") + start;
+    text[start..end].to_owned()
+}
+
+#[test]
+fn quit_stops_a_real_process_and_dry_run_stops_nothing() {
+    let mut process = SleepGuard::spawn();
+    let pid = process.pid();
+    let token = token_for(pid);
+
+    // A bare PID is accepted with --dry-run and must not signal the process.
+    let output = run_cli(&["quit", "--dry-run", &pid.to_string(), "--json"]);
+    assert!(
+        output.status.success(),
+        "dry-run failed: {}\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"dry_run\":true"), "{body}");
+    assert!(body.contains("\"status\":\"quit\""), "{body}");
+    assert!(process.is_running(), "dry-run must not stop the process");
+
+    // The same holds for a token, with the human output too.
+    let output = run_cli(&["quit", "--dry-run", &token]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(
+        stdout(&output).contains("would quit"),
+        "{}",
+        stdout(&output)
+    );
+    assert!(process.is_running(), "dry-run must not stop the process");
+
+    // Quitting with the token signals the real process.
+    let output = run_cli(&["quit", &token, "--json"]);
+    assert!(
+        output.status.success(),
+        "quit failed: {}\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"dry_run\":false"), "{body}");
+    assert!(body.contains("\"status\":\"quit\""), "{body}");
+    let status = process
+        .wait_for_exit(Duration::from_secs(5))
+        .expect("quit must stop the process");
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+}
+
+#[test]
+fn quit_group_stops_matching_process_and_dry_run_stops_nothing() {
+    let fixture = Fixture::new();
+    let process = DetachedGuard::spawn(&fixture.path, "300");
+
+    // A process macOS holds responsible for an app joins that app's group,
+    // even when detached. Only test the named-group path when this process is
+    // in a group of its own.
+    let mut monitor = monirust::monitor::Monitor::new();
+    monitor.refresh();
+    let group_name = monitor
+        .processes()
+        .find(|tracked| tracked.pid == process.pid)
+        .and_then(|tracked| monitor.group(tracked.group))
+        .map(|group| group.name.clone());
+    if group_name.as_deref() != Some(fixture.name.as_str()) {
+        eprintln!(
+            "skipping group quit assertion: fixture joined {:?}",
+            group_name
+        );
+        return;
+    }
+
+    let output = run_cli(&["quit", "--dry-run", "--group", &fixture.name, "--json"]);
+    assert!(
+        output.status.success(),
+        "dry-run group failed: {}\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"dry_run\":true"), "{body}");
+    assert!(body.contains("\"status\":\"quit\""), "{body}");
+    assert!(process.is_running(), "dry-run must not stop the group");
+
+    let output = run_cli(&["quit", "--group", &fixture.name, "--json"]);
+    assert!(
+        output.status.success(),
+        "quit group failed: {}\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"status\":\"quit\""), "{body}");
+    assert!(
+        process.wait_for_exit(Duration::from_secs(5)),
+        "quit --group must stop the process"
+    );
+}
+
+#[test]
+fn force_quit_sends_sigkill() {
+    let mut process = SleepGuard::spawn();
+    let token = token_for(process.pid());
+    let output = run_cli(&["quit", "--force", &token, "--json"]);
+    assert!(
+        output.status.success(),
+        "force quit failed: {}\n{}",
+        stderr(&output),
+        stdout(&output)
+    );
+    assert!(stdout(&output).contains("\"force\":true"));
+    let status = process
+        .wait_for_exit(Duration::from_secs(5))
+        .expect("force quit must stop the process");
+    assert_eq!(status.signal(), Some(libc::SIGKILL), "{status:?}");
+}
+
+#[test]
+fn bare_pid_without_dry_run_is_refused_and_stops_nothing() {
+    let mut process = SleepGuard::spawn();
+    let output = run_cli(&["quit", &process.pid().to_string(), "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(3),
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"status\":\"refused\""), "{body}");
+    assert!(
+        body.contains("\"reason\":\"bare_pid_requires_dry_run\""),
+        "{body}"
+    );
+    assert!(process.is_running(), "a refused quit must stop nothing");
+}
+
+#[test]
+fn ancestor_is_refused_with_its_own_exit_code() {
+    let pid = std::process::id();
+    let token = token_for(pid);
+    let output = run_cli(&["quit", &token, "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"status\":\"refused\""), "{body}");
+    assert!(body.contains("\"reason\":\"ancestor\""), "{body}");
+}
+
+#[test]
+fn macos_group_is_refused_with_its_own_exit_code() {
+    let output = run_cli(&["quit", "--group", "macOS", "--dry-run", "--json"]);
+    assert_eq!(
+        output.status.code(),
+        Some(5),
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"status\":\"refused\""), "{body}");
+    assert!(body.contains("\"reason\":\"macos_group\""), "{body}");
+    assert!(!body.contains("\"status\":\"quit\""), "{body}");
+}
+
+#[test]
+fn stale_token_reports_already_gone() {
+    let mut process = SleepGuard::spawn();
+    let token = token_for(process.pid());
+    process.child.kill().expect("kill sleep");
+    process.child.wait().expect("reap sleep");
+    let output = run_cli(&["quit", &token, "--json"]);
+    assert!(
+        output.status.success(),
+        "stdout: {}\nstderr: {}",
+        stdout(&output),
+        stderr(&output)
+    );
+    let body = stdout(&output);
+    assert!(body.contains("\"status\":\"already_gone\""), "{body}");
+}
+
+#[test]
+fn inspect_missing_process_is_an_error_in_json() {
+    let pid = 2_000_000_000u32;
+    let output = run_cli(&["inspect", &pid.to_string(), "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let body = stdout(&output);
+    assert!(body.contains("\"schema_version\":1"), "{body}");
+    assert!(body.contains("\"error\":\"not_found\""), "{body}");
+}

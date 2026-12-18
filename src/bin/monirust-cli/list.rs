@@ -1,0 +1,206 @@
+//! `list` (the default command): today's table and flags, plus JSON.
+
+use std::time::Duration;
+
+use monirust::format::{self, MISSING};
+use monirust::group::Kind;
+use monirust::monitor::{Column, Filter, Hidden, Monitor, Sort};
+
+use crate::json::Json;
+use crate::{SCHEMA_VERSION, kind_id, percent_json, token_and_time};
+
+pub const HELP: &str = "\
+Usage: monirust-cli [list] [flags] [--json]
+
+Prints one row per group (sorted by memory by default), the same table as
+monirust.
+
+Flags:
+  --cpu          sort by CPU instead of memory
+  --expand       list the processes inside each group (human output)
+  --top N        show only the first N groups
+  --filter TEXT  show only groups and processes whose name contains TEXT
+  --hide-macos   hide the macOS group
+  --hide-apple   hide apps signed by Apple
+  --json         print JSON instead of the table
+
+JSON (--json), schema_version 1:
+  groups[]        name, kind (app|system|other), bundle, process_count,
+                  unreadable, cpu_percent (null when unreadable), memory_bytes
+                  (null when unreadable), processes[]
+  processes[]     token, pid, name, start_time, cpu_percent, memory_bytes
+  totals          processes, groups (whole machine, matching the footer)
+  token           \"PID:START_NS\"; pass it to inspect or quit.
+
+Exit codes:
+  0  success
+  2  usage error
+
+Recommended order for agents:
+  unknown | candidates -> inspect <process> -> quit --dry-run <process> -> quit <process>.
+";
+
+#[derive(Default)]
+struct Options {
+    sort: Sort,
+    expand: bool,
+    top: usize,
+    filter: Filter,
+    hidden: Hidden,
+    json: bool,
+}
+
+pub fn run(args: &[String]) -> i32 {
+    if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{HELP}");
+        return 0;
+    }
+    let mut options = Options {
+        top: usize::MAX,
+        ..Options::default()
+    };
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--cpu" => options.sort.column = Column::Cpu,
+            "--expand" => options.expand = true,
+            "--hide-macos" => options.hidden.macos = true,
+            "--hide-apple" => options.hidden.apple = true,
+            "--json" => options.json = true,
+            "--top" => match args.next().and_then(|value| value.parse().ok()) {
+                Some(count) => options.top = count,
+                None => return usage("--top needs a number"),
+            },
+            "--filter" => match args.next() {
+                Some(text) => options.filter = Filter::new(text),
+                None => return usage("--filter needs TEXT"),
+            },
+            other => return usage(&format!("unknown option '{other}'")),
+        }
+    }
+
+    // CPU usage is a rate, so it needs two samples.
+    let mut monitor = Monitor::new();
+    monitor.refresh();
+    std::thread::sleep(Duration::from_secs(1));
+    monitor.refresh();
+
+    let mut groups = Vec::new();
+    monitor.visible_groups(options.sort, &options.filter, options.hidden, &mut groups);
+    if options.json {
+        let mut objects = Vec::new();
+        for id in groups.iter().take(options.top).copied() {
+            let Some(group) = monitor.group(id) else {
+                continue;
+            };
+            let mut members = Vec::new();
+            monitor.visible_members(id, options.sort, &options.filter, &mut members);
+            let processes = members
+                .iter()
+                .filter_map(|&pid| monitor.process(pid))
+                .map(|process| {
+                    let start_ns =
+                        monirust::sys::short_info(process.pid).and_then(|info| info.start_ns);
+                    let (token, start_time) = token_and_time(process.pid, start_ns);
+                    Json::object([
+                        ("token", token),
+                        ("pid", Json::UInt(process.pid as u64)),
+                        ("name", Json::string(&process.name)),
+                        ("start_time", start_time),
+                        ("cpu_percent", percent_json(process.cpu)),
+                        ("memory_bytes", Json::opt_u64(process.memory)),
+                    ])
+                })
+                .collect::<Vec<_>>();
+            objects.push(Json::object([
+                ("name", Json::string(&group.name)),
+                ("kind", Json::string(kind_id(group.kind()))),
+                (
+                    "bundle",
+                    Json::opt_string(group.key.bundle().map(str::to_owned)),
+                ),
+                ("process_count", Json::UInt(group.members.len() as u64)),
+                ("unreadable", Json::UInt(group.unreadable as u64)),
+                ("cpu_percent", percent_json(group.readable_cpu())),
+                ("memory_bytes", Json::opt_u64(group.readable_memory())),
+                ("processes", Json::Array(processes)),
+            ]));
+        }
+        let output = Json::object([
+            ("schema_version", Json::UInt(SCHEMA_VERSION)),
+            ("groups", Json::Array(objects)),
+            (
+                "totals",
+                Json::object([
+                    ("processes", Json::UInt(monitor.process_count() as u64)),
+                    ("groups", Json::UInt(monitor.group_count() as u64)),
+                ]),
+            ),
+        ]);
+        crate::print_json(&output);
+        return 0;
+    }
+
+    let mut members = Vec::new();
+    println!(
+        "{:<34} {:>5} {:>7} {:>10}",
+        "NAME", "PROCS", "CPU %", "MEMORY"
+    );
+    for &id in groups.iter().take(options.top) {
+        let Some(group) = monitor.group(id) else {
+            continue;
+        };
+        print_group(group);
+        if options.expand {
+            monitor.visible_members(id, options.sort, &options.filter, &mut members);
+            for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
+                let label = format!("{:>6} {}", process.pid, process.name);
+                println!(
+                    "  {:<32} {:>5} {:>7} {:>10}",
+                    truncate(&label, 32),
+                    "",
+                    process.cpu.map_or(MISSING.to_owned(), format::cpu),
+                    process.memory.map_or(MISSING.to_owned(), format::memory),
+                );
+            }
+        }
+    }
+    println!(
+        "\n{} processes in {} groups",
+        monitor.process_count(),
+        monitor.group_count()
+    );
+    0
+}
+
+fn print_group(group: &monirust::monitor::TrackedGroup) {
+    let note = match (group.unreadable, group.kind()) {
+        (0, Kind::App | Kind::Other) => String::new(),
+        (0, Kind::System) => "  (system)".to_owned(),
+        (hidden, _) => format!("  ({hidden} not readable without root)"),
+    };
+    println!(
+        "{:<34} {:>5} {:>7} {:>10}{note}",
+        truncate(&group.name, 34),
+        group.members.len(),
+        group.readable_cpu().map_or(MISSING.to_owned(), format::cpu),
+        group
+            .readable_memory()
+            .map_or(MISSING.to_owned(), format::memory),
+    );
+}
+
+fn truncate(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        text.to_owned()
+    } else {
+        let mut short: String = text.chars().take(width - 1).collect();
+        short.push('…');
+        short
+    }
+}
+
+fn usage(message: &str) -> i32 {
+    eprintln!("monirust-cli list: {message}\n\n{HELP}");
+    2
+}
