@@ -5,6 +5,7 @@
 
 use std::fmt::Write;
 
+use monirust::group::Kind;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 
@@ -31,11 +32,15 @@ pub fn title(name: &str) -> String {
 }
 
 /// The name a row stands for: the app name of a group, the executable name
-/// of a process.
+/// of a process. None for the macOS group, which is no app to search for.
 pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
     let state = controller.state();
     match row {
-        Row::Group(id) => state.monitor.group(id).map(|group| group.name.clone()),
+        Row::Group(id) => state
+            .monitor
+            .group(id)
+            .filter(|group| group.kind() != Kind::System)
+            .map(|group| group.name.clone()),
         Row::Process(pid) => state
             .monitor
             .process(pid)

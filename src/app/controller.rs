@@ -680,6 +680,7 @@ impl Controller {
         // SAFETY: the controller outlives the menu.
         unsafe { search.setTarget(Some(self)) };
         menu.addItem(&search);
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
         // SAFETY: `quitProcess:` takes a sender, as actions do.
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1150,8 +1151,8 @@ impl Controller {
         Some(Retained::into_super(cell))
     }
 
-    /// The row a quit command applies to: the right-clicked row, else the
-    /// selected one.
+    /// The row a row command (Quit, Search the Web) applies to: the
+    /// right-clicked row, else the selected one.
     pub fn target_row(&self) -> Option<Row> {
         let outline = &self.ivars().ui.get()?.outline;
         let clicked = outline.clickedRow();
