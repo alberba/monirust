@@ -267,12 +267,11 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     println!(
-        "PID:         {pid}\nToken:       {}\nName:        {}\nPath:        {}\nUser:        {} ({})\nParent:      {}\nStarted:     {}\nZombie:      {}\nIdentity:    {}\nGroup:       {} [{}]{}",
+        "PID:         {pid}\nToken:       {}\nName:        {}\nPath:        {}\nUser:        {}\nParent:      {}\nStarted:     {}\nZombie:      {}\nIdentity:    {}\nGroup:       {} [{}]{}",
         token_text.as_deref().unwrap_or(MISSING),
         tracked.name,
         path.as_deref().unwrap_or(MISSING),
         user.as_deref().unwrap_or(MISSING),
-        info.uid,
         info.ppid,
         start_text.as_deref().unwrap_or(MISSING),
         if info.zombie { "yes" } else { "no" },
