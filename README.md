@@ -60,7 +60,8 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 - **Find the culprit in a second.** Click a column to sort; press ⌘F to filter
   by name or PID.
 - **Spot what does not belong.** Anything that is not part of an app or of
-  macOS gets a row of its own, named after its executable.
+  macOS gets a row of its own, named after its executable. Processes an app
+  left running after it quit are marked **Abandoned** and can be quit together.
 - **The whole machine at a glance.** CPU split, memory used, cached files and
   swap sit below the table.
 
@@ -82,9 +83,10 @@ numbers will differ.</sub>
 - **It sleeps when you are not looking.** Sampling runs every two seconds only
   while the window can be seen, and stops when it is hidden, minimised or
   covered by another window.
-- **Read once, reuse.** A process's name, path, group and icon are read when
-  it first appears. Later samples cost one identity check per process, which
-  also catches reused PIDs, plus one usage read.
+- **Read once, reuse.** A process's name, path, group, icon, arguments and
+  environment are read when it first appears; standard descriptors are checked
+  only for candidate orphans and cached. Later samples cost one identity check
+  per process, which also catches reused PIDs, plus one usage read.
 - **Rows are updated in place.** Only the figures that changed are redrawn, so
   the selection, expanded groups and scroll position stay put.
 
@@ -146,6 +148,8 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 | See what changed | Help › What's New |
+| Quit processes left behind by closed apps | The toolbar button showing how many, or View › Quit Abandoned Processes… |
+| Never mark a program as abandoned | Right-click the process row → Never Mark as Abandoned; click again to undo |
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
 hides every app whose code is signed by Apple (Finder, Safari, Mail, Xcode…),
@@ -162,6 +166,35 @@ hidden. Hidden rows stay hidden while searching.
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
 the processes that keep your session running.
+
+### Processes left behind by closed apps
+
+When an app quits or crashes, a process it started can keep running. launchd
+adopts it and its responsible app is gone, so without help it would drift into
+a row of its own. monirust marks it **Abandoned** in its app's group when all
+of these hold:
+
+- it belongs to your user;
+- its environment names an app bundle (`__CFBundleIdentifier`);
+- its parent is launchd and its responsible process has quit;
+- its stdin, stdout and stderr are all pipes or sockets whose other end is
+  closed.
+
+A process writing to a file (`nohup`), a terminal or `/dev/null` is never
+marked. Hover over a marked row for the reason and how long it has been
+running.
+
+**Quit Abandoned Processes…** in the View menu, or the toolbar button that
+appears with their count, lists each one with its name, app, reason and
+memory. Every process starts ticked. On confirmation monirust checks each
+ticked process again, skips any that no longer meets the conditions or whose
+PID now names another process, sends SIGTERM, then SIGKILL after a few seconds
+to those still running, and reports how many quit, were already gone or were
+skipped. Nothing is quit without the confirmation sheet.
+
+To stop a program from ever being marked, right-click its process row and
+choose **Never Mark as Abandoned**. The choice is stored by executable path
+and arguments, survives restarts, and can be undone from the same menu.
 
 ### Command line
 
@@ -188,15 +221,19 @@ Each process goes to the first rule that matches:
 | 1 | its executable is inside an `.app` bundle | that app, taking the outermost bundle so nested helper apps join their parent |
 | 2 | the process macOS holds responsible for it belongs to an app | that app |
 | 3 | one of its ancestors belongs to an app | that app |
-| 4 | it is an operating system process | the single **macOS** group |
-| 5 | none of the above | a group named after the executable |
+| 4 | the `__CFBundleIdentifier` in its environment resolves to an installed, user-facing app | that app |
+| 5 | it is an operating system process | the single **macOS** group |
+| 6 | none of the above | a group named after the executable |
 
 Agents that macOS ships as bundles under `/System/Library/`, such as Dock or
-Control Center, do not count as apps under rule 1; Finder does.
+Control Center, do not count as apps under rule 1; Finder does. Their bundle
+identifiers are ignored under rule 4 too.
 
 Rule 2 is why a system service working for your browser is charged to the
 browser, and rule 3 is why everything you start from a terminal is charged to
-that terminal. Rule 5 is where an unknown process stands out on its own row.
+that terminal. Rules 1–3 keep priority over rule 4, which attaches processes
+launchd adopted or detached themselves to the app whose environment they
+carry. Rule 6 is where an unknown process stands out on its own row.
 
 ## Known limitations
 

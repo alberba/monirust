@@ -84,14 +84,14 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ### Window and toolbar
 
-Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button, flexible space, the filter control, the search field. Closing the window quits the app, so nothing keeps running in the background.
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; flexible space; the filter control; the search field. Closing the window quits the app, so nothing keeps running in the background.
 
 ### Process outline
 
 `NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column).
 
 - **Group row:** disclosure triangle, icon, name, summed % CPU, summed memory, process count. PID is blank.
-- **Process row:** indented under its group, no icon, name, its own % CPU, memory and PID. Process count is blank.
+- **Process row:** indented under its group, no icon, name, its own % CPU, memory and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
 - **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
 - **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort. Only the text of loaded rows whose rounded figures changed is rewritten.
 
@@ -116,6 +116,10 @@ SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q)
 
 View › Search the Web for “name” (⇧⌘G) and the row's context menu, above a separator and Quit Process…. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
 
+### Quit Abandoned Processes
+
+View › Quit Abandoned Processes…, and a toolbar button that appears only while some process is abandoned and shows the count next to SF Symbol `xmark.octagon.fill`. Both open the same confirmation sheet. The menu command is disabled when there is nothing abandoned. The process row's context menu offers **Never Mark as Abandoned** with a checkmark when the choice is on; clicking it again undoes it. The choice is stored in `NSUserDefaults` by executable path and arguments.
+
 ### Confirmation sheet
 
 `NSAlert` as a window sheet, warning style. Buttons, in order: **Quit** (default, Return), **Force Quit**, **Cancel** (Escape).
@@ -128,6 +132,10 @@ View › Search the Web for “name” (⇧⌘G) and the row's context menu, abo
 
 `NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. The informative text is empty; the body is a non-editable, selectable `NSTextView` accessory view 400 pt wide, its height fitting the content and scrolling only when taller than 60% of the window height. Each note is one list entry: a typographic `•` in `secondaryLabelColor`, the short title in semibold system font, and its sentence in regular system font in `secondaryLabelColor` on the line below, aligned with the title at a 16 pt hanging indent and wrapped the same way, with 8 pt between entries. Generic Markdown release bodies use the same list: `#`/`##` headings become semibold section labels, `*`/`-` bullets keep `**bold**` and clickable `[text](url)` or bare links, and auto-generated GitHub `by @user in <url>` fragments are dropped cleanly; `**Full Changelog**: <url>` becomes a "Full Changelog" link. All colours are semantic, so light, dark and Increase Contrast follow the system. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
 
+### Abandoned processes sheet
+
+`NSAlert` as a window sheet, warning style, with a scrollable accessory list. Buttons: **Quit** (default, Return), **Cancel** (Escape). Each row has a checkbox, ticked by default, `name (PID n) — App — memory` as its title, and the reason below in secondary text. Confirming rechecks each ticked process, sends SIGTERM, sends SIGKILL after three seconds to those still alive, and opens a result sheet reporting how many quit, were already gone or were skipped. Processes that no longer meet the conditions or whose PID names another process are skipped and never signalled.
+
 ### Summary bar
 
 Three panels below the table, spread evenly, labels in secondary text on the left and figures aligned right:
@@ -138,7 +146,7 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout.
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…, Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout.
 
 ## Do and don't
 
@@ -168,7 +176,7 @@ From back to front: window background (summary bar) → table rows (alternating)
 
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Process rows:** no icon; indentation marks them.
-- **Toolbar:** SF Symbols only (`xmark.octagon`, `line.horizontal.3.decrease.circle` / `.fill` for the filter control), rendered by the toolbar in the system style.
+- **Toolbar:** SF Symbols only (`xmark.octagon` for Quit, `xmark.octagon.fill` for Quit Abandoned with its count, `line.horizontal.3.decrease.circle` / `.fill` for the filter control), rendered by the toolbar in the system style.
 - **Notes lists:** a typographic `•` in `secondaryLabelColor` for each entry; no SF Symbol.
 - **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
 
@@ -212,10 +220,13 @@ Where each part of this reference lives in the code:
 | Data source, refresh, search, sort, filters, toolbar items | `src/app/controller.rs` |
 | Visibility filtering and hidden counts | `src/monitor.rs` |
 | Code-signature classification (Apple, Developer ID, App Store, ad hoc, unsigned) | `src/signature.rs` |
-| Confirmation sheet and quitting | `src/app/quit.rs` |
+| Confirmation sheets and quitting | `src/app/quit.rs` |
 | Search the Web | `src/app/web.rs` |
 | What's New sheet and launch record | `src/app/whats_new.rs` |
 | Release notes parsing and launch rule | `src/release_notes.rs`, `release-notes/README.md` |
 | Menu bar | `src/app/menu.rs` |
-| Number formats | `src/format.rs` |
+| Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
+| Bundle identifier resolution | `src/bundle.rs` |
+| Process environment and descriptor reads | `src/sys.rs` |
+| Number and age formats | `src/format.rs` |
 | App icon rendering | `examples/render_icon.rs`, `scripts/bundle.sh` |
