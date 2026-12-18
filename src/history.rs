@@ -27,8 +27,20 @@ pub enum Ink {
     Orange,
 }
 
-/// What a graph draws: how many series, how they combine and their colours.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How a graph maps raw values to its height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scale {
+    /// Values are divided by this fixed maximum, which fills the height.
+    Fixed(f32),
+    /// Values are divided by the peak in the visible history: the highest
+    /// sum of the series in [`Mode::Stacked`], or the highest single series
+    /// in [`Mode::Overlaid`]. Samples with a gap are ignored.
+    PeakOfHistory,
+}
+
+/// What a graph draws: how many series, how they combine, their colours and
+/// how their values map to the height.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GraphSpec {
     /// How the series combine.
     pub mode: Mode,
@@ -39,19 +51,26 @@ pub struct GraphSpec {
     pub inks: &'static [Ink],
     /// Whether each sample picks its own colour from `inks`.
     pub per_sample_ink: bool,
+    /// How raw values map to the height of the graph.
+    pub scale: Scale,
 }
 
-/// One sample: each series as a fraction of the graph's full height
-/// (`0.0..=1.0`), plus the palette index when the graph is coloured sample by
-/// sample.
+/// One sample: each series as a raw value in the same units as the graph's
+/// [`Scale`], the palette index when the graph is coloured sample by sample,
+/// and whether the sample has no value.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Reading {
     pub values: [f32; MAX_SERIES],
     pub ink: u8,
+    /// True for a sample with no value (for example the first sample after a
+    /// pause): it keeps its place on the time axis, but the graph leaves its
+    /// column blank and it does not affect auto-scaling.
+    pub gap: bool,
 }
 
 impl Reading {
-    /// Builds a reading from the leading values; remaining series stay zero.
+    /// Builds a reading from the leading raw values; remaining series stay
+    /// zero.
     pub fn new(values: &[f32], ink: u8) -> Self {
         let mut reading = Reading {
             ink,
@@ -61,6 +80,59 @@ impl Reading {
             *slot = *value;
         }
         reading
+    }
+
+    /// Builds a sample with no value, drawn as a gap.
+    pub fn no_value(ink: u8) -> Self {
+        Reading {
+            ink,
+            gap: true,
+            ..Reading::default()
+        }
+    }
+}
+
+/// Highest value the vertical axis shows for a graph with `scale`, `mode` and
+/// `series` over the visible `history`. Returns `0.0` when there is nothing
+/// to scale.
+pub fn scale_max(scale: Scale, mode: Mode, series: usize, history: &History) -> f32 {
+    match scale {
+        Scale::Fixed(max) => {
+            if max.is_finite() && max > 0.0 {
+                max
+            } else {
+                0.0
+            }
+        }
+        Scale::PeakOfHistory => {
+            let series = series.min(MAX_SERIES);
+            let mut peak = 0.0_f32;
+            for sample in history.iter() {
+                if sample.gap {
+                    continue;
+                }
+                let value = match mode {
+                    Mode::Stacked => sample
+                        .values
+                        .iter()
+                        .take(series)
+                        .copied()
+                        .filter(|value| value.is_finite() && *value > 0.0)
+                        .sum::<f32>(),
+                    Mode::Overlaid => sample
+                        .values
+                        .iter()
+                        .take(series)
+                        .copied()
+                        .filter(|value| value.is_finite())
+                        .fold(0.0_f32, f32::max),
+                };
+                if value.is_finite() && value > peak {
+                    peak = value;
+                }
+            }
+            peak
+        }
     }
 }
 
@@ -173,6 +245,63 @@ mod tests {
         assert_eq!(&reading.values[..3], &[0.25, 0.5, 0.75]);
         assert_eq!(reading.values[3], 0.0);
         assert_eq!(reading.ink, 2);
+        assert!(!reading.gap);
+        let gap = Reading::no_value(1);
+        assert!(gap.gap);
+        assert_eq!(gap.ink, 1);
+        assert_eq!(gap.values, [0.0; MAX_SERIES]);
+    }
+
+    #[test]
+    fn fixed_scale_uses_its_maximum() {
+        let history = History::with_capacity(2);
+        assert_eq!(
+            scale_max(Scale::Fixed(100.0), Mode::Stacked, 2, &history),
+            100.0
+        );
+        assert_eq!(
+            scale_max(Scale::Fixed(-5.0), Mode::Stacked, 2, &history),
+            0.0
+        );
+        assert_eq!(
+            scale_max(Scale::Fixed(f32::NAN), Mode::Stacked, 2, &history),
+            0.0
+        );
+    }
+
+    #[test]
+    fn peak_of_history_scales_to_the_visible_samples_only() {
+        let mut history = History::with_capacity(3);
+        history.push(Reading::new(&[20.0, 30.0], 0));
+        history.push(Reading::no_value(0));
+        history.push(Reading::new(&[10.0, 5.0], 0));
+        // Stacked uses the sum of the series and ignores gap samples.
+        assert_eq!(
+            scale_max(Scale::PeakOfHistory, Mode::Stacked, 2, &history),
+            50.0
+        );
+        // Overlaid uses the largest single series.
+        assert_eq!(
+            scale_max(Scale::PeakOfHistory, Mode::Overlaid, 2, &history),
+            30.0
+        );
+        // Only the samples that fit count: the peak drops when it scrolls out.
+        history.push(Reading::new(&[15.0, 15.0], 0));
+        assert_eq!(
+            scale_max(Scale::PeakOfHistory, Mode::Stacked, 2, &history),
+            30.0
+        );
+        assert_eq!(
+            scale_max(Scale::PeakOfHistory, Mode::Overlaid, 2, &history),
+            15.0
+        );
+        // Non-finite values are ignored.
+        let mut odd = History::with_capacity(1);
+        odd.push(Reading::new(&[f32::NAN, 12.0], 0));
+        assert_eq!(
+            scale_max(Scale::PeakOfHistory, Mode::Overlaid, 2, &odd),
+            12.0
+        );
     }
 
     #[test]

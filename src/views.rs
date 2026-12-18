@@ -7,7 +7,7 @@
 //! stay as they are.
 
 use crate::format::{MISSING, Memory};
-use crate::history::{GraphSpec, Ink, Mode, Reading};
+use crate::history::{GraphSpec, Ink, Mode, Reading, Scale};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
 
 /// One panel of the bottom summary bar.
@@ -174,15 +174,17 @@ pub struct Counts {
 /// A history graph of the bottom panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GraphKind {
-    /// CPU load over time: user and system stacked as shares of the machine.
+    /// CPU load over time: user and system stacked as percentages of the
+    /// machine.
     Cpu,
-    /// Memory pressure over time: memory used as a share of physical memory,
-    /// coloured by the system's pressure level.
+    /// Memory pressure over time: the share of memory the system reports as
+    /// under pressure (`100 - kern.memorystatus_level`), coloured by the
+    /// system's pressure level.
     Memory,
 }
 
 impl GraphKind {
-    /// How this graph is drawn: series count, stacking and colours.
+    /// How this graph is drawn: series count, stacking, colours and scale.
     pub fn spec(self) -> GraphSpec {
         match self {
             GraphKind::Cpu => GraphSpec {
@@ -190,30 +192,31 @@ impl GraphKind {
                 series: 2,
                 inks: &[Ink::Blue, Ink::Red],
                 per_sample_ink: false,
+                scale: Scale::Fixed(100.0),
             },
             GraphKind::Memory => GraphSpec {
                 mode: Mode::Overlaid,
                 series: 1,
-                inks: &[Ink::Green, Ink::Yellow, Ink::Red],
+                inks: &[Ink::Green, Ink::Orange, Ink::Red],
                 per_sample_ink: true,
+                scale: Scale::Fixed(100.0),
             },
         }
     }
 
-    /// One sample of this graph from the current whole-machine summary.
+    /// One sample of this graph from the current whole-machine summary, as
+    /// raw values in the units of the graph's scale.
     pub fn reading(self, summary: &Summary) -> Reading {
         match self {
-            GraphKind::Cpu => {
-                Reading::new(&[summary.cpu_user / 100.0, summary.cpu_system / 100.0], 0)
-            }
+            GraphKind::Cpu => Reading::new(&[summary.cpu_user, summary.cpu_system], 0),
             GraphKind::Memory => {
-                let physical = summary.memory.physical;
-                let used = if physical == 0 {
-                    0.0
-                } else {
-                    summary.memory.used as f32 / physical as f32
-                };
-                Reading::new(&[used], summary.pressure.index())
+                let ink = summary.pressure.index();
+                match summary.pressure_free_percent {
+                    // Pressure used: (100 - free percent), a share of 100 on
+                    // the graph's Fixed(100) scale.
+                    Some(free) => Reading::new(&[100.0 - free], ink),
+                    None => Reading::no_value(ink),
+                }
             }
         }
     }
@@ -440,11 +443,13 @@ mod tests {
         assert_eq!(cpu.series, 2);
         assert_eq!(cpu.inks, &[Ink::Blue, Ink::Red]);
         assert!(!cpu.per_sample_ink);
+        assert_eq!(cpu.scale, Scale::Fixed(100.0));
 
         let memory = GraphKind::Memory.spec();
         assert_eq!(memory.series, 1);
-        assert_eq!(memory.inks, &[Ink::Green, Ink::Yellow, Ink::Red]);
+        assert_eq!(memory.inks, &[Ink::Green, Ink::Orange, Ink::Red]);
         assert!(memory.per_sample_ink);
+        assert_eq!(memory.scale, Scale::Fixed(100.0));
     }
 
     #[test]
@@ -460,14 +465,16 @@ mod tests {
                 swap_used: 50,
             },
             pressure: crate::sys::MemoryPressure::Warning,
-            pressure_free_percent: None,
+            pressure_free_percent: Some(30.0),
             threads: None,
         };
         let cpu = GraphKind::Cpu.reading(&summary);
-        assert!((cpu.values[0] - 0.25).abs() < 1e-6);
-        assert!((cpu.values[1] - 0.10).abs() < 1e-6);
+        assert_eq!(&cpu.values[..2], &[25.0, 10.0]);
+        assert!(!cpu.gap);
         let memory = GraphKind::Memory.reading(&summary);
-        assert!((memory.values[0] - 0.4).abs() < 1e-6);
+        // 100 - 30 % free = 70 % pressure used, plotted as 0.7 of the height.
+        assert_eq!(memory.values[0], 70.0);
+        assert!(!memory.gap);
         assert_eq!(memory.ink, 1, "warning is the second palette colour");
 
         let mut critical = summary;
@@ -475,8 +482,10 @@ mod tests {
         assert_eq!(GraphKind::Memory.reading(&critical).ink, 2);
         critical.pressure = crate::sys::MemoryPressure::Normal;
         assert_eq!(GraphKind::Memory.reading(&critical).ink, 0);
-        critical.memory.physical = 0;
-        assert_eq!(GraphKind::Memory.reading(&critical).values[0], 0.0);
+        critical.pressure_free_percent = None;
+        let missing = GraphKind::Memory.reading(&critical);
+        assert!(missing.gap, "an unavailable sysctl is a gap, not zero");
+        assert_eq!(missing.ink, 0);
     }
 
     #[test]
@@ -537,7 +546,7 @@ mod tests {
                 swap_used: 2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
             },
             pressure: crate::sys::MemoryPressure::Normal,
-            pressure_free_percent: None,
+            pressure_free_percent: Some(50.0),
             threads: Some(4110),
         };
         let counts = Counts {
