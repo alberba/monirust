@@ -591,11 +591,16 @@ mod tests {
         let launchd = super::identity(1).unwrap();
         assert_eq!(signal(1, launchd, 0), Err(SignalError::Denied));
         // Signal 0 only checks permission: root's processes are off limits.
+        // A daemon launchd started as root, not a setuid tool such as `top`
+        // or `ps` that this user launched (its real uid is ours, so the
+        // kernel lets us signal it).
         let mut pids = Vec::new();
         list_pids(&mut pids);
         let root = pids
             .into_iter()
-            .find(|&pid| pid > 1 && short_info(pid).is_some_and(|info| info.uid == 0))
+            .find(|&pid| {
+                pid > 1 && short_info(pid).is_some_and(|info| info.uid == 0 && info.ppid == 1)
+            })
             .expect("a root process");
         let root_identity = super::identity(root).unwrap();
         assert_eq!(signal(root, root_identity, 0), Err(SignalError::Denied));
