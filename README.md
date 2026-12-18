@@ -195,6 +195,10 @@ cargo run --release --bin monirust-cli -- summary --json
 cargo run --release --bin monirust-cli -- inspect 1234 --json
 cargo run --release --bin monirust-cli -- unknown --json
 cargo run --release --bin monirust-cli -- candidates --json
+cargo run --release --bin monirust-cli -- launch-items --json
+cargo run --release --bin monirust-cli -- launch-items disable --dry-run <label>
+cargo run --release --bin monirust-cli -- launch-items disable <label>
+cargo run --release --bin monirust-cli -- launch-items enable <label>
 cargo run --release --bin monirust-cli -- quit --dry-run <token>
 cargo run --release --bin monirust-cli -- quit <token>
 ```
@@ -203,9 +207,11 @@ cargo run --release --bin monirust-cli -- quit <token>
 | --- | --- |
 | `list` (default) | Today's table and flags, plus `--json`. |
 | `summary` | Whole-machine CPU, memory and swap. |
-| `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage. |
+| `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage and the launch item that started it, if any. |
 | `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed or running from temporary folders, Downloads or hidden directories, each with its reasons. |
 | `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, standalone processes whose parent app or terminal exited and whose responsible process is gone, groups of identical leftover standalone processes (same executable path and arguments, also meeting another reason), and heavy idle standalone processes (never app processes). |
+| `launch-items` | Launch agents and daemons from the Library property lists: label, defining file, program, signer, loaded/running state and PID, and reasons when the program is missing, unsigned or flagged by `unknown`. |
+| `launch-items disable <label>` / `launch-items enable <label>` | Stop a launch agent of the current user and keep it stopped, or undo it; `--dry-run` prints the exact `launchctl` commands. |
 | `quit <process>…` / `quit --group <name\|bundle>` | Polite quit (regular apps are asked to quit as from their Quit menu; other processes get `SIGTERM`), or `--force` with `SIGKILL`; `--dry-run` prints `would_quit` and signals nothing. |
 
 Every command accepts `--json`; each object carries `"schema_version": 1` and
@@ -221,6 +227,20 @@ more than one group exits 2 with `ambiguous_group`, and a group containing
 `monirust-cli` or one of its ancestors is refused whole. Every process is
 reported as quit, would quit, asked to quit, follows app, already gone or refused. The CLI
 never needs root and never deletes files.
+
+`launch-items` reads the property lists in `~/Library/LaunchAgents`,
+`/Library/LaunchAgents` and `/Library/LaunchDaemons` (XML or binary, through
+CoreFoundation) and combines them with `launchctl` for loaded/running state and
+PID; `--all` adds Apple's items in `/System/Library/LaunchAgents` and
+`/System/Library/LaunchDaemons`. It flags a program that is missing, unsigned,
+signed ad hoc, or in a temporary, Downloads or hidden directory, using the same
+reason IDs as `unknown`. `disable` and `enable` touch only the current user's
+agents in `~/Library/LaunchAgents`, with `launchctl disable`/`enable` and
+`bootout`/`bootstrap`; no file is edited or deleted, and `enable` reverses
+`disable`. Machine-wide items in `/Library` and Apple's items in
+`/System/Library` are listed (Apple's with `--all`) but refused for changes
+with distinct exit codes (3 and 4; see `launch-items --help`). `inspect` names
+the launch item that started a process when it can find one.
 
 `cargo install --path .` installs both `monirust` and `monirust-cli`.
 
@@ -239,11 +259,16 @@ A typical cleanup loop:
 4. Act: `monirust-cli quit <token> --json` (or `quit --group <name|bundle>` for
    a whole monirust group; for a `candidates` group entry, quit each member
    token instead).
+5. If it starts again, check `launch_item` in the inspect output and stop its
+   source: `monirust-cli launch-items disable --dry-run <label> --json`, then
+   `monirust-cli launch-items disable <label> --json`.
 
 `unknown` and `candidates` include tokens in their JSON, so an agent can go
 from finding to quitting without parsing the human tables. `quit` refuses
 anything unsafe before sending a signal, so a dry run previews the same
-refusals and exit codes as the real command.
+refusals and exit codes as the real command. `launch-items disable` and
+`enable` likewise refuse machine-wide and Apple items before running anything,
+so a dry run shows the same refusal and exit code.
 
 ## How processes are grouped
 
@@ -273,6 +298,9 @@ that terminal. Rule 5 is where an unknown process stands out on its own row.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.
+- `launch-items` lists property-list-backed launch items. Login items managed
+  in System Settings by apps (`SMAppService`) have no property list and are not
+  listed.
 
 Open work is tracked in the [issues](https://github.com/alberba/monirust/issues).
 
