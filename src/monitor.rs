@@ -160,6 +160,9 @@ pub struct Summary {
     pub memory: MemoryStats,
     /// Memory pressure level sampled with the memory figures.
     pub pressure: MemoryPressure,
+    /// Percent of memory the system reports as free, from
+    /// `kern.memorystatus_level`; `None` when unavailable.
+    pub pressure_free_percent: Option<f32>,
     /// Threads running on the whole machine, when the view shows them.
     pub threads: Option<u64>,
 }
@@ -384,6 +387,9 @@ pub struct Monitor {
     /// Whether the previous sample read per-process usage, so the first one
     /// after a gap can set a baseline instead of measuring over the gap.
     reads_usage_last: bool,
+    /// Whether the last sample computed fresh machine CPU shares rather than
+    /// only setting the baseline.
+    cpu_fresh: bool,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -847,6 +853,7 @@ impl Monitor {
     }
 
     fn sample_system(&mut self, baseline: bool, needs: Needs, keep_rates: bool) {
+        self.cpu_fresh = false;
         if needs.system_cpu {
             if let Some(ticks) = sys::cpu_ticks() {
                 if keep_rates && self.cpu_ticks.is_some() {
@@ -875,6 +882,7 @@ impl Monitor {
                             self.summary.cpu_user = user as f32 / total * 100.0;
                             self.summary.cpu_system = system as f32 / total * 100.0;
                             self.summary.cpu_idle = idle as f32 / total * 100.0;
+                            self.cpu_fresh = true;
                         }
                         self.cpu_ticks = Some(ticks);
                     }
@@ -899,6 +907,7 @@ impl Monitor {
             self.summary.memory = memory;
         }
         self.summary.pressure = sys::memory_pressure();
+        self.summary.pressure_free_percent = sys::memory_pressure_free_percent();
     }
 
     /// Abandoned processes visible under the hide options.
@@ -982,6 +991,17 @@ impl Monitor {
 
     pub fn summary(&self) -> &Summary {
         &self.summary
+    }
+
+    /// True when the last [`refresh`] computed machine CPU shares over a
+    /// fresh interval. False after [`resume`] or after a view that did not
+    /// sample machine CPU: that sample only set the baseline and kept the
+    /// previous shares.
+    ///
+    /// [`refresh`]: Monitor::refresh
+    /// [`resume`]: Monitor::resume
+    pub fn cpu_shares_fresh(&self) -> bool {
+        self.cpu_fresh
     }
 
     pub fn process_count(&self) -> usize {
@@ -1712,6 +1732,10 @@ mod tests {
         let me = monitor.process(pid).unwrap();
         assert_eq!(me.cpu, None, "no average over the pause");
         assert!(me.memory.is_some(), "memory is current");
+        assert!(
+            !monitor.cpu_shares_fresh(),
+            "machine shares kept from before the pause are not fresh"
+        );
         assert_eq!(monitor.group(group).unwrap().readable_cpu(), None);
         assert!(
             monitor.groups.values().all(|g| g.readable_cpu().is_none()),
@@ -1815,6 +1839,8 @@ mod tests {
             monitor.summary().cpu_idle,
         );
 
+        assert!(monitor.cpu_shares_fresh(), "first sample covers since boot");
+
         // Switch to Memory view: machine CPU figures are no longer read.
         let memory_view = Needs {
             memory: true,
@@ -1822,6 +1848,7 @@ mod tests {
             ..Needs::NONE
         };
         monitor.refresh(memory_view);
+        assert!(!monitor.cpu_shares_fresh());
 
         // Back to CPU: the first sample is a baseline, so the old shares
         // stay instead of averaging the time in between.
@@ -1834,6 +1861,7 @@ mod tests {
             ),
             shares
         );
+        assert!(!monitor.cpu_shares_fresh());
         // The next sample measures a fresh interval. Resetting the stored
         // baseline ticks makes the test independent of the clock's tick rate.
         monitor.cpu_ticks = Some(CpuTicks::default());
@@ -1841,6 +1869,7 @@ mod tests {
         let total =
             monitor.summary().cpu_user + monitor.summary().cpu_system + monitor.summary().cpu_idle;
         assert!((total - 100.0).abs() < 0.5);
+        assert!(monitor.cpu_shares_fresh());
     }
 
     #[test]

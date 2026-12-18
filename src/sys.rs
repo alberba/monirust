@@ -991,6 +991,12 @@ pub fn memory_pressure() -> MemoryPressure {
         .map_or(MemoryPressure::Normal, MemoryPressure::from_level)
 }
 
+/// Memory free percentage from `kern.memorystatus_level`, the figure
+/// `memory_pressure` reports. `None` when the kernel does not provide it.
+pub fn memory_pressure_free_percent() -> Option<f32> {
+    sysctl_value::<i32>(c"kern.memorystatus_level").map(|level| level.clamp(0, 100) as f32)
+}
+
 pub fn memory_stats() -> Option<MemoryStats> {
     let mut vm = VmStatistics64::default();
     let mut count = (size_of::<VmStatistics64>() / size_of::<c_int>()) as u32;
@@ -1126,6 +1132,7 @@ mod tests {
             memory_pressure(),
             MemoryPressure::Normal | MemoryPressure::Warning | MemoryPressure::Critical
         ));
+        assert!(memory_pressure_free_percent().is_some_and(|free| (0.0..=100.0).contains(&free)));
     }
 
     #[test]

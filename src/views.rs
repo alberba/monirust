@@ -460,6 +460,7 @@ mod tests {
                 swap_used: 50,
             },
             pressure: crate::sys::MemoryPressure::Warning,
+            pressure_free_percent: None,
             threads: None,
         };
         let cpu = GraphKind::Cpu.reading(&summary);
@@ -536,6 +537,7 @@ mod tests {
                 swap_used: 2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
             },
             pressure: crate::sys::MemoryPressure::Normal,
+            pressure_free_percent: None,
             threads: Some(4110),
         };
         let counts = Counts {
