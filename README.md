@@ -106,11 +106,11 @@ A monitor should not show up in its own list.
 
 | | monirust | Activity Monitor |
 | --- | --- | --- |
-| Memory | **35–43 MB** | 164 MB |
-| CPU, window visible | **1.5–2.2 %** of one core (debug build, graphs drawing) | 2.6 % (in the background) |
+| Memory | **45–47 MB** | 164 MB |
+| CPU, window visible | **0.7 %** of one core (release build, All view at 760 pt; 0.0–3.6 % per second) | 2.6 % (in the background) |
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
-<sub>Measured once on an Apple Silicon Mac with about 600 processes. Your
+<sub>Measured once on an Apple Silicon Mac running a release build with about 600 processes. Your
 numbers will differ.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
