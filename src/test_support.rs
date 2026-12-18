@@ -13,6 +13,7 @@ use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -65,11 +66,56 @@ fn stubborn_sleeper() {
     }
 }
 
+static SWITCH_STDOUT: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_stdout_switch(_signal: libc::c_int) {
+    SWITCH_STDOUT.store(true, Ordering::Relaxed);
+}
+
+/// Like [`sleeper`], but switches its stdout to a file when sent `SIGUSR1`.
+#[test]
+#[ignore = "helper process for orphan tests"]
+fn stdout_to_file_sleeper() {
+    // SAFETY: the handler only sets an atomic flag.
+    unsafe {
+        libc::signal(
+            libc::SIGUSR1,
+            request_stdout_switch as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+    loop {
+        if SWITCH_STDOUT.swap(false, Ordering::Relaxed) {
+            let path =
+                std::env::temp_dir().join(format!("monirust-test-stdout-{}", std::process::id()));
+            if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
+                // SAFETY: valid C path and plain descriptor calls.
+                unsafe {
+                    let fd = libc::open(
+                        path.as_ptr(),
+                        libc::O_CREAT | libc::O_WRONLY | libc::O_TRUNC,
+                        0o600,
+                    );
+                    if fd >= 0 {
+                        libc::dup2(fd, 1);
+                        if fd != 1 {
+                            libc::close(fd);
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// What the orphan's standard descriptors are connected to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stdio {
     /// stdin, stdout and stderr are pipes whose peer ends we close.
     ClosedPipes,
+    /// Like [`Stdio::ClosedPipes`], but the parent keeps its ends of the
+    /// pipes open until [`Orphan::close_peers`] is called.
+    OpenPipes,
     /// Like [`Stdio::ClosedPipes`], but stdout goes to a temporary file.
     FileStdout,
     /// Like [`Stdio::ClosedPipes`], but stdout and stderr are a terminal.
@@ -81,6 +127,19 @@ pub struct Orphan {
     pub identity: Identity,
     file: Option<PathBuf>,
     pty_master: Option<RawFd>,
+    /// Parent ends of the pipes held open by [`Stdio::OpenPipes`].
+    peers: Vec<RawFd>,
+}
+
+impl Orphan {
+    /// Closes the parent's ends of the standard pipes, so the child's pipe
+    /// descriptors now have their other end closed.
+    pub fn close_peers(&mut self) {
+        for fd in self.peers.drain(..) {
+            // SAFETY: we own these descriptors.
+            unsafe { libc::close(fd) };
+        }
+    }
 }
 
 impl Drop for Orphan {
@@ -101,6 +160,7 @@ impl Drop for Orphan {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
+        self.close_peers();
         if let Some(master) = self.pty_master.take() {
             // SAFETY: we own this descriptor.
             unsafe { libc::close(master) };
@@ -155,11 +215,13 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     let child_stdin = dup_high(stdin[0]);
     // Close the parent's read end of the child's stdin after the spawn.
     let parent_stdin_write = dup_high(stdin[1]);
+    let keep_peers = matches!(stdio, Stdio::OpenPipes);
+    let mut peers: Vec<RawFd> = Vec::new();
 
     let mut file = None;
     let mut pty_master = None;
     let (child_stdout, child_stderr, parent_stdout, parent_stderr) = match stdio {
-        Stdio::ClosedPipes => {
+        Stdio::ClosedPipes | Stdio::OpenPipes => {
             let mut out = [0 as RawFd; 2];
             // SAFETY: valid array of two fds.
             assert_eq!(unsafe { libc::pipe(out.as_mut_ptr()) }, 0);
@@ -242,7 +304,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     let exe_text = exe.to_string_lossy().into_owned();
     let program = CString::new("/bin/sh").unwrap();
     let script = CString::new(format!(
-        "\"$1\" --exact {helper} --ignored --nocapture <&0 >&1 2>&2 & echo $! >&3"
+        "\"$1\" --exact {helper} --ignored --nocapture --test-threads=1 <&0 >&1 2>&2 & echo $! >&3"
     ))
     .unwrap();
     let argv_storage = [
@@ -301,12 +363,19 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
         libc::close(child_stdout);
         libc::close(child_stderr);
         libc::close(child_pid_pipe);
-        // Close the parent's write end of stdin (the child keeps reading).
-        libc::close(parent_stdin_write);
+        if keep_peers {
+            peers.push(parent_stdin_write);
+        } else {
+            // Close the parent's write end of stdin (the child reads EOF).
+            libc::close(parent_stdin_write);
+        }
     }
     if status != 0 {
         // SAFETY: close the remaining parent descriptors and report.
         unsafe {
+            for fd in peers.drain(..) {
+                libc::close(fd);
+            }
             if let Some(fd) = parent_stdout {
                 libc::close(fd);
             }
@@ -367,6 +436,9 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
             // SAFETY: clean up the orphan we failed to prepare.
             unsafe {
                 libc::kill(pid, libc::SIGKILL);
+                for fd in peers.drain(..) {
+                    libc::close(fd);
+                }
                 if let Some(fd) = parent_stdout.take() {
                     libc::close(fd);
                 }
@@ -378,16 +450,31 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Once the helper is running, closing the parent's read ends leaves the
-    // child's stdout/stderr pipes with their other end closed, without
-    // killing the helper while its test harness prints its startup lines.
+    // The test harness prints its startup lines before running the helper's
+    // looping test. Drain past them before closing the parent's read ends so
+    // the helper never dies writing into a closed pipe.
+    if let Some(fd) = parent_stdout {
+        wait_for_test_started(fd, helper);
+    }
+    // Closing the parent's read ends leaves the child's stdout/stderr pipes
+    // with their other end closed. With OpenPipes the parent keeps them open
+    // until the test calls `close_peers`.
     // SAFETY: these descriptors are ours.
     unsafe {
-        if let Some(fd) = parent_stdout.take() {
-            libc::close(fd);
-        }
-        if let Some(fd) = parent_stderr.take() {
-            libc::close(fd);
+        if keep_peers {
+            if let Some(fd) = parent_stdout.take() {
+                peers.push(fd);
+            }
+            if let Some(fd) = parent_stderr.take() {
+                peers.push(fd);
+            }
+        } else {
+            if let Some(fd) = parent_stdout.take() {
+                libc::close(fd);
+            }
+            if let Some(fd) = parent_stderr.take() {
+                libc::close(fd);
+            }
         }
     }
     let identity = sys::identity(pid).expect("orphan identity");
@@ -396,5 +483,46 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
         identity,
         file,
         pty_master,
+        peers,
+    }
+}
+
+/// Reads `fd` until the child test harness prints its test-started line.
+fn wait_for_test_started(fd: RawFd, helper: &str) {
+    let needle = format!("test {helper} ... ");
+    let needle = needle.as_bytes();
+    let mut seen: Vec<u8> = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = [0u8; 256];
+    while Instant::now() < deadline {
+        let mut pollfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let ready = unsafe { libc::poll(&mut pollfd, 1, 50) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break;
+        }
+        if ready == 0 {
+            continue;
+        }
+        // SAFETY: reading into a writable buffer.
+        let read = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<c_void>(), buf.len()) };
+        if read <= 0 {
+            break;
+        }
+        seen.extend_from_slice(&buf[..read as usize]);
+        if seen.windows(needle.len()).any(|window| window == needle) {
+            return;
+        }
+        if seen.len() > 4096 {
+            let keep = seen.len() - needle.len();
+            seen.drain(..keep);
+        }
     }
 }

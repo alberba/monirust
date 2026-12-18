@@ -276,19 +276,22 @@ pub struct PendingAbandoned {
     outcome: QuitOutcome,
 }
 
-/// Whether the View command and toolbar button have anything to do.
+/// Whether the View command and toolbar button have anything to do. While a
+/// batch is in its SIGTERM grace period the command is disabled so a second
+/// confirmation cannot replace the pending batch.
 pub fn has_abandoned(controller: &Controller) -> bool {
-    controller.state().monitor.abandoned_count() > 0
+    let count = {
+        let state = controller.state();
+        state.monitor.abandoned_count(state.hidden)
+    };
+    count > 0 && !controller.has_pending_abandoned()
 }
 
 fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
     let state = controller.state();
     let now = sys::now_ns();
     let mut entries = Vec::new();
-    for process in state.monitor.processes() {
-        if !process.abandoned {
-            continue;
-        }
+    for process in state.monitor.abandoned_processes(state.hidden) {
         let Some(reason) = process.abandoned_reason(now) else {
             continue;
         };
@@ -388,6 +391,9 @@ fn build_abandoned_list(controller: &Controller, entries: &[AbandonedEntry]) -> 
 /// Lists the abandoned processes in a confirmation sheet; confirming checks
 /// them again before signalling.
 pub fn confirm_abandoned(controller: &Controller) {
+    if controller.has_pending_abandoned() {
+        return;
+    }
     let entries = abandoned_entries(controller);
     if entries.is_empty() {
         return;
@@ -426,7 +432,12 @@ pub fn confirm_abandoned(controller: &Controller) {
 }
 
 fn quit_ticked(controller: &Controller, targets: Vec<(pid_t, Identity)>) {
-    let stopping = abandoned::terminate_abandoned(&targets, sys::current_uid());
+    if controller.has_pending_abandoned() {
+        return;
+    }
+    let uid = sys::current_uid();
+    let ignored = controller.state().monitor.ignored().clone();
+    let stopping = abandoned::terminate_abandoned(&targets, uid, &ignored);
     let has_terms = stopping.has_terms();
     controller.set_pending_abandoned(Some(PendingAbandoned {
         terms: stopping.terms,

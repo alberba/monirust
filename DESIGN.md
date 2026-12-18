@@ -118,7 +118,7 @@ View › Search the Web for “name” (⇧⌘G) and the row's context menu, abo
 
 ### Quit Abandoned Processes
 
-View › Quit Abandoned Processes…, and a toolbar button that appears only while some process is abandoned and shows the count next to SF Symbol `xmark.octagon.fill`. Both open the same confirmation sheet. The menu command is disabled when there is nothing abandoned. The process row's context menu offers **Never Mark as Abandoned** with a checkmark when the choice is on; clicking it again undoes it. The choice is stored in `NSUserDefaults` by executable path and arguments.
+View › Quit Abandoned Processes…, and a toolbar button that appears only while some visible process is abandoned and shows the count next to SF Symbol `xmark.octagon.fill`; processes hidden by the Hide options are neither counted nor listed. Both open the same confirmation sheet. The menu command and button are disabled when there is nothing abandoned or while a quit is in its SIGTERM grace period. The process row's context menu offers **Never Mark as Abandoned** with a checkmark when the choice is on; clicking it again undoes it. The choice is stored in `NSUserDefaults` by executable path and arguments.
 
 ### Confirmation sheet
 

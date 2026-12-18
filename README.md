@@ -85,8 +85,11 @@ numbers will differ.</sub>
   covered by another window.
 - **Read once, reuse.** A process's name, path, group, icon, arguments and
   environment are read when it first appears; standard descriptors are checked
-  only for candidate orphans and cached. Later samples cost one identity check
-  per process, which also catches reused PIDs, plus one usage read.
+  only for candidate orphans, re-checked every few samples, and a process
+  whose output is a file, terminal or `/dev/null` is ruled out for good. Later
+  samples cost one identity check per process, which also catches reused PIDs,
+  plus one usage read; a process's parent is read again only when that parent
+  leaves the list.
 - **Rows are updated in place.** Only the figures that changed are redrawn, so
   the selection, expanded groups and scroll position stay put.
 
@@ -185,9 +188,11 @@ marked. Hover over a marked row for the reason and how long it has been
 running.
 
 **Quit Abandoned Processes…** in the View menu, or the toolbar button that
-appears with their count, lists each one with its name, app, reason and
-memory. Every process starts ticked. On confirmation monirust checks each
-ticked process again, skips any that no longer meets the conditions or whose
+appears with their count, lists each visible one with its name, app, reason
+and memory (processes hidden by Hide macOS Processes or Hide Apple Apps are
+neither counted nor listed). Every process starts ticked. On confirmation
+monirust checks each ticked process again, skips any that no longer meets the
+conditions or whose
 PID now names another process, sends SIGTERM, then SIGKILL after a few seconds
 to those still running, and reports how many quit, were already gone or were
 skipped. Nothing is quit without the confirmation sheet.

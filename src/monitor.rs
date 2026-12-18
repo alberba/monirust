@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 
 use libc::pid_t;
 
-use crate::abandoned::{self, IgnoreKey, Ignored};
+use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::group::{self, Key, Kind, Process};
 use crate::signature::{Signature, SignatureCache};
@@ -18,6 +18,10 @@ use crate::sys::{self, CpuTicks, Identity, MemoryStats};
 
 /// Stable for the life of a group; never reused.
 pub type GroupId = u64;
+
+/// Samples between checks of a candidate orphan's descriptors and evidence
+/// (~10 s at the two-second refresh interval).
+const ABANDONED_RECHECK_SAMPLES: u64 = 5;
 
 pub struct TrackedProcess {
     pub pid: pid_t,
@@ -48,12 +52,16 @@ pub struct TrackedProcess {
     seen: u64,
     /// Parent pid at the last read.
     ppid: pid_t,
+    /// Identity of the parent when `ppid` was last verified; `None` when its
+    /// parent is launchd or was not tracked.
+    parent_identity: Option<Identity>,
     /// Whether the environment and arguments were read for this process.
     strings_read: bool,
-    /// Standard descriptors, cached for the life of this process once read.
-    stdio: Option<[abandoned::Descriptor; 3]>,
-    /// The cached descriptors can never be abandoned (a file, terminal,
-    /// `/dev/null` or unknown), so this process needs no further checking.
+    /// Sample in which abandonment was last evaluated; 0 means due now.
+    abandoned_checked: u64,
+    /// The standard descriptors can never be abandoned (a file, terminal,
+    /// `/dev/null` or a missing descriptor), so this process needs no
+    /// further checking.
     descriptors_ruled_out: bool,
 }
 
@@ -437,6 +445,7 @@ impl Monitor {
             };
             group::owning_apps(&self.fresh, &known, &bundle::resolve)
         };
+        let fresh_pids: Vec<pid_t> = self.fresh.iter().map(|process| process.pid).collect();
         let fresh = self.fresh.drain(..).zip(self.fresh_state.drain(..));
         for ((process, state), app) in fresh.zip(apps) {
             let Fresh {
@@ -497,19 +506,116 @@ impl Monitor {
                     readable,
                     seen: self.generation,
                     ppid,
+                    parent_identity: None,
                     strings_read,
-                    stdio: None,
+                    abandoned_checked: 0,
                     descriptors_ruled_out: false,
                 },
             );
         }
+        for pid in fresh_pids {
+            let parent_identity = self.processes.get(&pid).and_then(|process| {
+                if process.ppid > 1 {
+                    self.processes
+                        .get(&process.ppid)
+                        .map(|parent| parent.identity)
+                } else {
+                    None
+                }
+            });
+            if let Some(process) = self.processes.get_mut(&pid) {
+                process.parent_identity = parent_identity;
+            }
+        }
     }
 
     fn update_abandonment(&mut self) {
+        self.refresh_parents();
+        let generation = self.generation;
         let current_uid = self.uid;
         let ignored = &self.ignored;
         for process in self.processes.values_mut() {
-            update_abandonment(process, current_uid, ignored);
+            if process.uid != current_uid || process.descriptors_ruled_out || process.ppid != 1 {
+                process.abandoned = false;
+                continue;
+            }
+            if !process.strings_read {
+                let Some(strings) = sys::process_strings(process.pid) else {
+                    process.abandoned = false;
+                    continue;
+                };
+                let bundle_id = strings.bundle_id.filter(|id| !id.is_empty());
+                let starter_app = bundle_id.as_deref().and_then(bundle::resolve);
+                process.bundle_id = bundle_id;
+                process.starter_app = starter_app;
+                process.args = Some(strings.args);
+                process.strings_read = true;
+                process.abandoned_checked = 0;
+            }
+            if process.bundle_id.as_deref().is_none_or(str::is_empty) {
+                process.abandoned = false;
+                continue;
+            }
+            if process.abandoned_checked != 0
+                && generation.saturating_sub(process.abandoned_checked) < ABANDONED_RECHECK_SAMPLES
+            {
+                continue;
+            }
+            process.abandoned_checked = generation;
+            match abandoned::evaluate(process.pid, current_uid, ignored) {
+                Some(evidence) => {
+                    process.abandoned = true;
+                    process.bundle_id = Some(evidence.bundle_id);
+                    process.starter_app = evidence.app;
+                    process.args = Some(evidence.args);
+                    process.started_ns = evidence.started_ns;
+                    process.strings_read = true;
+                }
+                None => {
+                    process.abandoned = false;
+                    if rules_out_stdio(&sys::standard_descriptors(process.pid)) {
+                        process.descriptors_ruled_out = true;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Re-reads a process's parent only when the parent it was recorded with
+    /// has left the tracked set or changed identity (exec or a reused pid).
+    fn refresh_parents(&mut self) {
+        let mut changed = Vec::new();
+        for (&pid, process) in &self.processes {
+            if process.ppid <= 1 {
+                continue;
+            }
+            let still_tracked = process.parent_identity.is_some_and(|identity| {
+                self.processes
+                    .get(&process.ppid)
+                    .is_some_and(|parent| parent.identity == identity)
+            });
+            if !still_tracked {
+                changed.push(pid);
+            }
+        }
+        for pid in changed {
+            let Some(info) = sys::short_info(pid) else {
+                continue;
+            };
+            let parent_identity = if info.ppid > 1 {
+                self.processes.get(&info.ppid).map(|parent| parent.identity)
+            } else {
+                None
+            };
+            if let Some(process) = self.processes.get_mut(&pid) {
+                if process.ppid != info.ppid {
+                    process.ppid = info.ppid;
+                    process.abandoned = false;
+                    process.abandoned_checked = 0;
+                }
+                process.uid = info.uid;
+                process.parent_identity = parent_identity;
+            }
         }
     }
 
@@ -564,33 +670,49 @@ impl Monitor {
         }
     }
 
-    /// Number of processes currently marked abandoned.
-    pub fn abandoned_count(&self) -> usize {
+    /// Abandoned processes visible under the hide options.
+    pub fn abandoned_processes(
+        &self,
+        hidden: Hidden,
+    ) -> impl Iterator<Item = &TrackedProcess> + '_ {
         self.processes
             .values()
-            .filter(|process| process.abandoned)
-            .count()
+            .filter(move |process| process.abandoned && !self.process_hidden(process, hidden))
     }
 
-    /// Fills `out` with the pids of abandoned processes.
-    pub fn abandoned(&self, out: &mut Vec<pid_t>) {
+    /// Number of processes currently marked abandoned and visible under the
+    /// hide options.
+    pub fn abandoned_count(&self, hidden: Hidden) -> usize {
+        self.abandoned_processes(hidden).count()
+    }
+
+    /// Fills `out` with the pids of abandoned processes visible under the
+    /// hide options.
+    pub fn abandoned(&self, hidden: Hidden, out: &mut Vec<pid_t>) {
         out.clear();
-        out.extend(
-            self.processes
-                .values()
-                .filter(|process| process.abandoned)
-                .map(|process| process.pid),
-        );
+        out.extend(self.abandoned_processes(hidden).map(|process| process.pid));
     }
 
     /// Replaces the "Never mark as abandoned" set.
     pub fn set_ignored(&mut self, keys: impl IntoIterator<Item = IgnoreKey>) {
         self.ignored = Ignored::from_keys(keys);
+        self.invalidate_abandoned();
+    }
+
+    /// The "Never mark as abandoned" set.
+    pub fn ignored(&self) -> &Ignored {
+        &self.ignored
     }
 
     /// The ignored keys, in a stable order.
     pub fn ignored_keys(&self) -> Vec<IgnoreKey> {
         self.ignored.keys()
+    }
+
+    fn invalidate_abandoned(&mut self) {
+        for process in self.processes.values_mut() {
+            process.abandoned_checked = 0;
+        }
     }
 
     /// The executable path and arguments of `pid`, reading them on demand.
@@ -608,6 +730,7 @@ impl Monitor {
             process.bundle_id = bundle_id;
             process.starter_app = starter_app;
             process.strings_read = true;
+            process.abandoned_checked = 0;
         }
         self.processes.get(&pid)?.ignore_key()
     }
@@ -621,7 +744,9 @@ impl Monitor {
     /// Adds or removes `pid` from the ignored set; returns its new state.
     pub fn toggle_ignored(&mut self, pid: pid_t) -> Option<bool> {
         let key = self.ignored_key(pid)?;
-        Some(self.ignored.toggle(key))
+        let state = self.ignored.toggle(key);
+        self.invalidate_abandoned();
+        Some(state)
     }
 
     pub fn summary(&self) -> &Summary {
@@ -766,6 +891,17 @@ impl Monitor {
         }
     }
 
+    fn process_hidden(&self, process: &TrackedProcess, hidden: Hidden) -> bool {
+        let Some(group) = self.groups.get(&process.group) else {
+            return true;
+        };
+        if group.kind() == Kind::System && hidden.macos {
+            return true;
+        }
+        let apple_group = self.is_apple_group(group, hidden);
+        self.member_hidden(group, process, hidden, apple_group)
+    }
+
     /// Figures over the members of `group` that pass `filter` and are not
     /// hidden by the options.
     fn group_figures(&self, group: &TrackedGroup, filter: &Filter, hidden: Hidden) -> GroupFigures {
@@ -855,73 +991,18 @@ impl Monitor {
     }
 }
 
-fn update_abandonment(process: &mut TrackedProcess, current_uid: u32, ignored: &Ignored) {
-    if process.uid != current_uid || process.descriptors_ruled_out {
-        process.abandoned = false;
-        return;
-    }
-    // Until the parent becomes launchd it can still change; once it is 1 it
-    // stays 1.
-    if process.ppid > 1
-        && let Some(info) = sys::short_info(process.pid)
-    {
-        process.ppid = info.ppid;
-        process.uid = info.uid;
-    }
-    if process.ppid != 1 {
-        process.abandoned = false;
-        return;
-    }
-    if !process.strings_read
-        && let Some(strings) = sys::process_strings(process.pid)
-    {
-        let bundle_id = strings.bundle_id.filter(|id| !id.is_empty());
-        process.starter_app = bundle_id.as_deref().and_then(bundle::resolve);
-        process.bundle_id = bundle_id;
-        process.args = Some(strings.args);
-        process.strings_read = true;
-    }
-    let Some(bundle_id) = process.bundle_id.as_deref().filter(|id| !id.is_empty()) else {
-        process.abandoned = false;
-        return;
-    };
-    if process.uid != current_uid {
-        process.abandoned = false;
-        return;
-    }
-    if process
-        .ignore_key()
-        .is_some_and(|key| ignored.contains(&key))
-    {
-        process.abandoned = false;
-        return;
-    }
-    if sys::responsible_alive(process.pid) {
-        process.abandoned = false;
-        return;
-    }
-    let stdio = match process.stdio {
-        Some(stdio) => stdio,
-        None => {
-            let stdio = sys::standard_descriptors(process.pid);
-            process.stdio = Some(stdio);
-            if !stdio.iter().all(|descriptor| descriptor.is_disconnected()) {
-                process.descriptors_ruled_out = true;
-                process.abandoned = false;
-                return;
-            }
-            stdio
-        }
-    };
-    let check = abandoned::Check {
-        uid: process.uid,
-        current_uid,
-        bundle_id: Some(bundle_id),
-        ppid: process.ppid,
-        responsible_alive: false,
-        stdio,
-    };
-    process.abandoned = abandoned::is_abandoned(&check);
+/// Whether a standard descriptor can never be abandoned: a file, terminal,
+/// `/dev/null` or a missing descriptor rules the process out for good.
+fn rules_out_stdio(stdio: &[abandoned::Descriptor; 3]) -> bool {
+    stdio.iter().any(|descriptor| {
+        matches!(
+            descriptor.kind,
+            DescriptorKind::File
+                | DescriptorKind::Terminal
+                | DescriptorKind::Null
+                | DescriptorKind::Missing
+        )
+    })
 }
 
 fn update_usage(process: &mut TrackedProcess, now: u64, sampled_at: u64, baseline: bool) {
@@ -1056,9 +1137,9 @@ mod tests {
         assert!(process.abandoned);
         let group = monitor.group(process.group).expect("its group exists");
         assert_eq!(group.name, "Finder");
-        assert!(monitor.abandoned_count() >= 1);
+        assert!(monitor.abandoned_count(Hidden::default()) >= 1);
         let mut abandoned = Vec::new();
-        monitor.abandoned(&mut abandoned);
+        monitor.abandoned(Hidden::default(), &mut abandoned);
         assert!(abandoned.contains(&orphan.pid));
         let reason = process
             .abandoned_reason(sys::now_ns())
@@ -1136,6 +1217,90 @@ mod tests {
         assert_eq!(monitor.toggle_ignored(orphan.pid), Some(false));
         monitor.refresh();
         assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
+    }
+
+    #[test]
+    fn pipe_peer_closing_after_first_read_is_marked() {
+        let mut orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::OpenPipes);
+        let mut monitor = Monitor::new();
+        monitor.refresh();
+        assert!(!monitor.process(orphan.pid).expect("tracked").abandoned);
+        orphan.close_peers();
+        monitor.refresh();
+        assert!(
+            !monitor.process(orphan.pid).expect("tracked").abandoned,
+            "not re-read on every sample"
+        );
+        for _ in 1..ABANDONED_RECHECK_SAMPLES {
+            monitor.refresh();
+        }
+        assert!(
+            monitor.process(orphan.pid).expect("tracked").abandoned,
+            "the fifth sample sees the closed peers"
+        );
+    }
+
+    #[test]
+    fn marked_process_whose_stdout_becomes_a_file_loses_the_mark() {
+        use std::time::{Duration, Instant};
+
+        let orphan = test_support::spawn_orphan_with(
+            Some("com.apple.finder"),
+            Stdio::ClosedPipes,
+            "test_support::stdout_to_file_sleeper",
+        );
+        let mut monitor = Monitor::new();
+        monitor.refresh();
+        assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
+
+        // SAFETY: plain signal to a helper process we started.
+        unsafe { libc::kill(orphan.pid, libc::SIGUSR1) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && descriptor_kinds(orphan.pid)[1] != DescriptorKind::File {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(descriptor_kinds(orphan.pid)[1], DescriptorKind::File);
+        assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
+        for _ in 0..ABANDONED_RECHECK_SAMPLES {
+            monitor.refresh();
+            if !monitor.process(orphan.pid).expect("tracked").abandoned {
+                break;
+            }
+        }
+        assert!(!monitor.process(orphan.pid).expect("tracked").abandoned);
+        let path = std::env::temp_dir().join(format!("monirust-test-stdout-{}", orphan.pid));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn abandoned_count_follows_the_hide_options() {
+        let mut monitor = fake_monitor();
+        monitor.processes.get_mut(&8).unwrap().abandoned = true;
+        monitor.processes.get_mut(&1).unwrap().abandoned = true;
+        assert_eq!(monitor.abandoned_count(Hidden::default()), 2);
+        assert_eq!(
+            monitor.abandoned_count(Hidden {
+                macos: false,
+                apple: true
+            }),
+            1
+        );
+        assert_eq!(
+            monitor.abandoned_count(Hidden {
+                macos: true,
+                apple: true
+            }),
+            0
+        );
+        let mut pids = Vec::new();
+        monitor.abandoned(
+            Hidden {
+                macos: true,
+                apple: true,
+            },
+            &mut pids,
+        );
+        assert!(pids.is_empty());
     }
 
     #[test]
@@ -1263,9 +1428,19 @@ mod tests {
                 },
                 cpu,
                 memory,
+                args: None,
+                bundle_id: None,
+                starter_app: None,
+                started_ns: 0,
+                abandoned: false,
                 cpu_ns: 0,
                 readable: memory.is_some(),
                 seen: 0,
+                ppid: 0,
+                parent_identity: None,
+                strings_read: false,
+                abandoned_checked: 0,
+                descriptors_ruled_out: false,
             },
         );
     }

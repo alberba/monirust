@@ -16,7 +16,6 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use libc::pid_t;
-use monirust::abandoned;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
 use monirust::format::{Cpu, MISSING, Memory};
@@ -43,6 +42,7 @@ use objc2_foundation::{
 };
 
 use super::cells::Col;
+use super::ignored;
 use super::quit;
 use super::rows::Row;
 use super::web;
@@ -68,6 +68,9 @@ struct Shown {
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
+    /// The age shown in an abandoned row's tooltip, in seconds, so the age
+    /// is refreshed when its displayed unit changes.
+    abandoned_age: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -123,7 +126,7 @@ impl State {
             apple: defaults.boolForKey(&NSString::from_str(HIDE_APPLE_KEY)),
         };
         let mut monitor = Monitor::new();
-        monitor.set_ignored(abandoned::load_ignored(&defaults));
+        monitor.set_ignored(ignored::load(&defaults));
         State {
             monitor,
             sort: Sort::default(),
@@ -178,6 +181,7 @@ impl State {
                         memory: figures.readable_memory().map(Memory::new),
                         count: figures.members,
                         abandoned: false,
+                        abandoned_age: None,
                     },
                     None => Shown::default(),
                 }
@@ -189,6 +193,9 @@ impl State {
                     memory: process.memory.map(Memory::new),
                     count: 0,
                     abandoned: process.abandoned,
+                    abandoned_age: process
+                        .abandoned
+                        .then(|| sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000),
                 },
                 None => Shown::default(),
             },
@@ -398,7 +405,7 @@ define_class!(
                 }
                 guard.monitor.ignored_keys()
             };
-            abandoned::save_ignored(&NSUserDefaults::standardUserDefaults(), &keys);
+            ignored::save(&NSUserDefaults::standardUserDefaults(), &keys);
             self.refresh();
         }
 
@@ -591,7 +598,10 @@ define_class!(
                 }
                 Some(item)
             } else if identifier.isEqualToString(ns_string!("quitAbandoned")) {
-                let count = self.state().monitor.abandoned_count();
+                let count = {
+                    let state = self.state();
+                    state.monitor.abandoned_count(state.hidden)
+                };
                 let item =
                     NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
                 item.setLabel(&NSString::from_str(&format!("Quit Abandoned ({count})")));
@@ -599,6 +609,7 @@ define_class!(
                 item.setToolTip(Some(&NSString::from_str(&abandoned_tooltip(count))));
                 let button = self.make_abandoned_button(count);
                 item.setView(Some(&button));
+                item.setEnabled(!self.has_pending_abandoned());
                 *self.ivars().abandoned_button.borrow_mut() = Some(button);
                 *self.ivars().abandoned_item.borrow_mut() = Some(item.clone());
                 Some(item)
@@ -814,12 +825,21 @@ impl Controller {
         menu
     }
 
+    pub(crate) fn has_pending_abandoned(&self) -> bool {
+        self.ivars().pending_abandoned.borrow().is_some()
+    }
+
     pub(crate) fn set_pending_abandoned(&self, pending: Option<quit::PendingAbandoned>) {
-        *self.ivars().pending_abandoned.borrow_mut() = pending;
+        {
+            *self.ivars().pending_abandoned.borrow_mut() = pending;
+        }
+        self.update_abandoned_toolbar();
     }
 
     pub(crate) fn take_pending_abandoned(&self) -> Option<quit::PendingAbandoned> {
-        self.ivars().pending_abandoned.borrow_mut().take()
+        let pending = { self.ivars().pending_abandoned.borrow_mut().take() };
+        self.update_abandoned_toolbar();
+        pending
     }
 
     /// Samples and brings the window up to date.
@@ -877,15 +897,20 @@ impl Controller {
             size, weight,
         )));
         button.setToolTip(Some(&NSString::from_str(&abandoned_tooltip(count))));
+        button.setEnabled(!self.has_pending_abandoned());
         button.sizeToFit();
         button
     }
 
     fn update_abandoned_toolbar(&self) {
-        let count = self.state().monitor.abandoned_count();
+        let count = {
+            let state = self.state();
+            state.monitor.abandoned_count(state.hidden)
+        };
         let Some(toolbar) = self.ui().window.toolbar() else {
             return;
         };
+        let pending = self.has_pending_abandoned();
         let present = self.ivars().abandoned_item.borrow().is_some();
         if count == 0 {
             if present {
@@ -901,8 +926,7 @@ impl Controller {
             let identifiers = toolbar.itemIdentifiers();
             let mut index = None;
             for position in 0..identifiers.count() {
-                // SAFETY: `position` is a valid index of the returned array.
-                let identifier = unsafe { identifiers.objectAtIndex(position) };
+                let identifier = identifiers.objectAtIndex(position);
                 if identifier.isEqualToString(space) {
                     index = Some(position);
                     break;
@@ -918,11 +942,13 @@ impl Controller {
         if let Some(button) = self.ivars().abandoned_button.borrow().as_ref().cloned() {
             button.setTitle(&NSString::from_str(&count.to_string()));
             button.setToolTip(Some(&tooltip));
+            button.setEnabled(!pending);
             button.sizeToFit();
         }
         if let Some(item) = self.ivars().abandoned_item.borrow().as_ref().cloned() {
             item.setLabel(&NSString::from_str(&format!("Quit Abandoned ({count})")));
             item.setToolTip(Some(&tooltip));
+            item.setEnabled(!pending);
         }
     }
 
@@ -993,6 +1019,7 @@ impl Controller {
             self.update_cells();
             self.update_summary();
             self.update_filter_item();
+            self.update_abandoned_toolbar();
         });
     }
 
@@ -1195,9 +1222,21 @@ impl Controller {
             }
             // A different process under the same pid: rewrite every column.
             let all = before.is_none_or(|before| before.identity != now.identity);
+            // The name carries the abandoned mark and its tooltip, which
+            // also follow the mark and the age shown in it.
+            let name_changed = before.is_none_or(|before| {
+                before.abandoned != now.abandoned || before.abandoned_age != now.abandoned_age
+            });
             for (col, &column) in Col::ALL.iter().zip(&columns) {
-                if column < 0 || (!all && matches!(col, Col::Name | Col::Pid)) {
+                if column < 0 {
                     continue;
+                }
+                if !all {
+                    match col {
+                        Col::Pid => continue,
+                        Col::Name if !name_changed => continue,
+                        _ => {}
+                    }
                 }
                 let Some(cell) = outline
                     .viewAtColumn_row_makeIfNecessary(column, index, false)

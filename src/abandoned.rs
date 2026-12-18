@@ -2,18 +2,20 @@
 //!
 //! [`is_abandoned`] is the whole decision, as a pure function over plain
 //! evidence ([`Check`]), so every condition can be tested on its own. The
-//! system reads live in [`crate::sys`]; [`recheck`] joins them for a
-//! confirmation sheet.
+//! system reads live in [`crate::sys`]; [`evaluate`] joins them into one
+//! public decision used by the monitor, the confirmation sheet and the CLI,
+//! and [`recheck`] classifies a second read before signalling.
 //!
-//! The "Never mark as abandoned" choices are stored in `NSUserDefaults` as
-//! arrays of `[executable path, arguments…]`, so they survive restarts.
+//! The "Never mark as abandoned" choices are a plain [`Ignored`] set here;
+//! the app loads and saves it through `NSUserDefaults`.
 
 use std::collections::HashSet;
 
 use libc::pid_t;
-use objc2_foundation::{NSArray, NSString, NSUserDefaults};
 
+use crate::bundle;
 use crate::format;
+use crate::group;
 use crate::sys::{self, Identity, SignalError};
 
 /// What one of stdin, stdout or stderr is connected to.
@@ -106,6 +108,91 @@ pub fn reason(app: &str, running_secs: u64) -> String {
     )
 }
 
+/// What [`evaluate`] found when a process meets every abandoned condition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Evidence {
+    /// Identifies the process so a later recheck can tell it was not reused.
+    pub identity: Identity,
+    /// `__CFBundleIdentifier` from the process environment.
+    pub bundle_id: String,
+    /// Bundle path of the installed, user-facing app it resolves to.
+    pub app: Option<String>,
+    /// Command-line arguments after `argv[0]`.
+    pub args: Vec<String>,
+    /// Start time on the [`sys::now_ns`] clock.
+    pub started_ns: u64,
+    /// Age in seconds when the evidence was read.
+    pub running_secs: u64,
+    /// stdin, stdout and stderr as read.
+    pub stdio: [Descriptor; 3],
+}
+
+impl Evidence {
+    /// The app name shown in the reason: the resolved bundle name, or the
+    /// bundle identifier when no installed app matches it.
+    pub fn app_name(&self) -> &str {
+        self.app
+            .as_deref()
+            .map(group::bundle_name)
+            .unwrap_or(&self.bundle_id)
+    }
+
+    /// Tooltip and sheet reason as of the evaluation.
+    pub fn reason(&self) -> String {
+        reason(self.app_name(), self.running_secs)
+    }
+}
+
+/// Reads every piece of evidence for `pid` and returns it when the process
+/// is abandoned.
+///
+/// Checks the user, launchd parenting, the environment's bundle identifier,
+/// the "never mark" list, the responsible process and the standard
+/// descriptors, then resolves the app and reads the process start time.
+pub fn evaluate(pid: pid_t, current_uid: u32, ignored: &Ignored) -> Option<Evidence> {
+    let info = sys::short_info(pid)?;
+    if info.uid != current_uid || info.ppid != 1 {
+        return None;
+    }
+    let strings = sys::process_strings(pid)?;
+    let bundle_id = strings.bundle_id.filter(|id| !id.is_empty())?;
+    if !ignored.is_empty()
+        && let Some(path) = sys::path(pid)
+    {
+        let key = IgnoreKey::new(path, strings.args.clone());
+        if ignored.contains(&key) {
+            return None;
+        }
+    }
+    let stdio = sys::standard_descriptors(pid);
+    let responsible_alive = sys::responsible_alive(pid);
+    let check = Check {
+        uid: info.uid,
+        current_uid,
+        bundle_id: Some(&bundle_id),
+        ppid: info.ppid,
+        responsible_alive,
+        stdio,
+    };
+    if !is_abandoned(&check) {
+        return None;
+    }
+    let identity = sys::identity(pid)?;
+    let app = bundle::resolve(&bundle_id);
+    let now = sys::now_ns();
+    let started_ns = sys::usage(pid).map_or(now, |usage| usage.start_ns);
+    let running_secs = now.saturating_sub(started_ns) / 1_000_000_000;
+    Some(Evidence {
+        identity,
+        bundle_id,
+        app,
+        args: strings.args,
+        started_ns,
+        running_secs,
+        stdio,
+    })
+}
+
 /// What happened to the processes ticked in the confirmation sheet.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct QuitOutcome {
@@ -172,46 +259,16 @@ pub fn classify(expected: Identity, current: Option<Identity>, still_abandoned: 
 }
 
 /// Reads the evidence for `pid` again and classifies it against `expected`.
-pub fn recheck(pid: pid_t, expected: Identity, current_uid: u32) -> Recheck {
+pub fn recheck(pid: pid_t, expected: Identity, current_uid: u32, ignored: &Ignored) -> Recheck {
     match sys::identity(pid) {
         None => return Recheck::Gone,
         Some(identity) if identity != expected => return Recheck::Skipped,
         Some(_) => {}
     }
-    let Some(info) = sys::short_info(pid) else {
-        return if sys::identity(pid).is_none() {
-            Recheck::Gone
-        } else {
-            Recheck::Skipped
-        };
-    };
-    let strings = sys::process_strings(pid);
-    let bundle_id = strings
-        .as_ref()
-        .and_then(|strings| strings.bundle_id.as_deref())
-        .filter(|id| !id.is_empty());
-    let responsible_alive = sys::responsible_alive(pid);
-    let basic = Check {
-        uid: info.uid,
-        current_uid,
-        bundle_id,
-        ppid: info.ppid,
-        responsible_alive,
-        stdio: [Descriptor::other(DescriptorKind::Other); 3],
-    };
-    let stdio = if basic.uid == current_uid
-        && basic.bundle_id.is_some()
-        && basic.ppid == 1
-        && !basic.responsible_alive
-    {
-        sys::standard_descriptors(pid)
-    } else {
-        [Descriptor::other(DescriptorKind::Other); 3]
-    };
-    if is_abandoned(&Check { stdio, ..basic }) {
-        Recheck::Abandoned
-    } else {
-        Recheck::Skipped
+    match evaluate(pid, current_uid, ignored) {
+        Some(_) => Recheck::Abandoned,
+        None if sys::identity(pid).is_none() => Recheck::Gone,
+        None => Recheck::Skipped,
     }
 }
 
@@ -232,10 +289,14 @@ impl Stopping {
 /// Rechecks each ticked process and sends SIGTERM to those still abandoned.
 /// Processes whose pid now names another process, or that no longer meet
 /// the conditions, are skipped; those already gone are counted as gone.
-pub fn terminate_abandoned(targets: &[(pid_t, Identity)], current_uid: u32) -> Stopping {
+pub fn terminate_abandoned(
+    targets: &[(pid_t, Identity)],
+    current_uid: u32,
+    ignored: &Ignored,
+) -> Stopping {
     let mut stopping = Stopping::default();
     for &(pid, identity) in targets {
-        match recheck(pid, identity, current_uid) {
+        match recheck(pid, identity, current_uid, ignored) {
             Recheck::Gone => stopping.outcome.gone += 1,
             Recheck::Skipped => stopping.outcome.skipped += 1,
             Recheck::Abandoned => match sys::signal(pid, identity, libc::SIGTERM) {
@@ -281,59 +342,6 @@ impl IgnoreKey {
     }
 }
 
-/// `NSUserDefaults` key for the "Never mark as abandoned" choices.
-pub const IGNORED_DEFAULTS_KEY: &str = "NeverMarkAbandoned";
-
-/// Reads the ignored programs from `defaults`.
-pub fn load_ignored(defaults: &NSUserDefaults) -> Vec<IgnoreKey> {
-    let Some(array) = defaults.arrayForKey(&NSString::from_str(IGNORED_DEFAULTS_KEY)) else {
-        return Vec::new();
-    };
-    let mut keys = Vec::new();
-    for value in array.iter() {
-        let Ok(entry) = value.downcast::<NSArray>() else {
-            continue;
-        };
-        let mut parts = Vec::new();
-        for item in entry.iter() {
-            let Ok(text) = item.downcast::<NSString>() else {
-                continue;
-            };
-            parts.push(text.to_string());
-        }
-        let mut parts = parts.into_iter();
-        let Some(path) = parts.next() else {
-            continue;
-        };
-        if path.is_empty() {
-            continue;
-        }
-        keys.push(IgnoreKey {
-            path,
-            args: parts.collect(),
-        });
-    }
-    keys
-}
-
-/// Writes the ignored programs to `defaults` as property-list arrays.
-pub fn save_ignored(defaults: &NSUserDefaults, keys: &[IgnoreKey]) {
-    let mut entries: Vec<_> = Vec::with_capacity(keys.len());
-    for key in keys {
-        let mut parts: Vec<_> = Vec::with_capacity(key.args.len() + 1);
-        parts.push(NSString::from_str(&key.path));
-        for arg in &key.args {
-            parts.push(NSString::from_str(arg));
-        }
-        entries.push(NSArray::from_retained_slice(&parts));
-    }
-    let array = NSArray::from_retained_slice(&entries);
-    // SAFETY: nested arrays of strings are valid property-list values.
-    unsafe {
-        defaults.setObject_forKey(Some(&array), &NSString::from_str(IGNORED_DEFAULTS_KEY));
-    }
-}
-
 /// Keeps a set of keys in a stable order for saving.
 pub fn sorted_keys(keys: impl IntoIterator<Item = IgnoreKey>) -> Vec<IgnoreKey> {
     let mut keys: Vec<_> = keys.into_iter().collect();
@@ -353,6 +361,10 @@ impl Ignored {
         Ignored {
             keys: keys.into_iter().collect(),
         }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     pub fn contains(&self, key: &IgnoreKey) -> bool {
@@ -377,7 +389,6 @@ impl Ignored {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use objc2::AnyThread;
 
     const ME: u32 = 501;
 
@@ -509,7 +520,7 @@ mod tests {
             (stubborn.pid, stubborn.identity),
             (file.pid, file.identity),
         ];
-        let stopping = terminate_abandoned(&targets, uid);
+        let stopping = terminate_abandoned(&targets, uid, &Ignored::default());
         assert_eq!(stopping.terms.len(), 2);
         assert_eq!(stopping.outcome.gone, 0);
         assert_eq!(stopping.outcome.skipped, 2, "file and reused pid");
@@ -560,7 +571,8 @@ mod tests {
         let identity = orphan.identity;
         let pid = orphan.pid;
         drop(orphan);
-        let stopping = terminate_abandoned(&[(pid, identity)], sys::current_uid());
+        let stopping =
+            terminate_abandoned(&[(pid, identity)], sys::current_uid(), &Ignored::default());
         assert!(stopping.terms.is_empty());
         assert_eq!(
             stopping.outcome,
@@ -619,23 +631,59 @@ mod tests {
     }
 
     #[test]
+    fn evaluate_returns_evidence_and_respects_the_ignored_list() {
+        use crate::test_support::{self, Stdio};
+
+        let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
+        let uid = sys::current_uid();
+        let evidence = evaluate(orphan.pid, uid, &Ignored::default()).expect("abandoned");
+        assert_eq!(evidence.identity, orphan.identity);
+        assert_eq!(evidence.bundle_id, "com.apple.finder");
+        assert!(
+            evidence
+                .app
+                .as_deref()
+                .is_some_and(|app| app.ends_with("/Finder.app")),
+            "{:?}",
+            evidence.app
+        );
+        assert_eq!(evidence.app_name(), "Finder");
+        assert!(evidence.reason().starts_with(
+            "Started by Finder, which has quit; nothing is connected to its input or output; running for "
+        ));
+
+        let key = IgnoreKey::new(
+            std::env::current_exe()
+                .expect("test executable")
+                .to_string_lossy(),
+            evidence.args,
+        );
+        let ignored = Ignored::from_keys([key]);
+        assert!(evaluate(orphan.pid, uid, &ignored).is_none());
+    }
+
+    #[test]
     fn recheck_reads_real_orphan_evidence() {
         use crate::test_support::{self, Stdio};
 
         let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
         let uid = sys::current_uid();
+        let ignored = Ignored::default();
         assert_eq!(
-            recheck(orphan.pid, orphan.identity, uid),
+            recheck(orphan.pid, orphan.identity, uid, &ignored),
             Recheck::Abandoned
         );
         let stale = Identity {
             unique_id: orphan.identity.unique_id.wrapping_add(1),
             ..orphan.identity
         };
-        assert_eq!(recheck(orphan.pid, stale, uid), Recheck::Skipped);
+        assert_eq!(recheck(orphan.pid, stale, uid, &ignored), Recheck::Skipped);
 
         let file = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::FileStdout);
-        assert_eq!(recheck(file.pid, file.identity, uid), Recheck::Skipped);
+        assert_eq!(
+            recheck(file.pid, file.identity, uid, &ignored),
+            Recheck::Skipped
+        );
 
         assert_eq!(
             sys::signal(orphan.pid, orphan.identity, libc::SIGKILL),
@@ -645,43 +693,9 @@ mod tests {
         while std::time::Instant::now() < deadline && sys::identity(orphan.pid).is_some() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(recheck(orphan.pid, orphan.identity, uid), Recheck::Gone);
-    }
-
-    #[test]
-    fn ignored_keys_round_trip_through_user_defaults() {
-        let suite = "io.github.alberba.monirust.test-ignored".to_owned();
-        let name = NSString::from_str(&suite);
-        let Some(defaults) =
-            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name))
-        else {
-            panic!("suite defaults");
-        };
-        struct Cleanup {
-            defaults: objc2::rc::Retained<NSUserDefaults>,
-            name: String,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                self.defaults
-                    .removePersistentDomainForName(&NSString::from_str(&self.name));
-            }
-        }
-        let _cleanup = Cleanup {
-            defaults: defaults.clone(),
-            name: suite,
-        };
-        let keys = vec![
-            IgnoreKey::new("/usr/bin/node", ["--profile", "acp"].map(str::to_owned)),
-            IgnoreKey::new("/bin/sleep", Vec::new()),
-        ];
-        save_ignored(&defaults, &keys);
-        // A fresh instance reads what was persisted.
-        let Some(reopened) =
-            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name))
-        else {
-            panic!("reopened defaults");
-        };
-        assert_eq!(load_ignored(&reopened), keys);
+        assert_eq!(
+            recheck(orphan.pid, orphan.identity, uid, &ignored),
+            Recheck::Gone
+        );
     }
 }
