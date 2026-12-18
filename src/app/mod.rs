@@ -2,6 +2,7 @@
 
 mod cells;
 mod controller;
+mod ignored;
 mod menu;
 mod quit;
 mod rows;

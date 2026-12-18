@@ -68,6 +68,13 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
         .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
     let quit = add(&view, "Quit Process…", sel!(quitProcess:), "q", mtm);
     quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
+    add(
+        &view,
+        "Quit Abandoned Processes…",
+        sel!(quitAbandoned:),
+        "",
+        mtm,
+    );
 
     let window = submenu(&bar, "Window", mtm);
     add(&window, "Minimize", sel!(performMiniaturize:), "m", mtm);

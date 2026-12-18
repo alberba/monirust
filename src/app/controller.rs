@@ -21,15 +21,16 @@ use monirust::expansion::Expansion;
 use monirust::format::{Cpu, MISSING, Memory};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
-use monirust::sys::Identity;
+use monirust::sys::{self, Identity};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation,
-    NSMenuToolbarItem, NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate,
-    NSSearchField, NSSearchToolbarItem, NSTableCellView, NSTableColumn, NSTableRowView,
+    NSApplication, NSApplicationDelegate, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
+    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSFont,
+    NSFontWeightRegular, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem,
+    NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchField,
+    NSSearchToolbarItem, NSTableCellView, NSTableColumn, NSTableRowView,
     NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate, NSToolbar,
     NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
     NSToolbarItemValidation, NSView, NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
@@ -41,6 +42,7 @@ use objc2_foundation::{
 };
 
 use super::cells::Col;
+use super::ignored;
 use super::quit;
 use super::rows::Row;
 use super::web;
@@ -64,6 +66,11 @@ struct Shown {
     cpu: Option<Cpu>,
     memory: Option<Memory>,
     count: usize,
+    /// A change adds or removes the "Abandoned" mark on the name.
+    abandoned: bool,
+    /// The age shown in an abandoned row's tooltip, rounded down to the unit
+    /// it is shown in, so the cell is rewritten only when the text changes.
+    abandoned_age: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -118,8 +125,10 @@ impl State {
             macos: defaults.boolForKey(&NSString::from_str(HIDE_MACOS_KEY)),
             apple: defaults.boolForKey(&NSString::from_str(HIDE_APPLE_KEY)),
         };
+        let mut monitor = Monitor::new();
+        monitor.set_ignored(ignored::load(&defaults));
         State {
-            monitor: Monitor::new(),
+            monitor,
             sort: Sort::default(),
             filter: Filter::default(),
             hidden,
@@ -171,6 +180,8 @@ impl State {
                         cpu: figures.readable_cpu().map(Cpu::new),
                         memory: figures.readable_memory().map(Memory::new),
                         count: figures.members,
+                        abandoned: false,
+                        abandoned_age: None,
                     },
                     None => Shown::default(),
                 }
@@ -181,6 +192,10 @@ impl State {
                     cpu: process.cpu.map(Cpu::new),
                     memory: process.memory.map(Memory::new),
                     count: 0,
+                    abandoned: process.abandoned,
+                    abandoned_age: process.abandoned.then(|| {
+                        shown_age(sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000)
+                    }),
                 },
                 None => Shown::default(),
             },
@@ -204,6 +219,9 @@ impl State {
                 Row::Process(pid) => {
                     if let Some(process) = self.monitor.process(pid) {
                         out.push_str(&process.name);
+                        if process.abandoned {
+                            out.push_str(" — Abandoned");
+                        }
                     }
                 }
             },
@@ -233,6 +251,16 @@ impl State {
             }
         }
         false
+    }
+
+    /// Formats a memory figure with this system's decimal separator, or "—".
+    pub fn memory_text(&self, bytes: Option<u64>) -> String {
+        let mut out = String::new();
+        match bytes {
+            Some(bytes) => Memory::new(bytes).write(&mut out, self.decimal),
+            None => out.push_str(MISSING),
+        }
+        out
     }
 
     fn icon(&mut self, row: Row) -> Option<Retained<NSImage>> {
@@ -285,6 +313,9 @@ pub struct Ivars {
     search: OnceCell<Retained<NSSearchField>>,
     filter_item: OnceCell<Retained<NSToolbarItem>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
+    pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
+    abandoned_item: RefCell<Option<Retained<NSToolbarItem>>>,
+    abandoned_button: RefCell<Option<Retained<NSButton>>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
     samples: Cell<u64>,
@@ -350,6 +381,32 @@ define_class!(
         #[unsafe(method(searchWeb:))]
         fn search_web(&self, _sender: Option<&AnyObject>) {
             web::open_target(self);
+        }
+
+        #[unsafe(method(quitAbandoned:))]
+        fn quit_abandoned(&self, _sender: Option<&AnyObject>) {
+            quit::confirm_abandoned(self);
+        }
+
+        #[unsafe(method(finishAbandonedQuit:))]
+        fn finish_abandoned(&self, _sender: Option<&AnyObject>) {
+            quit::finish_abandoned(self);
+        }
+
+        #[unsafe(method(toggleNeverAbandoned:))]
+        fn toggle_never_abandoned(&self, _sender: Option<&AnyObject>) {
+            let Some(Row::Process(pid)) = self.target_row() else {
+                return;
+            };
+            let keys = {
+                let mut guard = self.ivars().state.borrow_mut();
+                if guard.monitor.toggle_ignored(pid).is_none() {
+                    return;
+                }
+                guard.monitor.ignored_keys()
+            };
+            ignored::save(&NSUserDefaults::standardUserDefaults(), &keys);
+            self.refresh();
         }
 
         #[unsafe(method(showQuitFailure:))]
@@ -540,6 +597,22 @@ define_class!(
                     item.setAction(Some(sel!(quitProcess:)));
                 }
                 Some(item)
+            } else if identifier.isEqualToString(ns_string!("quitAbandoned")) {
+                let count = {
+                    let state = self.state();
+                    state.monitor.abandoned_count(state.hidden)
+                };
+                let item =
+                    NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+                item.setLabel(&NSString::from_str(&format!("Quit Abandoned ({count})")));
+                item.setPaletteLabel(ns_string!("Quit Abandoned Processes"));
+                item.setToolTip(Some(&NSString::from_str(&abandoned_tooltip(count))));
+                let button = self.make_abandoned_button(count);
+                item.setView(Some(&button));
+                item.setEnabled(!self.has_pending_abandoned());
+                *self.ivars().abandoned_button.borrow_mut() = Some(button);
+                *self.ivars().abandoned_item.borrow_mut() = Some(item.clone());
+                Some(item)
             } else if identifier.isEqualToString(ns_string!("search")) {
                 let item = NSSearchToolbarItem::initWithItemIdentifier(
                     NSSearchToolbarItem::alloc(mtm),
@@ -598,7 +671,7 @@ define_class!(
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
         fn allowed_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
-            toolbar_items()
+            allowed_toolbar_items()
         }
     }
 
@@ -638,6 +711,31 @@ define_class!(
                         }
                     }
                 }
+                Some(action) if action == sel!(quitAbandoned:) => quit::has_abandoned(self),
+                Some(action) if action == sel!(toggleNeverAbandoned:) => {
+                    let state = match self.target_row() {
+                        Some(Row::Process(pid)) => {
+                            let mut guard = self.ivars().state.borrow_mut();
+                            guard.monitor.ignored_state(pid)
+                        }
+                        _ => None,
+                    };
+                    match state {
+                        Some(ignored) => {
+                            item.setState(if ignored {
+                                NSControlStateValueOn
+                            } else {
+                                NSControlStateValueOff
+                            });
+                            item.setHidden(false);
+                            true
+                        }
+                        None => {
+                            item.setHidden(true);
+                            false
+                        }
+                    }
+                }
                 Some(action) if action == sel!(whatsNew:) => {
                     self.ui().window.attachedSheet().is_none()
                 }
@@ -649,7 +747,11 @@ define_class!(
     unsafe impl NSToolbarItemValidation for Controller {
         #[unsafe(method(validateToolbarItem:))]
         fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
-            item.action() != Some(sel!(quitProcess:)) || quit::can_quit(self)
+            match item.action() {
+                Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
+                Some(action) if action == sel!(quitAbandoned:) => quit::has_abandoned(self),
+                _ => true,
+            }
         }
     }
 );
@@ -662,6 +764,9 @@ impl Controller {
             search: OnceCell::new(),
             filter_item: OnceCell::new(),
             timer: RefCell::new(None),
+            pending_abandoned: RefCell::new(None),
+            abandoned_item: RefCell::new(None),
+            abandoned_button: RefCell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
             rewritten: Cell::new(0),
@@ -706,7 +811,35 @@ impl Controller {
         // SAFETY: the controller outlives the menu.
         unsafe { item.setTarget(Some(self)) };
         menu.addItem(&item);
+        let never = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Never Mark as Abandoned"),
+                Some(sel!(toggleNeverAbandoned:)),
+                ns_string!(""),
+            )
+        };
+        // SAFETY: as above.
+        unsafe { never.setTarget(Some(self)) };
+        menu.addItem(&never);
         menu
+    }
+
+    pub(crate) fn has_pending_abandoned(&self) -> bool {
+        self.ivars().pending_abandoned.borrow().is_some()
+    }
+
+    pub(crate) fn set_pending_abandoned(&self, pending: Option<quit::PendingAbandoned>) {
+        {
+            *self.ivars().pending_abandoned.borrow_mut() = pending;
+        }
+        self.update_abandoned_toolbar();
+    }
+
+    pub(crate) fn take_pending_abandoned(&self) -> Option<quit::PendingAbandoned> {
+        let pending = { self.ivars().pending_abandoned.borrow_mut().take() };
+        self.update_abandoned_toolbar();
+        pending
     }
 
     /// Samples and brings the window up to date.
@@ -720,6 +853,7 @@ impl Controller {
             self.sync_rows();
             self.update_cells();
             self.update_summary();
+            self.update_abandoned_toolbar();
             self.ivars().state.borrow_mut().prune();
             let samples = self.ivars().samples.get() + 1;
             self.ivars().samples.set(samples);
@@ -736,6 +870,86 @@ impl Controller {
                 );
             }
         });
+    }
+
+    fn make_abandoned_button(&self, count: usize) -> Retained<NSButton> {
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            ns_string!("xmark.octagon.fill"),
+            Some(ns_string!("Quit Abandoned Processes")),
+        )
+        .expect("SF Symbol xmark.octagon.fill");
+        image.setSize(NSSize::new(16.0, 16.0));
+        let button = unsafe {
+            NSButton::buttonWithTitle_image_target_action(
+                &NSString::from_str(&count.to_string()),
+                &image,
+                Some(self),
+                Some(sel!(quitAbandoned:)),
+                self.mtm(),
+            )
+        };
+        button.setBezelStyle(NSBezelStyle::Toolbar);
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+        let size = NSFont::systemFontSize();
+        // SAFETY: reading an AppKit constant.
+        let weight = unsafe { NSFontWeightRegular };
+        button.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
+            size, weight,
+        )));
+        button.setToolTip(Some(&NSString::from_str(&abandoned_tooltip(count))));
+        button.setEnabled(!self.has_pending_abandoned());
+        button.sizeToFit();
+        button
+    }
+
+    fn update_abandoned_toolbar(&self) {
+        let count = {
+            let state = self.state();
+            state.monitor.abandoned_count(state.hidden)
+        };
+        let Some(toolbar) = self.ui().window.toolbar() else {
+            return;
+        };
+        let pending = self.has_pending_abandoned();
+        let present = self.ivars().abandoned_item.borrow().is_some();
+        if count == 0 {
+            if present {
+                toolbar.removeItemWithItemIdentifier(ns_string!("quitAbandoned"));
+                self.ivars().abandoned_item.borrow_mut().take();
+                self.ivars().abandoned_button.borrow_mut().take();
+            }
+            return;
+        }
+        if !present {
+            // SAFETY: reading an AppKit constant.
+            let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
+            let identifiers = toolbar.itemIdentifiers();
+            let mut index = None;
+            for position in 0..identifiers.count() {
+                let identifier = identifiers.objectAtIndex(position);
+                if identifier.isEqualToString(space) {
+                    index = Some(position);
+                    break;
+                }
+            }
+            toolbar.insertItemWithItemIdentifier_atIndex(
+                ns_string!("quitAbandoned"),
+                index.unwrap_or_default() as NSInteger,
+            );
+            return;
+        }
+        let tooltip = NSString::from_str(&abandoned_tooltip(count));
+        if let Some(button) = self.ivars().abandoned_button.borrow().as_ref().cloned() {
+            button.setTitle(&NSString::from_str(&count.to_string()));
+            button.setToolTip(Some(&tooltip));
+            button.setEnabled(!pending);
+            button.sizeToFit();
+        }
+        if let Some(item) = self.ivars().abandoned_item.borrow().as_ref().cloned() {
+            item.setLabel(&NSString::from_str(&format!("Quit Abandoned ({count})")));
+            item.setToolTip(Some(&tooltip));
+            item.setEnabled(!pending);
+        }
     }
 
     /// Refreshes again shortly, e.g. after quitting a process.
@@ -805,6 +1019,7 @@ impl Controller {
             self.update_cells();
             self.update_summary();
             self.update_filter_item();
+            self.update_abandoned_toolbar();
         });
     }
 
@@ -1007,9 +1222,21 @@ impl Controller {
             }
             // A different process under the same pid: rewrite every column.
             let all = before.is_none_or(|before| before.identity != now.identity);
+            // The name carries the abandoned mark and its tooltip, which
+            // also follow the mark and the age shown in it.
+            let name_changed = before.is_none_or(|before| {
+                before.abandoned != now.abandoned || before.abandoned_age != now.abandoned_age
+            });
             for (col, &column) in Col::ALL.iter().zip(&columns) {
-                if column < 0 || (!all && matches!(col, Col::Name | Col::Pid)) {
+                if column < 0 {
                     continue;
+                }
+                if !all {
+                    match col {
+                        Col::Pid => continue,
+                        Col::Name if !name_changed => continue,
+                        _ => {}
+                    }
                 }
                 let Some(cell) = outline
                     .viewAtColumn_row_makeIfNecessary(column, index, false)
@@ -1209,6 +1436,40 @@ fn filter_menu_item(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained
     }
 }
 
+fn allowed_toolbar_items() -> Retained<NSArray<NSString>> {
+    // SAFETY: reading an AppKit constant.
+    let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
+    NSArray::from_slice(&[
+        ns_string!("quit"),
+        ns_string!("quitAbandoned"),
+        space,
+        ns_string!("filter"),
+        ns_string!("search"),
+    ])
+}
+
+/// An age in seconds rounded down to the largest whole unit `format::age`
+/// shows, so two ages with the same text compare equal.
+fn shown_age(seconds: u64) -> u64 {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    let unit = match seconds {
+        s if s < MINUTE => 1,
+        s if s < HOUR => MINUTE,
+        s if s < DAY => HOUR,
+        _ => DAY,
+    };
+    seconds / unit * unit
+}
+
+fn abandoned_tooltip(count: usize) -> String {
+    format!(
+        "Quit {count} abandoned {}…",
+        if count == 1 { "process" } else { "processes" }
+    )
+}
+
 fn apply<T>(outline: &NSOutlineView, op: Op<T>, parent: Option<&AnyObject>) {
     let none = NSTableViewAnimationOptions::EffectNone;
     // SAFETY: `parent` is a row of this outline (or nil for the root) and
@@ -1265,11 +1526,26 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
                         )
                     })
                 }),
-            Row::Process(pid) => state
-                .monitor
-                .process(pid)
-                .and_then(|process| process.path.clone()),
+            Row::Process(pid) => state.monitor.process(pid).and_then(|process| {
+                process
+                    .abandoned_reason(sys::now_ns())
+                    .or_else(|| process.path.clone())
+            }),
         };
         cell.setToolTip(tip.map(|tip| NSString::from_str(&tip)).as_deref());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shown_age;
+
+    #[test]
+    fn shown_age_changes_only_with_its_text() {
+        assert_eq!(shown_age(59), 59);
+        assert_eq!(shown_age(61), shown_age(119));
+        assert_ne!(shown_age(119), shown_age(120));
+        assert_eq!(shown_age(3_600), shown_age(7_199));
+        assert_eq!(shown_age(86_400), shown_age(172_799));
     }
 }

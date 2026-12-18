@@ -9,6 +9,8 @@ use std::mem::{MaybeUninit, size_of};
 
 use libc::{c_int, pid_t};
 
+use crate::abandoned::{Descriptor, DescriptorKind};
+
 unsafe extern "C" {
     /// Private libSystem call: the process macOS holds responsible for `pid`
     /// (e.g. the app that owns an XPC service spawned by launchd).
@@ -76,6 +78,91 @@ struct VmStatistics64 {
 const HOST_CPU_LOAD_INFO: c_int = 3;
 const HOST_VM_INFO64: c_int = 4;
 
+const PROC_PIDFDVNODEPATHINFO: c_int = 2;
+const PROC_PIDFDSOCKETINFO: c_int = 3;
+const PROC_PIDFDPIPEINFO: c_int = 6;
+
+// Socket state flags from `<sys/proc_info.h>`.
+const SOI_S_CANTSENDMORE: i16 = 0x0010;
+const SOI_S_CANTRCVMORE: i16 = 0x0020;
+const SOI_S_ISDISCONNECTED: i16 = 0x2000;
+const SOCKINFO_TCP: i32 = 2;
+
+// A fixed-size prefix of `struct vinfo_stat` and the two fdinfo records
+// whose fields we do not read. Sizes match `<sys/proc_info.h>`; tests below
+// check them against the layouts we depend on.
+#[repr(C)]
+struct VinfoStat([u8; 136]);
+
+#[repr(C)]
+struct ProcFileinfo {
+    openflags: u32,
+    status: u32,
+    offset: i64,
+    fd_type: i32,
+    guardflags: u32,
+}
+
+#[repr(C)]
+struct PipeInfo {
+    stat: VinfoStat,
+    handle: u64,
+    peer_handle: u64,
+    status: i32,
+    _reserved: i32,
+}
+
+#[repr(C)]
+struct PipeFdInfo {
+    _pfi: ProcFileinfo,
+    info: PipeInfo,
+}
+
+#[repr(C)]
+struct SockbufInfo([u8; 24]);
+
+#[repr(C)]
+struct SocketInfo {
+    stat: VinfoStat,
+    so: u64,
+    pcb: u64,
+    socket_type: i32,
+    protocol: i32,
+    family: i32,
+    options: i16,
+    linger: i16,
+    state: i16,
+    qlen: i16,
+    incqlen: i16,
+    qlimit: i16,
+    timeo: i16,
+    error: u16,
+    oobmark: u32,
+    rcv: SockbufInfo,
+    snd: SockbufInfo,
+    kind: i32,
+    _reserved: u32,
+    _rest: [u8; 528],
+}
+
+#[repr(C)]
+struct SocketFdInfo {
+    _pfi: ProcFileinfo,
+    info: SocketInfo,
+}
+
+#[repr(C)]
+struct VnodeInfoPath {
+    _info: [u8; 152],
+    path: [u8; 1024],
+}
+
+#[repr(C)]
+struct VnodeFdInfoWithPath {
+    _pfi: ProcFileinfo,
+    info: VnodeInfoPath,
+}
+
 /// Identity fields readable for every process, whoever owns it.
 pub struct ShortInfo {
     pub ppid: pid_t,
@@ -108,6 +195,102 @@ pub struct Usage {
     pub footprint: u64,
     /// Start time on the [`now_ns`] clock.
     pub start_ns: u64,
+}
+
+/// What [`process_strings`] reads from a process's `KERN_PROCARGS2` block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessStrings {
+    /// Command-line arguments after `argv[0]`.
+    pub args: Vec<String>,
+    /// The value of `__CFBundleIdentifier` in the environment, if set.
+    pub bundle_id: Option<String>,
+}
+
+/// Reads a process's arguments and its `__CFBundleIdentifier` from the
+/// process's original argument and environment area.
+///
+/// `None` when the kernel does not let us read it, or the process exited.
+pub fn process_strings(pid: pid_t) -> Option<ProcessStrings> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as c_int];
+    let mut size = 0usize;
+    // SAFETY: a null old buffer asks only for the size of the block.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || size < 4 {
+        return None;
+    }
+    // A little slack in case the block grows between the two calls.
+    let mut buf = vec![0u8; size + 16];
+    let mut len = buf.len();
+    // SAFETY: `buf` is writable for `len` bytes and the mib has three ints.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    buf.truncate(len.min(buf.len()));
+    parse_procargs(&buf)
+}
+
+/// Parses the block `KERN_PROCARGS2` returns: a 4-byte `argc`, the
+/// executable path, NUL padding, `argc` arguments and then the environment,
+/// all NUL-terminated.
+fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if argc < 0 || argc as usize > buf.len() / 2 + 1 {
+        return None;
+    }
+    let mut offset = 4;
+    offset = next_string(buf, offset)?.1;
+    while offset < buf.len() && buf[offset] == 0 {
+        offset += 1;
+    }
+    let mut argv = Vec::with_capacity(argc as usize);
+    for _ in 0..argc {
+        let (value, next) = next_string(buf, offset)?;
+        argv.push(String::from_utf8_lossy(value).into_owned());
+        offset = next;
+    }
+    let mut bundle_id = None;
+    while offset < buf.len() && buf[offset] != 0 {
+        let (entry, next) = next_string(buf, offset)?;
+        offset = next;
+        if let Some(value) = entry
+            .strip_prefix(b"__CFBundleIdentifier=")
+            .filter(|value| !value.is_empty())
+        {
+            bundle_id = Some(String::from_utf8_lossy(value).into_owned());
+        }
+    }
+    Some(ProcessStrings {
+        args: argv.into_iter().skip(1).collect(),
+        bundle_id,
+    })
+}
+
+fn next_string(buf: &[u8], offset: usize) -> Option<(&[u8], usize)> {
+    let rest = buf.get(offset..)?;
+    let end = rest.iter().position(|&byte| byte == 0)?;
+    Some((&rest[..end], offset + end + 1))
 }
 
 /// Fills `buf` with the pids of all running processes.
@@ -263,12 +446,172 @@ pub fn responsible_alive(pid: pid_t) -> bool {
     process_exists(responsible)
 }
 
+/// Whether a process other than `pid` is responsible for it and still
+/// running (unlike [`responsible_alive`], a process responsible for itself
+/// counts as abandoned by its app). Once the app that started a process exits, macOS makes the
+/// process responsible for itself, so this turns `false`.
+pub fn responsible_app_alive(pid: pid_t) -> bool {
+    // SAFETY: takes a pid by value and returns a pid or a negative error.
+    let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+    if responsible <= 0 {
+        // Unknown: do not take an error as evidence the app is gone.
+        return true;
+    }
+    if responsible == pid {
+        return false;
+    }
+    process_exists(responsible)
+}
+
 fn process_exists(pid: pid_t) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     if unsafe { libc::kill(pid, 0) } == 0 {
         return true;
     }
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// State of a process's standard input, output and error.
+///
+/// Reads only the descriptors 0, 1 and 2. Anything the kernel refuses to
+/// describe comes back as [`DescriptorKind::Other`], which never marks a
+/// process abandoned.
+pub fn standard_descriptors(pid: pid_t) -> [Descriptor; 3] {
+    let unknown = Descriptor {
+        kind: DescriptorKind::Other,
+        peer_closed: false,
+    };
+    let mut out = [Descriptor {
+        kind: DescriptorKind::Missing,
+        peer_closed: false,
+    }; 3];
+    let Some(fds) = list_fds(pid) else {
+        return [unknown; 3];
+    };
+    for fd in fds {
+        let index = match fd.proc_fd {
+            0 => 0,
+            1 => 1,
+            2 => 2,
+            _ => continue,
+        };
+        out[index] = match fd.proc_fdtype {
+            // SAFETY: the type constants are from <sys/proc_info.h>.
+            value if value == libc::PROX_FDTYPE_PIPE as u32 => pipe_descriptor(pid, fd.proc_fd),
+            value if value == libc::PROX_FDTYPE_SOCKET as u32 => socket_descriptor(pid, fd.proc_fd),
+            value if value == libc::PROX_FDTYPE_VNODE as u32 => vnode_descriptor(pid, fd.proc_fd),
+            _ => unknown,
+        };
+    }
+    out
+}
+
+fn list_fds(pid: pid_t) -> Option<Vec<libc::proc_fdinfo>> {
+    // SAFETY: a null buffer asks only for the number of bytes needed.
+    let needed =
+        unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDLISTFDS, 0, std::ptr::null_mut(), 0) };
+    if needed <= 0 {
+        return None;
+    }
+    let size = size_of::<libc::proc_fdinfo>();
+    let capacity = needed as usize / size + 16;
+    let mut fds = vec![
+        libc::proc_fdinfo {
+            proc_fd: 0,
+            proc_fdtype: 0,
+        };
+        capacity
+    ];
+    let bytes = c_int::try_from(capacity * size).unwrap_or(c_int::MAX);
+    // SAFETY: `fds` is writable for `bytes` bytes.
+    let written = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDLISTFDS,
+            0,
+            fds.as_mut_ptr().cast::<c_void>(),
+            bytes,
+        )
+    };
+    let written = usize::try_from(written).ok()?;
+    if written == 0 {
+        return Some(Vec::new());
+    }
+    fds.truncate(written / size);
+    Some(fds)
+}
+
+fn fd_info<T>(pid: pid_t, fd: c_int, flavor: c_int) -> Option<T> {
+    let mut info = MaybeUninit::<T>::zeroed();
+    let size = size_of::<T>() as c_int;
+    // SAFETY: `info` owns `size` writable bytes and the flavor's layout is T.
+    let written =
+        unsafe { libc::proc_pidfdinfo(pid, fd, flavor, info.as_mut_ptr().cast::<c_void>(), size) };
+    (written == size).then(|| unsafe { info.assume_init() })
+}
+
+fn pipe_descriptor(pid: pid_t, fd: c_int) -> Descriptor {
+    match fd_info::<PipeFdInfo>(pid, fd, PROC_PIDFDPIPEINFO) {
+        Some(info) => Descriptor {
+            kind: DescriptorKind::Pipe,
+            // The kernel drops the peer handle once the other end is closed.
+            peer_closed: info.info.peer_handle == 0,
+        },
+        None => Descriptor {
+            kind: DescriptorKind::Other,
+            peer_closed: false,
+        },
+    }
+}
+
+fn socket_descriptor(pid: pid_t, fd: c_int) -> Descriptor {
+    match fd_info::<SocketFdInfo>(pid, fd, PROC_PIDFDSOCKETINFO) {
+        Some(info) => {
+            let state = info.info.state;
+            // A closed peer disconnects a Unix socket; both half-close flags
+            // also mean neither direction can reach a peer any more. A TCP
+            // peer close arrives as EOF on receive.
+            let closed = state & SOI_S_ISDISCONNECTED != 0
+                || (state & SOI_S_CANTRCVMORE != 0
+                    && (state & SOI_S_CANTSENDMORE != 0 || info.info.kind == SOCKINFO_TCP));
+            Descriptor {
+                kind: DescriptorKind::Socket,
+                peer_closed: closed,
+            }
+        }
+        None => Descriptor {
+            kind: DescriptorKind::Other,
+            peer_closed: false,
+        },
+    }
+}
+
+fn vnode_descriptor(pid: pid_t, fd: c_int) -> Descriptor {
+    let kind = match fd_info::<VnodeFdInfoWithPath>(pid, fd, PROC_PIDFDVNODEPATHINFO) {
+        Some(info) => {
+            let bytes = &info.info.path;
+            let end = bytes
+                .iter()
+                .position(|&byte| byte == 0)
+                .unwrap_or(bytes.len());
+            let path = &bytes[..end];
+            if path == b"/dev/null" {
+                DescriptorKind::Null
+            } else if path.starts_with(b"/dev/tty")
+                || path.starts_with(b"/dev/pty")
+                || path.starts_with(b"/dev/ptmx")
+            {
+                DescriptorKind::Terminal
+            } else {
+                DescriptorKind::File
+            }
+        }
+        None => DescriptorKind::Other,
+    };
+    Descriptor {
+        kind,
+        peer_closed: false,
+    }
 }
 
 pub fn current_uid() -> u32 {
@@ -538,6 +881,7 @@ mod tests {
         let identity = identity(pid).expect("own identity");
         assert!(identity.unique_id > 0);
         assert!(usage(pid).is_some_and(|usage| usage.footprint > 0));
+        assert!(process_strings(pid).is_some());
         // launchd belongs to root: identity is readable, usage is not.
         assert!(super::identity(1).is_some());
         assert!(short_info(1).is_some_and(|info| info.start_ns.is_some_and(|s| s > 0)));
@@ -563,6 +907,39 @@ mod tests {
     }
 
     #[test]
+    fn parses_the_procargs_block() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&2i32.to_ne_bytes()); // argc
+        buf.extend_from_slice(b"/opt/homebrew/bin/node\0");
+        buf.extend_from_slice(&[0, 0, 0]); // alignment padding
+        buf.extend_from_slice(b"node\0");
+        buf.extend_from_slice(b"/usr/bin/tool\0");
+        buf.extend_from_slice(b"PATH=/bin\0");
+        buf.extend_from_slice(b"__CFBundleIdentifier=com.t3tools.t3code\0");
+        buf.extend_from_slice(b"OTHER=1\0");
+        let parsed = parse_procargs(&buf).expect("parsed");
+        assert_eq!(parsed.args, ["/usr/bin/tool"]);
+        assert_eq!(parsed.bundle_id.as_deref(), Some("com.t3tools.t3code"));
+
+        // No bundle identifier in the environment.
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&1i32.to_ne_bytes());
+        plain.extend_from_slice(b"/bin/sleep\0\0");
+        plain.extend_from_slice(b"sleep\0");
+        plain.extend_from_slice(b"PATH=/bin\0");
+        let parsed = parse_procargs(&plain).expect("parsed plain");
+        assert!(parsed.args.is_empty());
+        assert_eq!(parsed.bundle_id, None);
+    }
+
+    #[test]
+    fn fd_record_layouts_match_the_kernel_abi() {
+        assert_eq!(size_of::<PipeFdInfo>(), 184);
+        assert_eq!(size_of::<SocketFdInfo>(), 792);
+        assert_eq!(size_of::<VnodeFdInfoWithPath>(), 1200);
+    }
+
+    #[test]
     fn host_statistics_are_readable() {
         let memory = memory_stats().expect("memory stats");
         assert!(memory.physical > 0 && memory.used > 0 && memory.used <= memory.physical);
@@ -571,10 +948,14 @@ mod tests {
 
     #[test]
     fn signal_checks_identity_first() {
-        let mut child = std::process::Command::new("/bin/sleep")
-            .arg("600")
-            .spawn()
-            .expect("spawn sleep");
+        let mut child = {
+            // Keep parallel orphan tests from inheriting a pipe end.
+            let _guard = crate::test_support::spawn_lock();
+            std::process::Command::new("/bin/sleep")
+                .arg("600")
+                .spawn()
+                .expect("spawn sleep")
+        };
         let pid = child.id() as pid_t;
         let identity = identity(pid).expect("child identity");
         let stale = Identity {

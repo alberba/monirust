@@ -84,6 +84,23 @@ pub fn cpu(percent: f32) -> String {
     out
 }
 
+/// A process lifetime as the largest whole unit: `45 s`, `3 min`, `23 h`,
+/// `2 d`.
+pub fn age(seconds: u64) -> String {
+    const MINUTE: u64 = 60;
+    const HOUR: u64 = 60 * MINUTE;
+    const DAY: u64 = 24 * HOUR;
+    if seconds < MINUTE {
+        format!("{seconds} s")
+    } else if seconds < HOUR {
+        format!("{} min", seconds / MINUTE)
+    } else if seconds < DAY {
+        format!("{} h", seconds / HOUR)
+    } else {
+        format!("{} d", seconds / DAY)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -107,6 +124,19 @@ mod tests {
             Memory::new(101 * 1024 * 1024)
         );
         assert_eq!(Cpu::new(12.34), Cpu::new(12.26));
+    }
+
+    #[test]
+    fn age_uses_the_largest_whole_unit() {
+        assert_eq!(age(0), "0 s");
+        assert_eq!(age(45), "45 s");
+        assert_eq!(age(59), "59 s");
+        assert_eq!(age(60), "1 min");
+        assert_eq!(age(59 * 60 + 59), "59 min");
+        assert_eq!(age(60 * 60), "1 h");
+        assert_eq!(age(23 * 60 * 60), "23 h");
+        assert_eq!(age(24 * 60 * 60), "1 d");
+        assert_eq!(age(50 * 60 * 60), "2 d");
     }
 
     #[test]

@@ -4,6 +4,8 @@
 //! (`src/main.rs`) and the command line (`src/bin/monirust-cli/`) both
 //! build on it.
 
+pub mod abandoned;
+pub mod bundle;
 pub mod candidates;
 pub mod diff;
 pub mod expansion;
@@ -15,3 +17,6 @@ pub mod signature;
 pub mod sys;
 pub mod terminate;
 pub mod unknown;
+
+#[cfg(test)]
+mod test_support;

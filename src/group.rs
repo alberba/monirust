@@ -5,8 +5,10 @@
 //!    bundle is a system agent (see [`user_facing_bundle`]);
 //! 2. the process macOS holds responsible for it belongs to an app: that app;
 //! 3. an ancestor belongs to an app: that app;
-//! 4. it is an operating system process: the single "macOS" group;
-//! 5. otherwise: a group per executable name.
+//! 4. the `__CFBundleIdentifier` in its environment resolves to an installed,
+//!    user-facing app: that app;
+//! 5. it is an operating system process: the single "macOS" group;
+//! 6. otherwise: a group per executable name.
 
 use std::collections::HashMap;
 
@@ -22,6 +24,8 @@ pub struct Process {
     pub path: Option<String>,
     /// Process macOS holds responsible for this one, if it is another process.
     pub responsible: Option<pid_t>,
+    /// `__CFBundleIdentifier` from its environment, when known.
+    pub bundle_id: Option<String>,
     /// Physical footprint in bytes. `None` when the kernel denies access.
     pub memory: Option<u64>,
     /// CPU usage since the previous sample, where 100 is one full core.
@@ -72,10 +76,7 @@ impl Key {
     /// Name shown to the user.
     pub fn name(&self) -> String {
         match self {
-            Key::App(bundle) => {
-                let file = bundle.rsplit('/').next().unwrap_or(bundle);
-                file.strip_suffix(".app").unwrap_or(file).to_owned()
-            }
+            Key::App(bundle) => bundle_name(bundle).to_owned(),
             Key::System => "macOS".to_owned(),
             Key::Other(name) => name.clone(),
         }
@@ -99,8 +100,19 @@ const SYSTEM_PREFIXES: [&str; 5] = [
     "/Library/Apple/",
 ];
 
+/// Name of an app shown for its bundle path, without `.app`.
+pub fn bundle_name(bundle: &str) -> &str {
+    let file = bundle.rsplit('/').next().unwrap_or(bundle);
+    file.strip_suffix(".app").unwrap_or(file)
+}
+
 pub fn group(processes: &[Process], current_uid: u32) -> Vec<Group> {
-    let apps = owning_apps(processes, &|_| None);
+    group_with(processes, current_uid, &crate::bundle::resolve)
+}
+
+/// Like [`group`], resolving bundle identifiers with `resolve`.
+pub fn group_with(processes: &[Process], current_uid: u32, resolve: &Resolve<'_>) -> Vec<Group> {
+    let apps = owning_apps(processes, &|_| None, resolve);
     let mut groups: Vec<Group> = Vec::new();
     let mut by_key: HashMap<Key, usize> = HashMap::new();
 
@@ -142,12 +154,19 @@ pub fn key(process: &Process, app: Option<String>, current_uid: u32) -> Key {
 /// `Some(app)` for a pid resolved earlier, `None` for an unknown pid.
 pub type Known<'k> = dyn Fn(pid_t) -> Option<Option<&'k str>> + 'k;
 
-/// Bundle path of the app that owns each process, per rules 1 to 3.
+/// Resolves a `__CFBundleIdentifier` to an installed, user-facing app.
+pub type Resolve<'r> = dyn Fn(&str) -> Option<String> + 'r;
+
+/// Bundle path of the app that owns each process, per rules 1 to 4.
 ///
 /// Responsible processes and ancestors missing from `processes` are looked
 /// up with `known`, so a new process can be resolved against those seen in
 /// earlier samples without resolving them again.
-pub fn owning_apps(processes: &[Process], known: &Known<'_>) -> Vec<Option<String>> {
+pub fn owning_apps(
+    processes: &[Process],
+    known: &Known<'_>,
+    resolve: &Resolve<'_>,
+) -> Vec<Option<String>> {
     let by_pid: HashMap<pid_t, usize> = processes
         .iter()
         .enumerate()
@@ -158,6 +177,7 @@ pub fn owning_apps(processes: &[Process], known: &Known<'_>) -> Vec<Option<Strin
         processes,
         by_pid: &by_pid,
         known,
+        resolve,
     };
     (0..processes.len())
         .map(|index| resolver.owning_app(index, &mut apps))
@@ -172,14 +192,15 @@ enum Lookup {
     Done(Option<String>),
 }
 
-struct Resolver<'a, 'k> {
+struct Resolver<'a, 'k, 'r> {
     processes: &'a [Process],
     by_pid: &'a HashMap<pid_t, usize>,
     known: &'a Known<'k>,
+    resolve: &'a Resolve<'r>,
 }
 
-impl Resolver<'_, '_> {
-    /// Bundle path of the app that owns process `index`, per rules 1 to 3.
+impl Resolver<'_, '_, '_> {
+    /// Bundle path of the app that owns process `index`, per rules 1 to 4.
     fn owning_app(&mut self, index: usize, apps: &mut [Lookup]) -> Option<String> {
         match &apps[index] {
             Lookup::Done(app) => return app.clone(),
@@ -195,7 +216,13 @@ impl Resolver<'_, '_> {
             .map(str::to_owned)
             .or_else(|| self.inherited(process.responsible, apps))
             // launchd (pid 1) is everyone's ancestor and owns nothing.
-            .or_else(|| self.inherited(Some(process.ppid).filter(|&ppid| ppid > 1), apps));
+            .or_else(|| self.inherited(Some(process.ppid).filter(|&ppid| ppid > 1), apps))
+            .or_else(|| {
+                process
+                    .bundle_id
+                    .as_deref()
+                    .and_then(|identifier| (self.resolve)(identifier))
+            });
         apps[index] = Lookup::Done(app.clone());
         app
     }
@@ -215,6 +242,9 @@ impl Resolver<'_, '_> {
 /// Helpers nest their own bundle inside the main one, so the outermost
 /// bundle is the application the user knows.
 pub fn bundle_path(path: &str) -> Option<&str> {
+    if let Some(start) = path.strip_suffix(".app") {
+        return Some(&path[..start.len() + ".app".len()]);
+    }
     let end = path.find(".app/")? + ".app".len();
     Some(&path[..end])
 }
@@ -222,7 +252,7 @@ pub fn bundle_path(path: &str) -> Option<&str> {
 /// Like [`bundle_path`], but skips the agents macOS ships as bundles under
 /// `/System/Library/` (Dock, ControlCenter, widget hosts…). They are dozens
 /// of small rows nobody launched, so they belong in the "macOS" group.
-fn user_facing_bundle(path: &str) -> Option<&str> {
+pub(crate) fn user_facing_bundle(path: &str) -> Option<&str> {
     const FINDER: &str = "/System/Library/CoreServices/Finder.app";
     bundle_path(path).filter(|&bundle| bundle == FINDER || !bundle.starts_with("/System/Library/"))
 }
@@ -386,7 +416,7 @@ mod tests {
             service,
             process(53, 99, "/opt/homebrew/bin/orphan"),
         ];
-        let apps = owning_apps(&processes, &known);
+        let apps = owning_apps(&processes, &known, &|_| None);
         let ghostty = Some("/Applications/Ghostty.app".to_owned());
         assert_eq!(apps, [ghostty.clone(), ghostty, None, None]);
         assert_eq!(key(&processes[2], None, ME), Key::System);
@@ -394,6 +424,75 @@ mod tests {
             key(&processes[3], None, ME),
             Key::Other("orphan".to_owned())
         );
+    }
+
+    #[test]
+    fn environment_bundle_identifier_attributes_unattributed_processes() {
+        let mut node = process(60, 1, "/opt/homebrew/bin/node");
+        node.bundle_id = Some("com.example.editor".to_owned());
+        let resolver = |id: &str| match id {
+            "com.example.editor" => Some("/Applications/Editor.app".to_owned()),
+            _ => None,
+        };
+        let groups = group_with(&[node.clone()], ME, &resolver);
+        assert_eq!(find(&groups, "Editor").members, [0]);
+        assert_eq!(find(&groups, "Editor").kind, Kind::App);
+
+        // An unknown identifier leaves the process on its own row.
+        let mut unknown = process(61, 1, "/opt/homebrew/bin/node");
+        unknown.bundle_id = Some("com.example.uninstalled".to_owned());
+        let groups = group_with(&[unknown], ME, &resolver);
+        assert_eq!(find(&groups, "node").kind, Kind::Other);
+    }
+
+    #[test]
+    fn rules_one_to_three_keep_priority_over_the_environment() {
+        let resolver = |_: &str| Some("/Applications/Environment.app".to_owned());
+
+        // Rule 1: executable in an app bundle.
+        let mut bundled = process(70, 1, "/Applications/Bundle.app/Contents/MacOS/Bundle");
+        bundled.bundle_id = Some("com.example.environment".to_owned());
+        assert_eq!(
+            owning_apps(&[bundled], &|_| None, &resolver),
+            [Some("/Applications/Bundle.app".to_owned())]
+        );
+
+        // Rule 2: responsible process belongs to an app.
+        let mut helper = process(71, 1, "/usr/libexec/helper");
+        helper.responsible = Some(70);
+        helper.bundle_id = Some("com.example.environment".to_owned());
+        let processes = [
+            process(70, 1, "/Applications/Owner.app/Contents/MacOS/Owner"),
+            helper,
+        ];
+        assert_eq!(
+            owning_apps(&processes, &|_| None, &resolver),
+            [
+                Some("/Applications/Owner.app".to_owned()),
+                Some("/Applications/Owner.app".to_owned())
+            ]
+        );
+
+        // Rule 3: an ancestor belongs to an app.
+        let mut child = process(73, 72, "/opt/homebrew/bin/node");
+        child.bundle_id = Some("com.example.environment".to_owned());
+        let processes = [
+            process(72, 1, "/Applications/Ancestor.app/Contents/MacOS/Ancestor"),
+            child,
+        ];
+        assert_eq!(
+            owning_apps(&processes, &|_| None, &resolver),
+            [
+                Some("/Applications/Ancestor.app".to_owned()),
+                Some("/Applications/Ancestor.app".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn bundle_name_strips_the_app_suffix() {
+        assert_eq!(bundle_name("/Applications/T3 Code.app"), "T3 Code");
+        assert_eq!(bundle_name("/System/Applications/Safari.app"), "Safari");
     }
 
     #[test]
