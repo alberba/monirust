@@ -32,9 +32,12 @@ use monirust::release_notes;
 use monirust::update::{self, UpdateInfo};
 
 use super::controller::Controller;
+use super::whats_new;
 
 const AUTO_KEY: &str = "CheckForUpdatesAutomatically";
 const LAST_CHECKED_KEY: &str = "UpdateLastChecked";
+const MANUAL_COMMAND_HEIGHT: f64 = 58.0;
+const ACCESSORY_GAP: f64 = 12.0;
 
 /// State the controller keeps for the update flow.
 pub struct Runtime {
@@ -470,17 +473,17 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
         "monirust {} is available",
         info.version
     )));
-    let rendered = release_notes::render(&info.notes);
-    let notes = if !rendered.trim().is_empty() {
-        rendered
-    } else if !info.notes.trim().is_empty() {
-        info.notes.trim().to_string()
+    alert.setInformativeText(ns_string!(""));
+    let notes = if release_notes::blocks(&info.notes).is_empty() {
+        "A new version is ready to download."
     } else {
-        "A new version is ready to download.".to_string()
+        info.notes.trim()
     };
-    alert.setInformativeText(&NSString::from_str(&notes));
+    let window_height = controller.ui().window.frame().size.height;
 
     if update::current_replaceable_bundle().is_some() {
+        let view = whats_new::notes_view(mtm, notes, (window_height * 0.6).max(120.0));
+        alert.setAccessoryView(Some(&view));
         alert.addButtonWithTitle(ns_string!("Update"));
         // NSAlert maps Escape only to buttons titled Cancel or Don't Save.
         alert
@@ -499,15 +502,27 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
         });
         alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
     } else {
+        let manual = manual_command_view(mtm);
+        let notes_max = (window_height * 0.6 - MANUAL_COMMAND_HEIGHT - ACCESSORY_GAP).max(120.0);
+        let notes_view = whats_new::notes_view(mtm, notes, notes_max);
+        let width = whats_new::NOTES_WIDTH;
+        let total_height = notes_view.frame().size.height + ACCESSORY_GAP + MANUAL_COMMAND_HEIGHT;
+        let container = NSView::initWithFrame(
+            NSView::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, total_height)),
+        );
+        notes_view.setFrameOrigin(NSPoint::new(0.0, MANUAL_COMMAND_HEIGHT + ACCESSORY_GAP));
+        container.addSubview(&notes_view);
+        container.addSubview(&manual);
+        alert.setAccessoryView(Some(&container));
         alert.addButtonWithTitle(ns_string!("OK"));
-        alert.setAccessoryView(Some(&manual_command_view(mtm)));
         alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
     }
 }
 
 fn manual_command_view(mtm: MainThreadMarker) -> Retained<NSView> {
-    let width = 420.0;
-    let height = 58.0;
+    let width = whats_new::NOTES_WIDTH;
+    let height = MANUAL_COMMAND_HEIGHT;
     let view = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
@@ -531,6 +546,7 @@ fn manual_command_view(mtm: MainThreadMarker) -> Retained<NSView> {
     command.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(
         11.0, weight,
     )));
+    command.setSelectable(true);
     command.setFrame(NSRect::new(
         NSPoint::new(0.0, 0.0),
         NSSize::new(width, 32.0),

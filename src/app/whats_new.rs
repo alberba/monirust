@@ -35,7 +35,7 @@ const PREVIOUS_INSTALL_KEYS: [&str; 3] = [
 ];
 
 /// Fixed width of the notes list in the sheets, in points.
-const NOTES_WIDTH: f64 = 400.0;
+pub const NOTES_WIDTH: f64 = 400.0;
 /// Distance from the bullet to the text and between wrapped lines, in points.
 const BULLET_INDENT: f64 = 16.0;
 /// Space between list items, in points.
