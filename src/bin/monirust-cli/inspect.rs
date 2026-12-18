@@ -21,9 +21,9 @@ Usage: monirust-cli inspect <process> [--json]
 
 Samples the process for one second and prints everything monirust knows:
 identity, ancestors up to launchd, responsible process/app, owning group,
-user, path, arguments, start time, code signature and usage. <process> may be
-a token from --json (PID:START_NS) or a bare PID; a token fails if the PID was
-reused.
+user, path, arguments, start time, code signature, usage and the launch item
+that started it. <process> may be a token from --json (PID:START_NS) or a bare
+PID; a token fails if the PID was reused.
 
 JSON (--json), schema_version 1:
   process
@@ -36,6 +36,7 @@ JSON (--json), schema_version 1:
     usage       cpu_percent, memory_bytes (null when macOS does not disclose)
     ancestors[] token, pid, ppid, name, path, uid, user, start_time, zombie
                 (parent first, up to and including launchd)
+    launch_item {label, plist, scope} or null (scope as in launch-items --help)
   On a missing or stale process: error \"not_found\", pid, message.
   On a usage error: schema_version, error \"usage\", message.
 
@@ -170,6 +171,8 @@ pub fn run(args: &[String]) -> i32 {
         ))
     });
     let ancestors = collect_ancestors(info.ppid);
+    let ancestor_pids: Vec<pid_t> = ancestors.iter().map(|ancestor| ancestor.pid).collect();
+    let launch_item = crate::launch_items::find_for_process(pid, &ancestor_pids);
     let token_json = info
         .start_ns
         .map_or(Json::Null, |start| Json::string(crate::token(pid, start)));
@@ -257,6 +260,16 @@ pub fn run(args: &[String]) -> i32 {
                     ])
                 })),
             ),
+            (
+                "launch_item",
+                launch_item.as_ref().map_or(Json::Null, |item| {
+                    Json::object([
+                        ("label", Json::string(&item.label)),
+                        ("plist", Json::string(&item.plist)),
+                        ("scope", Json::string(item.scope.id())),
+                    ])
+                }),
+            ),
         ]);
         let output = Json::object([
             ("schema_version", Json::UInt(SCHEMA_VERSION)),
@@ -300,6 +313,13 @@ pub fn run(args: &[String]) -> i32 {
                 }
                 text
             }
+        )
+    );
+    println!(
+        "Launch item: {}",
+        launch_item.as_ref().map_or_else(
+            || MISSING.to_owned(),
+            |item| format!("{} [{}] ({})", item.label, item.scope.id(), item.plist)
         )
     );
     println!(

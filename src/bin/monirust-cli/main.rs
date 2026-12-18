@@ -4,6 +4,7 @@
 mod candidates;
 mod inspect;
 mod json;
+mod launch_items;
 mod list;
 mod quit;
 mod summary;
@@ -28,15 +29,19 @@ Usage:
   monirust-cli inspect <process> [--json]
   monirust-cli unknown [--json]
   monirust-cli candidates [--json]
+  monirust-cli launch-items [--all] [--json]
+  monirust-cli launch-items disable [--dry-run] [--json] <label>...
+  monirust-cli launch-items enable [--dry-run] [--json] <label>...
   monirust-cli quit [--force] [--dry-run] [--json] <process>... | --group <name|bundle>
 
 Commands:
-  list        Same table as monirust, printed once (the default command).
-  summary     Whole-machine CPU, memory and swap.
-  inspect     Everything known about one process.
-  unknown     Processes outside apps and macOS, and suspicious apps.
-  candidates  Processes that could be cleaned up, with reasons and memory.
-  quit        Ask processes to quit politely, or force quit them.
+  list          Same table as monirust, printed once (the default command).
+  summary       Whole-machine CPU, memory and swap.
+  inspect       Everything known about one process.
+  unknown       Processes outside apps and macOS, and suspicious apps.
+  candidates    Processes that could be cleaned up, with reasons and memory.
+  launch-items  List launch agents and daemons; disable/enable your agents.
+  quit          Ask processes to quit politely, or force quit them.
 
 A <process> is either the token printed by --json (\"PID:START_NS\") or, for
 inspect and for quit --dry-run, a bare PID.
@@ -46,6 +51,9 @@ Recommended order for agents:
   2. monirust-cli inspect <process> --json
   3. monirust-cli quit --dry-run <process> --json
   4. monirust-cli quit <token> --json
+  If inspect names a launch_item that restarts it, check
+  `monirust-cli launch-items --json` and preview its
+  `launch-items disable --dry-run <label> --json` first.
 
 Every --json object carries \"schema_version\": 1. Run
 `monirust-cli <command> --help` for the fields and exit codes of a command.
@@ -65,6 +73,7 @@ fn run(args: &[String]) -> i32 {
         Some("inspect") => ("inspect", &args[1..]),
         Some("unknown") => ("unknown", &args[1..]),
         Some("candidates") => ("candidates", &args[1..]),
+        Some("launch-items") => ("launch-items", &args[1..]),
         Some("quit") => ("quit", &args[1..]),
         Some("help") => return help_for(&args[1..]),
         Some("-h" | "--help") => {
@@ -90,6 +99,7 @@ fn run(args: &[String]) -> i32 {
         "inspect" => inspect::run(rest),
         "unknown" => unknown::run(rest),
         "candidates" => candidates::run(rest),
+        "launch-items" => launch_items::run(rest),
         "quit" => quit::run(rest),
         _ => unreachable!("every command is dispatched above"),
     }
@@ -103,6 +113,7 @@ fn help_for(args: &[String]) -> i32 {
         Some("inspect") => inspect::HELP,
         Some("unknown") => unknown::HELP,
         Some("candidates") => candidates::HELP,
+        Some("launch-items") => launch_items::HELP,
         Some("quit") => quit::HELP,
         Some(other) => {
             eprintln!("monirust-cli: unknown command '{other}'");

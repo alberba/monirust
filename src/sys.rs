@@ -619,8 +619,10 @@ pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
-/// Login name for `uid`, if the user database knows it.
-pub fn user_name(uid: u32) -> Option<String> {
+fn passwd_string(
+    uid: u32,
+    field: impl FnOnce(&libc::passwd) -> *const libc::c_char,
+) -> Option<String> {
     let mut passwd = MaybeUninit::<libc::passwd>::zeroed();
     let mut result: *mut libc::passwd = std::ptr::null_mut();
     let mut buf = vec![0 as libc::c_char; 4096];
@@ -639,12 +641,23 @@ pub fn user_name(uid: u32) -> Option<String> {
     }
     // SAFETY: the call succeeded and filled `passwd`.
     let passwd = unsafe { passwd.assume_init() };
-    if passwd.pw_name.is_null() {
+    let pointer = field(&passwd);
+    if pointer.is_null() {
         return None;
     }
-    // SAFETY: `pw_name` is a NUL-terminated C string owned by the buffer.
-    let name = unsafe { CStr::from_ptr(passwd.pw_name) };
-    Some(name.to_string_lossy().into_owned())
+    // SAFETY: the field is a NUL-terminated C string owned by the buffer.
+    let value = unsafe { CStr::from_ptr(pointer) };
+    Some(value.to_string_lossy().into_owned())
+}
+
+/// Login name for `uid`, if the user database knows it.
+pub fn user_name(uid: u32) -> Option<String> {
+    passwd_string(uid, |passwd| passwd.pw_name)
+}
+
+/// Home directory for `uid` from the user database, not from `$HOME`.
+pub fn home_dir(uid: u32) -> Option<String> {
+    passwd_string(uid, |passwd| passwd.pw_dir).filter(|home| !home.is_empty())
 }
 
 /// Command-line arguments of `pid`, or `None` when the kernel refuses them.
@@ -886,6 +899,9 @@ mod tests {
         assert!(super::identity(1).is_some());
         assert!(short_info(1).is_some_and(|info| info.start_ns.is_some_and(|s| s > 0)));
         assert!(user_name(current_uid()).is_some());
+        assert!(
+            home_dir(current_uid()).is_some_and(|home| home.starts_with('/') && !home.is_empty())
+        );
         // Launchd jobs responsible for themselves, and live processes whose
         // responsible process still exists, count as having a living one.
         assert!(responsible_alive(pid));
