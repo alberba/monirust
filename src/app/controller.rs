@@ -486,8 +486,15 @@ define_class!(
                     NSSearchToolbarItem::alloc(mtm),
                     identifier,
                 );
-                item.setPreferredWidthForSearchField(180.0);
+                item.setPreferredWidthForSearchField(SEARCH_WIDTH);
                 let field = item.searchField();
+                // The item's preferred width is only a hint: the toolbar
+                // stretches the field to the room it is given. A constraint
+                // keeps it compact however wide the window gets.
+                field
+                    .widthAnchor()
+                    .constraintEqualToConstant(SEARCH_WIDTH)
+                    .setActive(true);
                 field.setPlaceholderString(Some(ns_string!("Search")));
                 // SAFETY: `search:` takes the field as its sender.
                 unsafe {
@@ -911,6 +918,9 @@ impl Controller {
         self.state().exists(row).then_some(row)
     }
 }
+
+/// Width of the toolbar's search field, in points.
+const SEARCH_WIDTH: f64 = 180.0;
 
 fn toolbar_items() -> Retained<NSArray<NSString>> {
     // SAFETY: reading an AppKit constant.
