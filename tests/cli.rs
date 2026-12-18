@@ -148,17 +148,27 @@ impl DetachedGuard {
             .trim()
             .parse()
             .expect("detached pid");
-        // Wait until the shell exited and launchd adopted the process.
+        // Wait until the shell exited, launchd adopted the process and the
+        // child finished exec'ing the fixture binary.
+        let expected_name = program.file_name().and_then(|name| name.to_str());
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            match monirust::sys::short_info(pid) {
-                Some(info) if info.ppid == 1 => break,
-                Some(_) if Instant::now() < deadline => {
-                    sleep(Duration::from_millis(20));
-                }
-                Some(_) => panic!("detached child was not reparented"),
-                None => panic!("detached child exited"),
+            let info = monirust::sys::short_info(pid);
+            let path_name = monirust::sys::path(pid)
+                .and_then(|path| path.rsplit('/').next().map(str::to_owned));
+            let reparented = info
+                .as_ref()
+                .is_some_and(|info| info.ppid == 1 && !info.zombie);
+            let executed = path_name.as_deref() == expected_name;
+            if reparented && executed {
+                break;
             }
+            if Instant::now() >= deadline {
+                panic!(
+                    "detached child did not settle: reparented={reparented}, path={path_name:?}"
+                );
+            }
+            sleep(Duration::from_millis(20));
         }
         DetachedGuard { pid }
     }
