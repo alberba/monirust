@@ -2081,10 +2081,23 @@ mod tests {
         assert!(me.readable);
         assert_eq!(me.cpu, None, "the first read after the gap is a baseline");
         assert!(me.memory.is_some_and(|memory| memory > 0));
+        // The process may share a group with other processes (for example
+        // when launched from an app with a bundle identifier), so compare the
+        // group's count with its own unreadable members rather than assuming
+        // the group holds only this process.
+        let group = monitor.group(me.group).expect("group exists");
+        let unreadable = group
+            .members
+            .iter()
+            .filter(|&&member| {
+                monitor
+                    .process(member)
+                    .is_some_and(|process| !process.readable)
+            })
+            .count();
         assert_eq!(
-            monitor.group(me.group).unwrap().unreadable,
-            0,
-            "own process is readable"
+            group.unreadable, unreadable,
+            "own process is readable and the group counts only unreadable members"
         );
 
         // The next sample measures a real interval with a sane CPU figure.
