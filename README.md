@@ -107,7 +107,7 @@ A monitor should not show up in its own list.
 | | monirust | Activity Monitor |
 | --- | --- | --- |
 | Memory | **35–43 MB** | 164 MB |
-| CPU, window visible | **~2.2 %** of one core (debug build, graphs drawing) | 2.6 % (in the background) |
+| CPU, window visible | **1.5–2.2 %** of one core (debug build, graphs drawing) | 2.6 % (in the background) |
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
 <sub>Measured once on an Apple Silicon Mac with about 600 processes. Your
