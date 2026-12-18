@@ -100,6 +100,59 @@ fn write_fixed(out: &mut String, whole: u64, fraction: u64, digits: usize, decim
     }
 }
 
+/// A byte rate rounded the way it is displayed, using the largest binary
+/// unit: `512 B/s`, `1.0 KB/s`, `1.2 MB/s`, `1.50 GB/s`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rate {
+    Bps(u64),
+    KbTenths(u64),
+    MbTenths(u64),
+    GbHundredths(u64),
+}
+
+impl Rate {
+    pub fn new(value: f32) -> Self {
+        if !value.is_finite() || value <= 0.0 {
+            return Rate::Bps(0);
+        }
+        let bytes = f64::from(value);
+        // Each unit is chosen after rounding, so 1023.8 B/s reads 1.0 KB/s
+        // and not 1024 B/s.
+        let kb_tenths = (bytes / KB * 10.0).round() as u64;
+        let mb_tenths = (bytes / MB * 10.0).round() as u64;
+        if (bytes.round() as u64) < 1024 {
+            Rate::Bps(bytes.round() as u64)
+        } else if kb_tenths < 10_240 {
+            Rate::KbTenths(kb_tenths)
+        } else if mb_tenths < 10_240 {
+            Rate::MbTenths(mb_tenths)
+        } else {
+            Rate::GbHundredths((bytes / GB * 100.0).round() as u64)
+        }
+    }
+
+    /// Appends e.g. `1.2 MB/s`, with `decimal` as the decimal separator.
+    pub fn write(self, out: &mut String, decimal: char) {
+        match self {
+            Rate::Bps(bytes) => {
+                let _ = write!(out, "{bytes} B/s");
+            }
+            Rate::KbTenths(tenths) => {
+                write_fixed(out, tenths / 10, tenths % 10, 1, decimal);
+                out.push_str(" KB/s");
+            }
+            Rate::MbTenths(tenths) => {
+                write_fixed(out, tenths / 10, tenths % 10, 1, decimal);
+                out.push_str(" MB/s");
+            }
+            Rate::GbHundredths(hundredths) => {
+                write_fixed(out, hundredths / 100, hundredths % 100, 2, decimal);
+                out.push_str(" GB/s");
+            }
+        }
+    }
+}
+
 /// `12.3 MB`-style text for the command line.
 pub fn memory(bytes: u64) -> String {
     let mut out = String::new();
@@ -125,28 +178,8 @@ pub fn percent(value: f32, decimal: char) -> String {
 /// Formats a byte rate as the largest binary unit: `512 B/s`, `1.0 KB/s`,
 /// `1.2 MB/s`, `1.50 GB/s`, with `decimal` as the decimal separator.
 pub fn rate(value: f32, decimal: char) -> String {
-    if !value.is_finite() || value <= 0.0 {
-        return "0 B/s".to_owned();
-    }
-    let bytes = f64::from(value);
     let mut out = String::new();
-    // Each unit is chosen after rounding, so 1023.8 B/s reads 1.0 KB/s and
-    // not 1024 B/s.
-    let kb_tenths = (bytes / KB * 10.0).round() as u64;
-    let mb_tenths = (bytes / MB * 10.0).round() as u64;
-    if (bytes.round() as u64) < 1024 {
-        let _ = write!(out, "{} B/s", bytes.round() as u64);
-    } else if kb_tenths < 10_240 {
-        write_fixed(&mut out, kb_tenths / 10, kb_tenths % 10, 1, decimal);
-        out.push_str(" KB/s");
-    } else if mb_tenths < 10_240 {
-        write_fixed(&mut out, mb_tenths / 10, mb_tenths % 10, 1, decimal);
-        out.push_str(" MB/s");
-    } else {
-        let hundredths = (bytes / GB * 100.0).round() as u64;
-        write_fixed(&mut out, hundredths / 100, hundredths % 100, 2, decimal);
-        out.push_str(" GB/s");
-    }
+    Rate::new(value).write(&mut out, decimal);
     out
 }
 

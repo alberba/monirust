@@ -18,7 +18,7 @@ use std::fmt::Write;
 use libc::pid_t;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
-use monirust::format::{Cpu, CpuTime, MISSING, Memory};
+use monirust::format::{Cpu, CpuTime, MISSING, Memory, Rate};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
 use monirust::sys::{self, Identity};
@@ -75,6 +75,10 @@ struct Shown {
     threads: Option<u64>,
     memory: Option<Memory>,
     compressed: Option<Memory>,
+    sent_bytes: Option<Memory>,
+    received_bytes: Option<Memory>,
+    sent_rate: Option<Rate>,
+    received_rate: Option<Rate>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -209,6 +213,10 @@ impl State {
                         threads: figures.readable_threads(),
                         memory: figures.readable_memory().map(Memory::new),
                         compressed: figures.readable_compressed().map(Memory::new),
+                        sent_bytes: figures.readable_network_sent().map(Memory::new),
+                        received_bytes: figures.readable_network_received().map(Memory::new),
+                        sent_rate: figures.readable_network_sent_rate().map(Rate::new),
+                        received_rate: figures.readable_network_received_rate().map(Rate::new),
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -224,6 +232,10 @@ impl State {
                     threads: process.threads.map(u64::from),
                     memory: process.memory.map(Memory::new),
                     compressed: process.compressed.map(Memory::new),
+                    sent_bytes: process.network_sent.map(Memory::new),
+                    received_bytes: process.network_received.map(Memory::new),
+                    sent_rate: process.network_sent_rate.map(Rate::new),
+                    received_rate: process.network_received_rate.map(Rate::new),
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -290,6 +302,34 @@ impl State {
             },
             Col::CompressedMemory => match shown.compressed {
                 Some(memory) => memory.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::SentBytes => match shown.sent_bytes {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReceivedBytes => match shown.received_bytes {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::SentRate => match shown.sent_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReceivedRate => match shown.received_rate {
+                Some(rate) => rate.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
                     return true;
@@ -550,10 +590,11 @@ define_class!(
             }
             let ui = window::build(self, view, sort, mtm);
             let _ = self.ivars().ui.set(ui);
-            // Fill the table before the window first appears.
-            self.refresh();
+            // Show the window before the first refresh, so any source that
+            // exists only while the window is visible sees it as visible.
             let ui = self.ui();
             ui.window.makeKeyAndOrderFront(None);
+            self.refresh();
             self.start_timer();
             NSApplication::sharedApplication(mtm).activate();
             whats_new::show_on_update(self, previous_install);
@@ -572,6 +613,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().state.borrow_mut().monitor.stop_network();
             self.persist_columns();
         }
 
@@ -1339,6 +1381,7 @@ impl Controller {
 
     fn pause_sampling(&self) {
         self.stop_timer();
+        self.ivars().state.borrow_mut().monitor.stop_network();
     }
 
     /// Starts sampling again after the window becomes visible (from being
@@ -1705,6 +1748,9 @@ impl Controller {
             state.sort = sort;
             state.shown.clear();
             state.reset_summary();
+            if !new_needs.network {
+                state.monitor.stop_network();
+            }
             if !sampling && state.pending_outline.is_none() {
                 state.pending_outline = Some(saved.clone());
             }
@@ -1717,9 +1763,11 @@ impl Controller {
         }
         self.refresh_for_switch();
         self.restore_outline(saved);
-        if !old_needs.system_cpu && new_needs.system_cpu {
-            // The first machine CPU sample after another view is only a
-            // baseline; take a fresh interval shortly after.
+        if (!old_needs.system_cpu && new_needs.system_cpu)
+            || (!old_needs.network && new_needs.network)
+        {
+            // The first machine CPU or network sample after another view is
+            // only a baseline; take a fresh interval shortly after.
             self.refresh_after(RESUME_DELAY);
         }
     }
