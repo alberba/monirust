@@ -88,7 +88,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ### Window and toolbar
 
-Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; a flexible space; the view selector (a system segmented control with All, CPU and Memory) centred in the window; a flexible space; the filter control and the search field. The selector is registered as the toolbar's centred item (`NSToolbar.centeredItemIdentifiers`, macOS 13+; the app falls back to the older single centred item on macOS 11 and 12), so it stays centred relative to the window instead of to the items beside it. When the toolbar is tight, AppKit collapses the selector to a compact All menu in place, still centred; at narrower widths items move into the overflow menu at the right, whose View entries select and check the current view. Closing the window quits the app, so nothing keeps running in the background.
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; a flexible space; the view selector (a system segmented control with All, CPU and Memory) centred in the window; a flexible space; the filter control, the Update Available item when one exists, and the search field. The selector is registered as the toolbar's centred item (`NSToolbar.centeredItemIdentifiers`, macOS 13+; the app falls back to the older single centred item on macOS 11 and 12), so it stays centred relative to the window instead of to the items beside it. When the toolbar is tight, AppKit collapses the selector to a compact All menu in place, still centred; at narrower widths items move into the overflow menu at the right, whose View entries select and check the current view. Closing the window quits the app, so nothing keeps running in the background.
 
 ### Views
 
@@ -157,6 +157,12 @@ View › Quit Abandoned Processes…, and a toolbar button that appears only whi
 
 `NSAlert` as a window sheet, warning style, with a scrollable accessory list. Buttons: **Quit** (default, Return), **Cancel** (Escape). Each row has a checkbox, ticked by default, `name (PID n) — App — memory` as its title, and the reason below in secondary text. Confirming rechecks each ticked process, sends SIGTERM, sends SIGKILL after three seconds to those still alive, and opens a result sheet reporting how many quit, were already gone or were skipped. Processes that no longer meet the conditions or whose PID names another process are skipped and never signalled.
 
+### Update notice and sheet
+
+When a stable release newer than the running version exists, a discreet **Update Available** item (`arrow.down.circle`, label and tooltip "Update Available") appears in the toolbar next to the search field. Clicking it opens an informational sheet: message "monirust {version} is available", the release's notes rendered as in What's New, and buttons **Update** (default) and **Not Now**.
+
+Clicking **Update** replaces the sheet with a small sheet showing a spinning progress indicator and "Updating monirust to {version}" while the release's `monirust.zip` and `monirust.zip.sha256` are downloaded, the SHA-256 is verified, the app is unpacked with `ditto` and the installed bundle is swapped. On any failure the progress sheet closes and a warning sheet says what went wrong; the installed app is left untouched. If the app is not running from a writable `.app` bundle, such as under `cargo run`, the sheet has a single **OK** button and shows the install command in a selectable monospaced field instead of **Update**.
+
 ### Summary bar
 
 The bottom panel below the table belongs to the view: one panel (centred) or three (spread left, centre and right), labels in secondary text on the left and figures aligned right:
@@ -169,7 +175,7 @@ In every view that shows a process count (All's Counts panel and CPU's Processes
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory with ⌘1, ⌘2, ⌘3; separator; Hide macOS Processes, Hide Apple Apps; separator; Search the Web for “name” (⇧⌘G); Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
+monirust (About, Check for Updates…, Check for Updates Automatically, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory with ⌘1, ⌘2, ⌘3; separator; Hide macOS Processes, Hide Apple Apps; separator; Search the Web for “name” (⇧⌘G); Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
 
 ## Do and don't
 
@@ -184,6 +190,8 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop sampling whenever the window cannot be seen.
 - Read only the figures the visible view shows.
+- Check GitHub for a newer release only at launch (at most once a day) or from Check for Updates…, and download only after Update is clicked.
+- Say plainly when an update fails, and leave the installed app untouched.
 
 ### Don't
 
@@ -192,16 +200,17 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 - Sample figures no view shows, or read counters for one resource while another view is open.
 - Bold or colour rows to signal state; the table stays uniform.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
+- Send any identifier of the user or machine, or make a request while the window is hidden beyond the single launch check.
 
 ## Surfaces and elevation
 
-From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation, error and What's New sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
 
 ## Iconography
 
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Process rows:** no icon; indentation marks them.
-- **Toolbar:** SF Symbols only (`xmark.octagon` for Quit, `xmark.octagon.fill` for Quit Abandoned with its count, `line.horizontal.3.decrease.circle` / `.fill` for the filter control), rendered by the toolbar in the system style.
+- **Toolbar:** SF Symbols only (`xmark.octagon` for Quit, `xmark.octagon.fill` for Quit Abandoned with its count, `line.horizontal.3.decrease.circle` / `.fill` for the filter control, `arrow.down.circle` for Update Available), rendered by the toolbar in the system style.
 - **Notes lists:** a typographic `•` in `secondaryLabelColor` for each entry; no SF Symbol.
 - **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
 
@@ -231,7 +240,7 @@ Units are binary (1 GB = 1024 MB), as in Activity Monitor. The decimal separator
 | Row changes | Data refresh | None | — | Rows are moved, inserted and removed without animation |
 | View switch | View selector, menu or shortcut | None | — | Columns and sort change in place; selection, expansion and scroll stay |
 | Disclosure | User click | System | System | Expanding and collapsing groups |
-| Sheet | Quit command | System | System | Confirmation and error sheets |
+| Sheet | Quit command, update | System | System | Confirmation, error and update sheets |
 | Sheet | Launch after an update, Help › What's New | System | System | What's New sheet |
 
 Everything that moves is drawn by AppKit, which already honours Reduce Motion. Keyboard focus uses the system focus ring.
@@ -252,6 +261,8 @@ Where each part of this reference lives in the code:
 | Search the Web | `src/app/web.rs` |
 | What's New sheet and launch record | `src/app/whats_new.rs` |
 | Release notes parsing and launch rule | `src/release_notes.rs`, `release-notes/README.md` |
+| Version comparison, checksum and bundle swap | `src/update.rs` |
+| Update check, sheet and in-place install | `src/app/updater.rs` |
 | Menu bar | `src/app/menu.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
 | Bundle identifier resolution | `src/bundle.rs` |
