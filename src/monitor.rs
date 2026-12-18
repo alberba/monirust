@@ -515,8 +515,13 @@ impl Monitor {
             .groups
             .values()
             .filter_map(|group| {
-                let figures = self.group_figures(group, filter, hidden);
-                (figures.members > 0).then_some((group.id, figures))
+                let shown = self.group_figures(group, filter, hidden).members > 0;
+                shown.then(|| {
+                    (
+                        group.id,
+                        self.group_figures(group, &Filter::default(), hidden),
+                    )
+                })
             })
             .collect();
         visible.sort_by(|(a_id, a), (b_id, b)| {
@@ -627,8 +632,9 @@ impl Monitor {
         figures
     }
 
-    /// Figures of group `id` over its visible members, or `None` when none
-    /// remain visible.
+    /// Figures of group `id` over all its members the options leave visible,
+    /// or `None` when the group is not shown: no visible member passes
+    /// `filter`. A search decides which groups appear, not their totals.
     pub fn visible_group_figures(
         &self,
         id: GroupId,
@@ -636,8 +642,10 @@ impl Monitor {
         hidden: Hidden,
     ) -> Option<GroupFigures> {
         let group = self.groups.get(&id)?;
-        let figures = self.group_figures(group, filter, hidden);
-        (figures.members > 0).then_some(figures)
+        if self.group_figures(group, filter, hidden).members == 0 {
+            return None;
+        }
+        Some(self.group_figures(group, &Filter::default(), hidden))
     }
 
     /// Fills `out` with the processes of group `id` shown under `filter`,
@@ -1151,9 +1159,18 @@ mod tests {
         let figures = monitor
             .visible_group_figures(2, &Filter::new("tool"), apple)
             .expect("partial groups show visible matches");
-        assert_eq!(figures.members, 1);
-        assert_eq!(figures.cpu, 4.0);
-        assert_eq!(figures.memory, 400);
+        let unfiltered = monitor
+            .visible_group_figures(2, &Filter::default(), apple)
+            .unwrap();
+        assert!(
+            unfiltered.members > 1,
+            "the fixture needs a non-matching member"
+        );
+        assert_eq!(
+            (figures.members, figures.cpu, figures.memory),
+            (unfiltered.members, unfiltered.cpu, unfiltered.memory),
+            "a search does not change a group's totals"
+        );
     }
 
     #[test]

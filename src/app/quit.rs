@@ -7,6 +7,7 @@
 use block2::RcBlock;
 use libc::pid_t;
 use monirust::group::Kind;
+use monirust::monitor::{Filter, Sort};
 use monirust::sys::{self, Identity, SignalError};
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
@@ -31,6 +32,9 @@ pub enum Target {
         members: Vec<(pid_t, Identity)>,
         /// Processes of other users, left running.
         others: usize,
+        /// Members not shown in the table because Hide Apple Apps hides
+        /// them; they are quit with the app all the same.
+        hidden: usize,
     },
 }
 
@@ -88,10 +92,19 @@ fn target(controller: &Controller) -> Option<Target> {
                 .filter(|process| process.uid == uid)
                 .map(|process| (process.pid, process.identity))
                 .collect();
+            let mut shown = Vec::new();
+            state.monitor.visible_members_with_hidden(
+                id,
+                Sort::default(),
+                &Filter::default(),
+                state.hidden,
+                &mut shown,
+            );
             Target::Group {
                 name: group.name.clone(),
                 kind: group.kind(),
-                others: all.count() - members.len(),
+                others: all.clone().count() - members.len(),
+                hidden: all.count().saturating_sub(shown.len()),
                 members,
             }
         }
@@ -169,6 +182,7 @@ fn describe(target: &Target) -> (String, String) {
             kind,
             members,
             others,
+            hidden,
         } => {
             let count = members.len() + others;
             let message = format!(
@@ -183,6 +197,12 @@ fn describe(target: &Target) -> (String, String) {
                 info.push_str(&format!(
                     " {others} of them {} to another user and will keep running.",
                     if *others == 1 { "belongs" } else { "belong" }
+                ));
+            }
+            if *hidden > 0 {
+                info.push_str(&format!(
+                    " {hidden} of them {} hidden by Hide Apple Apps.",
+                    if *hidden == 1 { "is" } else { "are" }
                 ));
             }
             (message, info)
