@@ -368,6 +368,9 @@ define_class!(
     unsafe impl NSApplicationDelegate for Controller {
         #[unsafe(method(applicationDidFinishLaunching:))]
         fn did_finish_launching(&self, _notification: &NSNotification) {
+            // Read before building the window, which can save its frame on a
+            // first install too.
+            let previous_install = whats_new::previous_install();
             let mtm = self.mtm();
             let ui = window::build(self, mtm);
             let _ = self.ivars().ui.set(ui);
@@ -377,7 +380,7 @@ define_class!(
             ui.window.makeKeyAndOrderFront(None);
             self.start_timer();
             NSApplication::sharedApplication(mtm).activate();
-            whats_new::show_on_update(self);
+            whats_new::show_on_update(self, previous_install);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -634,6 +637,9 @@ define_class!(
                             false
                         }
                     }
+                }
+                Some(action) if action == sel!(whatsNew:) => {
+                    self.ui().window.attachedSheet().is_none()
                 }
                 _ => true,
             }

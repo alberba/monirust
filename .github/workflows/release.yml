@@ -17,11 +17,11 @@ jobs:
             echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
             exit 1
           fi
-      - name: Check the release notes exist
+      - name: Check the release notes exist and have items
         run: |
           notes="release-notes/${GITHUB_REF_NAME#v}.md"
-          if [ ! -f "$notes" ]; then
-            echo "Missing release notes for $GITHUB_REF_NAME: add $notes" >&2
+          if [ ! -s "$notes" ] || ! grep -q '^- \*\*' "$notes"; then
+            echo "Missing or empty release notes for $GITHUB_REF_NAME: add at least one '- **Short title:** One sentence.' item to $notes" >&2
             exit 1
           fi
       # Installs the toolchain named in rust-toolchain.toml, plus the Intel

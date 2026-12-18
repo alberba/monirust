@@ -121,7 +121,7 @@ View › Search the Web for “name” (⇧⌘G) and the row's context menu, abo
 
 ### What's New sheet
 
-`NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. Body: the release notes of the running version in plain system text, one block per item with a short title above a sentence. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; the last version that ran is kept in `NSUserDefaults`. Nothing is fetched from the network.
+`NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. Body: the release notes of the running version in plain system text, one block per item with a short title above a sentence. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
 
 ### Summary bar
 
@@ -157,7 +157,7 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 
 ## Surfaces and elevation
 
-From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation sheet (system sheet). Only the sheet floats with a shadow, drawn by AppKit.
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation, error and What's New sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
 
 ## Iconography
 
@@ -191,6 +191,7 @@ Units are binary (1 GB = 1024 MB), as in Activity Monitor. The decimal separator
 | Row changes | Data refresh | None | — | Rows are moved, inserted and removed without animation |
 | Disclosure | User click | System | System | Expanding and collapsing groups |
 | Sheet | Quit command | System | System | Confirmation and error sheets |
+| Sheet | Launch after an update, Help › What's New | System | System | What's New sheet |
 
 Everything that moves is drawn by AppKit, which already honours Reduce Motion. Keyboard focus uses the system focus ring.
 

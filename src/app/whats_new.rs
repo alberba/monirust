@@ -15,20 +15,39 @@ use super::controller::Controller;
 /// Defaults key holding the last version that ran.
 const SEEN_KEY: &str = "LastSeenVersion";
 
-/// Shows the running version's notes the first time a new version launches;
-/// a first-ever install only records the version.
-pub fn show_on_update(controller: &Controller) {
+/// Defaults keys that 0.1.0 left behind: the window frame and the process
+/// table's columns and order, saved under their autosave names. A genuine
+/// first install has none of them before the window is built.
+const PREVIOUS_INSTALL_KEYS: [&str; 3] = [
+    "NSWindow Frame MainWindow",
+    "NSTableView Columns v3 Processes",
+    "NSTableView Supports v2 Processes",
+];
+
+/// Whether an older version of monirust ran on this machine, judged by the
+/// keys 0.1.0 left in `NSUserDefaults`. Call before building the window,
+/// which can write the frame key on a first install too.
+pub fn previous_install() -> bool {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    PREVIOUS_INSTALL_KEYS
+        .iter()
+        .any(|key| defaults.objectForKey(&NSString::from_str(key)).is_some())
+}
+
+/// Shows the running version's notes the first time a new version launches,
+/// including an upgrade from a version that stored no last version; a
+/// first-ever install only records the version.
+pub fn show_on_update(controller: &Controller, previous_install: bool) {
     let defaults = NSUserDefaults::standardUserDefaults();
     let key = NSString::from_str(SEEN_KEY);
     let seen = defaults.stringForKey(&key).map(|seen| seen.to_string());
     let current = release_notes::VERSION;
-    if seen.as_deref() == Some(current) {
-        return;
+    if release_notes::should_record_seen(seen.as_deref(), current) {
+        let value = NSString::from_str(current);
+        // SAFETY: `value` is an NSString, a valid property list object.
+        unsafe { defaults.setObject_forKey(Some(&value), &key) };
     }
-    let value = NSString::from_str(current);
-    // SAFETY: `value` is an NSString, a valid property list object.
-    unsafe { defaults.setObject_forKey(Some(&value), &key) };
-    if release_notes::should_show_on_launch(seen.as_deref(), current) {
+    if release_notes::should_show_on_launch(seen.as_deref(), previous_install, current) {
         present(
             &controller.ui().window,
             controller.mtm(),

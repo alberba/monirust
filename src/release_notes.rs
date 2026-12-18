@@ -72,10 +72,22 @@ pub fn render(source: &str) -> String {
 }
 
 /// Whether to show the What's New sheet at launch, given the version stored
-/// the last time the app ran (`None` on a first install) and the running
-/// version. A first install shows nothing; a newer version shows once.
-pub fn should_show_on_launch(seen: Option<&str>, current: &str) -> bool {
-    seen.is_some_and(|seen| is_newer(current, seen))
+/// the last time the app ran (`None` on a first install or before versions
+/// stored it), whether a previous install left its defaults keys, and the
+/// running version. A first-ever install shows nothing; an upgrade from an
+/// older version, including one that never stored its version, shows once.
+pub fn should_show_on_launch(seen: Option<&str>, previous_install: bool, current: &str) -> bool {
+    match seen {
+        Some(seen) => is_newer(current, seen),
+        None => previous_install,
+    }
+}
+
+/// Whether to store `current` as the last version that ran. Only a missing
+/// or newer version is recorded, so running an older build after a newer one
+/// does not overwrite it and show the newer notes a second time.
+pub fn should_record_seen(seen: Option<&str>, current: &str) -> bool {
+    seen.is_none_or(|seen| is_newer(current, seen))
 }
 
 /// Whether `current` is a later version than `seen`. Compares the dotted
@@ -161,23 +173,90 @@ mod tests {
 
     #[test]
     fn first_install_shows_nothing() {
-        assert!(!should_show_on_launch(None, "0.2.0"));
+        assert!(!should_show_on_launch(None, false, "0.2.0"));
+    }
+
+    #[test]
+    fn upgrade_from_a_version_without_the_key_shows_the_sheet() {
+        assert!(should_show_on_launch(None, true, "0.2.0"));
     }
 
     #[test]
     fn an_update_shows_once() {
-        assert!(should_show_on_launch(Some("0.1.0"), "0.2.0"));
-        assert!(!should_show_on_launch(Some("0.2.0"), "0.2.0"));
+        assert!(should_show_on_launch(Some("0.1.0"), false, "0.2.0"));
+        assert!(should_show_on_launch(Some("0.1.0"), true, "0.2.0"));
+        assert!(!should_show_on_launch(Some("0.2.0"), false, "0.2.0"));
+        assert!(!should_show_on_launch(Some("0.2.0"), true, "0.2.0"));
+    }
+
+    #[test]
+    fn every_combination_of_seen_and_previous_install() {
+        let cases = [
+            (None, false, false),
+            (None, true, true),
+            (Some("0.1.0"), false, true),
+            (Some("0.1.0"), true, true),
+            (Some("0.2.0"), false, false),
+            (Some("0.2.0"), true, false),
+            (Some("0.3.0"), false, false),
+            (Some("0.3.0"), true, false),
+        ];
+        for (seen, previous_install, expected) in cases {
+            assert_eq!(
+                should_show_on_launch(seen, previous_install, "0.2.0"),
+                expected,
+                "seen={seen:?}, previous_install={previous_install}"
+            );
+        }
     }
 
     #[test]
     fn skipping_versions_shows_the_installed_version() {
-        assert!(should_show_on_launch(Some("0.1.0"), "0.4.0"));
+        assert!(should_show_on_launch(Some("0.1.0"), false, "0.4.0"));
     }
 
     #[test]
     fn a_downgrade_does_not_show() {
-        assert!(!should_show_on_launch(Some("0.2.0"), "0.1.0"));
+        assert!(!should_show_on_launch(Some("0.2.0"), false, "0.1.0"));
+        assert!(!should_show_on_launch(Some("0.2.0"), true, "0.1.0"));
+    }
+
+    #[test]
+    fn records_the_version_when_missing_or_newer() {
+        assert!(should_record_seen(None, "0.2.0"));
+        assert!(should_record_seen(Some("0.1.0"), "0.2.0"));
+    }
+
+    #[test]
+    fn a_downgrade_does_not_overwrite_the_stored_version() {
+        assert!(!should_record_seen(Some("0.3.0"), "0.2.0"));
+        assert!(!should_record_seen(Some("0.2.0"), "0.2.0"));
+        let mut stored: Option<String> = Some("0.3.0".into());
+        let mut shown = Vec::new();
+        for current in ["0.2.0", "0.3.0"] {
+            let seen = stored.clone();
+            shown.push(should_show_on_launch(seen.as_deref(), false, current));
+            if should_record_seen(seen.as_deref(), current) {
+                stored = Some(current.to_string());
+            }
+        }
+        assert_eq!(shown, vec![false, false]);
+        assert_eq!(stored.as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn an_upgrade_store_means_the_next_launch_does_not_show_again() {
+        let mut stored: Option<String> = None;
+        let mut shown = Vec::new();
+        for _ in 0..2 {
+            let seen = stored.clone();
+            shown.push(should_show_on_launch(seen.as_deref(), true, "0.2.0"));
+            if should_record_seen(seen.as_deref(), "0.2.0") {
+                stored = Some("0.2.0".to_string());
+            }
+        }
+        assert_eq!(shown, vec![true, false]);
+        assert_eq!(stored.as_deref(), Some("0.2.0"));
     }
 
     #[test]
