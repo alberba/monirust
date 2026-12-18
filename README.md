@@ -109,14 +109,39 @@ With [Homebrew](https://brew.sh) instead:
 brew install --cask alberba/tap/monirust
 ```
 
-`brew upgrade` updates it and `brew uninstall monirust` removes it. Writing the
-full name `alberba/tap/monirust` trusts that one cask; Homebrew refuses casks
-from other people's taps until you trust them.
+The cask declares `auto_updates`, so the app updates itself (see
+[Updates](#updates)); `brew uninstall monirust` removes it. Writing the full
+name `alberba/tap/monirust` trusts that one cask; Homebrew refuses casks from
+other people's taps until you trust them.
 
 The app is not signed with a Developer ID. A copy installed with either command
 above opens normally, but one downloaded from the Releases page in a browser is
 blocked by Gatekeeper until you allow it in System Settings › Privacy &
 Security.
+
+### Updates
+
+monirust checks for a newer stable release when it opens, at most once every
+24 hours, and at any time from monirust › Check for Updates…. The check is one
+unauthenticated request to GitHub's releases API with the generic
+`User-Agent: monirust`; it sends no identifier of you or your Mac. Nothing is
+downloaded without a click, and no other automatic request is made while the
+window is hidden. Turn the launch check off with monirust › Check for Updates
+Automatically; the choice is remembered across launches.
+
+When a newer version exists, an **Update Available** item appears in the
+toolbar. Its sheet shows the new version, its release notes and an **Update**
+button. Update downloads `monirust.zip` and its published
+`monirust.zip.sha256`, checks the SHA-256, unpacks the app with `ditto`,
+replaces the installed copy and reopens it. If anything fails, the installed
+copy is left untouched and the sheet says what went wrong. The checksum proves
+the download is intact, not who made it: releases are unsigned apart from an
+ad hoc signature.
+
+Running from outside a writable `.app` bundle, such as `cargo run`, cannot
+replace itself; the sheet shows the install command to run by hand instead of
+the Update button. The Homebrew cask declares `auto_updates true`, so the app
+and Homebrew coexist.
 
 ### Build from source
 
@@ -145,6 +170,8 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
+| Update monirust | Click **Update Available** in the toolbar, or monirust › Check for Updates… |
+| Turn automatic checks off | monirust › Check for Updates Automatically |
 | See what changed | Help › What's New |
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
