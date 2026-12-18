@@ -93,8 +93,25 @@ cost of each one to standard error.
 
 ## Install
 
-Requires macOS 11 or later and a [Rust toolchain](https://rustup.rs). The
-Xcode Command Line Tools are enough; full Xcode is not needed.
+Requires macOS 11 or later, on Apple Silicon or Intel. One command downloads
+the latest release and puts `monirust.app` in `/Applications`:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/alberba/monirust/main/install.sh | sh
+```
+
+It needs no Rust toolchain. Run it again to update. To install a specific
+version, set `MONIRUST_VERSION`, for example `MONIRUST_VERSION=v0.1.0`.
+
+The app is not signed with a Developer ID. A copy installed with the command
+above opens normally, but one downloaded from the Releases page in a browser is
+blocked by Gatekeeper until you allow it in System Settings › Privacy &
+Security.
+
+### Build from source
+
+Needs a [Rust toolchain](https://rustup.rs); the Xcode Command Line Tools are
+enough, full Xcode is not needed.
 
 ```sh
 git clone https://github.com/alberba/monirust.git
@@ -103,8 +120,8 @@ scripts/bundle.sh                         # builds target/release/monirust.app
 cp -R target/release/monirust.app /Applications/
 ```
 
-There are no prebuilt downloads yet. The bundle you build carries an ad hoc
-signature, which is fine for your own copy.
+The bundle you build carries an ad hoc signature, which is fine for your own
+copy.
 
 ## Usage
 

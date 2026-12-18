@@ -4,6 +4,11 @@
 #
 # Usage: scripts/bundle.sh
 # Needs only the Rust toolchain and the tools that ship with macOS.
+#
+# By default the binary is built for this Mac's architecture. With
+# MONIRUST_UNIVERSAL=1 it is built for both Apple Silicon and Intel and merged
+# into one universal binary (release builds; needs both Rust targets, see
+# .github/workflows/release.yml).
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -11,12 +16,23 @@ version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
 app=target/release/monirust.app
 iconset=target/release/AppIcon.iconset
 
-cargo build --locked --release --bin monirust
+if [ "${MONIRUST_UNIVERSAL:-}" = 1 ]; then
+	for target in aarch64-apple-darwin x86_64-apple-darwin; do
+		cargo build --locked --release --bin monirust --target "$target"
+	done
+	binary=target/release/monirust-universal
+	lipo -create -output "$binary" \
+		target/aarch64-apple-darwin/release/monirust \
+		target/x86_64-apple-darwin/release/monirust
+else
+	cargo build --locked --release --bin monirust
+	binary=target/release/monirust
+fi
 cargo run --locked --release --quiet --example render_icon -- assets/icon.svg "$iconset"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/monirust "$app/Contents/MacOS/monirust"
+cp "$binary" "$app/Contents/MacOS/monirust"
 iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$iconset"
 rm -rf "$iconset"
 
