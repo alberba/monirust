@@ -159,15 +159,20 @@ impl State {
 
     fn shown(&self, row: Row) -> Shown {
         match row {
-            Row::Group(id) => match self.monitor.group(id) {
-                Some(group) => Shown {
-                    identity: None,
-                    cpu: group.readable_cpu().map(Cpu::new),
-                    memory: group.readable_memory().map(Memory::new),
-                    count: group.members.len(),
-                },
-                None => Shown::default(),
-            },
+            Row::Group(id) => {
+                match self
+                    .monitor
+                    .visible_group_figures(id, &self.filter, self.hidden)
+                {
+                    Some(figures) => Shown {
+                        identity: None,
+                        cpu: figures.readable_cpu().map(Cpu::new),
+                        memory: figures.readable_memory().map(Memory::new),
+                        count: figures.members,
+                    },
+                    None => Shown::default(),
+                }
+            }
             Row::Process(pid) => match self.monitor.process(pid) {
                 Some(process) => Shown {
                     identity: Some(process.identity),
@@ -376,12 +381,8 @@ define_class!(
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _notification: &NSNotification) {
-            let visible = self
-                .ui()
-                .window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible);
-            if visible {
+            if self.window_visible() {
+                self.update_filter_item();
                 if self.ivars().timer.borrow().is_none() {
                     // Memory is current at once. CPU figures need two samples
                     // a short time apart: the first would average the whole
@@ -415,9 +416,13 @@ define_class!(
                     // then on refreshes keep this list in step with it.
                     if !state.children.contains_key(&id) {
                         let mut members = Vec::new();
-                        state
-                            .monitor
-                            .visible_members(id, state.sort, &state.filter, &mut members);
+                        state.monitor.visible_members_with_hidden(
+                            id,
+                            state.sort,
+                            &state.filter,
+                            state.hidden,
+                            &mut members,
+                        );
                         state.children.insert(id, members);
                     }
                     state.children[&id].len()
@@ -725,8 +730,17 @@ impl Controller {
         }
     }
 
+    fn window_visible(&self) -> bool {
+        self.ivars().ui.get().is_some_and(|ui| {
+            ui.window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+        })
+    }
+
     /// Flips one visibility option, remembers it and brings the table and
-    /// summary in line.
+    /// summary in line. While the window cannot be seen only the option and
+    /// its default are stored; becoming visible again re-syncs the window.
     fn toggle_hidden(&self, flip: impl FnOnce(&mut Hidden)) {
         let hidden = {
             let mut state = self.ivars().state.borrow_mut();
@@ -736,6 +750,9 @@ impl Controller {
         let defaults = NSUserDefaults::standardUserDefaults();
         defaults.setBool_forKey(hidden.macos, &NSString::from_str(HIDE_MACOS_KEY));
         defaults.setBool_forKey(hidden.apple, &NSString::from_str(HIDE_APPLE_KEY));
+        if !self.window_visible() {
+            return;
+        }
         autoreleasepool(|_| {
             self.sync_rows();
             self.expand_search_matches();
@@ -871,10 +888,11 @@ impl Controller {
                     let Some(shown) = state.children.get(&id) else {
                         continue;
                     };
-                    state.monitor.visible_members(
+                    state.monitor.visible_members_with_hidden(
                         id,
                         state.sort,
                         &state.filter,
+                        state.hidden,
                         &mut state.next_members,
                     );
                     state
@@ -1190,15 +1208,17 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
             image.setImage(state.icon(row).as_deref());
         }
         let tip = match row {
-            Row::Group(id) => state.monitor.group(id).and_then(|group| {
-                (group.unreadable > 0).then(|| {
-                    format!(
-                        "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                        group.unreadable,
-                        group.members.len()
-                    )
-                })
-            }),
+            Row::Group(id) => state
+                .monitor
+                .visible_group_figures(id, &state.filter, state.hidden)
+                .and_then(|figures| {
+                    (figures.unreadable > 0).then(|| {
+                        format!(
+                            "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                            figures.unreadable, figures.members
+                        )
+                    })
+                }),
             Row::Process(pid) => state
                 .monitor
                 .process(pid)

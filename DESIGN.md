@@ -99,9 +99,9 @@ Titled, closable, miniaturizable, resizable window with a unified toolbar. Title
 Two independent options, each remembered in `NSUserDefaults`:
 
 - **Hide macOS Processes** hides the **macOS** group.
-- **Hide Apple Apps** hides every app group whose bundle signature is Apple's, wherever it is installed. It never hides an app signed by another developer or an unsigned one.
+- **Hide Apple Apps** hides every app group whose bundle signature is Apple's, wherever it is installed, and inside such a group only the processes whose own executable signature is Apple's. Processes signed by another developer or unsigned stay, and the group stays visible while any remain, with its figures and process count over the visible members; it is hidden only when no member remains. It never hides an app signed by another developer or an unsigned one.
 
-Both sit in the View menu with a checkmark and in the toolbar's filter control (`NSMenuToolbarItem`; SF Symbol `line.horizontal.3.decrease.circle`, filled when either option is on, with a tooltip naming what is hidden). Hidden rows stay hidden during a search; sorting, expansion and selection otherwise behave as before. Signatures are read once per app and cached, and a signature only decides whether the option applies: the table never waits on it when the option is off.
+Both sit in the View menu with a checkmark and in the toolbar's filter control (`NSMenuToolbarItem`; SF Symbol `line.horizontal.3.decrease.circle`, filled when either option is on, with a tooltip naming what is hidden). Hidden rows stay hidden during a search; sorting, expansion and selection otherwise behave as before. Signatures are read once per bundle and executable path and cached; each refresh drops paths no longer in use. A signature only decides whether the option applies: the table never waits on it when the option is off. Toggling an option while the window cannot be seen only stores it; the window refreshes when visible again.
 
 ### Quit button and command
 
@@ -121,7 +121,7 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 1. **CPU:** System, User, Idle, as percentages of the whole machine over the last interval.
 2. **Memory:** Physical Memory, Memory Used, Cached Files, Swap Used, computed as Activity Monitor does.
-3. **Counts:** Processes, Apps, and, while a filter hides rows, an indented **Hidden:** line under the count it belongs to. The whole-machine figures stay as they are; the counts still total every row.
+3. **Counts:** Processes, Apps, and, while a filter hides rows, an indented **Hidden:** line under the count it belongs to. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The whole-machine figures stay as they are; the counts still total every row.
 
 ### Menu bar
 

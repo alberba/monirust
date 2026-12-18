@@ -146,11 +146,16 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
-leaves out every app whose code is signed by Apple (Finder, Safari, Mail,
-Xcode…), wherever it is installed; apps signed by another developer and
-unsigned ones stay. Both options are remembered between launches, the
-toolbar's filter control shows when one is on, and the summary bar says how
-many processes and apps are hidden. Hidden rows stay hidden while searching.
+hides every app whose code is signed by Apple (Finder, Safari, Mail, Xcode…),
+wherever it is installed, and inside those app groups only the processes whose
+own executable is Apple-signed. Processes whose own executable is signed by
+another developer or unsigned (Homebrew tools, your own builds) stay visible,
+and the group stays with its remaining processes, its figures and process
+count covering only the members shown. An app group is hidden only when no
+member remains; apps signed by another developer and unsigned ones stay. Both
+options are remembered between launches, the toolbar's filter control shows
+when one is on, and the summary bar says how many processes and apps are
+hidden. Hidden rows stay hidden while searching.
 
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes

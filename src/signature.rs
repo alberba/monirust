@@ -59,9 +59,19 @@ impl SignatureCache {
         self.entries.get(path).expect("inserted above")
     }
 
+    /// Forgets the answers for paths `keep` rejects.
+    pub fn retain(&mut self, mut keep: impl FnMut(&str) -> bool) {
+        self.entries.retain(|path, _| keep(path));
+    }
+
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn insert(&mut self, path: &str, signature: Signature) {
+        self.entries.insert(path.to_owned(), signature);
     }
 }
 
@@ -98,19 +108,6 @@ pub fn classify(path: &str) -> Signature {
 }
 
 fn classify_code(code: SecStaticCodeRef) -> Signature {
-    // Apple's own software satisfies "anchor apple". The basic flags skip
-    // hashing the executable and sealed resources: the signer does not
-    // depend on them, and reading an app should stay cheap.
-    if let Some(requirement) = requirement(c"anchor apple") {
-        let requirement = Cf(requirement);
-        // SAFETY: both objects are valid Security framework references.
-        if unsafe { SecStaticCodeCheckValidity(code, BASIC_VALIDATE_ONLY, requirement.0) }
-            == ERR_SEC_SUCCESS
-        {
-            return Signature::Apple;
-        }
-    }
-
     let mut info: CFDictionaryRef = ptr::null();
     // SAFETY: `code` is a valid static code object and `info` an out-pointer.
     let status = unsafe { SecCodeCopySigningInformation(code, SIGNING_INFORMATION, &mut info) };
@@ -124,9 +121,9 @@ fn classify_code(code: SecStaticCodeRef) -> Signature {
     // SAFETY: `kSecCodeInfoIdentifier` is an exported CFString key.
     let identifier_key = unsafe { kSecCodeInfoIdentifier };
     let identifier = dictionary_string(info.0, identifier_key);
-    if identifier.is_none_or(|identifier| identifier.is_empty()) {
+    let Some(identifier) = identifier.filter(|identifier| !identifier.is_empty()) else {
         return Signature::Unsigned;
-    }
+    };
 
     // SAFETY: `info` is a CFDictionary returned by the call above.
     let flags = unsafe {
@@ -147,13 +144,18 @@ fn classify_code(code: SecStaticCodeRef) -> Signature {
         return Signature::AdHoc;
     }
 
-    // Anything else must chain to an Apple root to be an identified signer;
-    // a locally trusted or self-signed certificate is not.
+    // Everything else must chain to an Apple root to be an identified
+    // signer; a locally trusted or self-signed certificate is not. The basic
+    // flags skip hashing the executable and sealed resources, and the network
+    // flag skips revocation lookups: the signer does not depend on them, and
+    // reading an app should stay cheap. Once is enough; Apple's own code is
+    // told apart from the signing information below.
     let apple_rooted = requirement(c"anchor apple generic").is_some_and(|requirement| {
         let requirement = Cf(requirement);
         // SAFETY: both objects are valid Security framework references.
         unsafe {
-            SecStaticCodeCheckValidity(code, BASIC_VALIDATE_ONLY, requirement.0) == ERR_SEC_SUCCESS
+            SecStaticCodeCheckValidity(code, BASIC_VALIDATE_ONLY | NO_NETWORK_ACCESS, requirement.0)
+                == ERR_SEC_SUCCESS
         }
     });
     if !apple_rooted {
@@ -164,18 +166,21 @@ fn classify_code(code: SecStaticCodeRef) -> Signature {
     let team_key = unsafe { kSecCodeInfoTeamIdentifier };
     let leaf = leaf_summary(info.0);
     let team = dictionary_string(info.0, team_key).unwrap_or_default();
-    classify_certificate(leaf.as_deref(), &team)
+    classify_certificate(leaf.as_deref(), &team, &identifier)
 }
 
 /// Classifies code whose signature chains to an Apple root, from its leaf
-/// certificate summary and team identifier.
-fn classify_certificate(leaf: Option<&str>, team: &str) -> Signature {
+/// certificate summary, team identifier and signing identifier.
+fn classify_certificate(leaf: Option<&str>, team: &str, identifier: &str) -> Signature {
     let leaf = leaf.unwrap_or_default();
+    if leaf == "macOS Software Signing" || leaf == "Software Signing" {
+        return Signature::Apple;
+    }
     let app_store = leaf == "Apple Mac OS Application Signing"
         || leaf == "Apple iPhone OS Application Signing"
         || leaf.starts_with("Apple Distribution: ");
     if app_store {
-        if is_apple_app_store_team(team) {
+        if is_apple_app_store_team(team) || identifier.starts_with("com.apple.") {
             return Signature::Apple;
         }
         let name = leaf
@@ -331,6 +336,8 @@ const UTF8: u32 = 0x0800_0100;
 const K_CF_NUMBER_LONG_LONG_TYPE: CFIndex = 11;
 /// `kSecCSDoNotValidateExecutable | kSecCSDoNotValidateResources`.
 const BASIC_VALIDATE_ONLY: SecCSFlags = (1 << 1) | (1 << 2);
+/// `kSecCSNoNetworkAccess`: skips revocation lookups.
+const NO_NETWORK_ACCESS: SecCSFlags = 1 << 29;
 /// `kSecCSSigningInformation`.
 const SIGNING_INFORMATION: SecCSFlags = 1 << 1;
 /// `kSecCodeSignatureAdhoc`.
@@ -449,11 +456,24 @@ mod tests {
     }
 
     #[test]
+    fn cache_retain_forgets_unused_paths() {
+        let mut cache = SignatureCache::default();
+        assert!(cache.get("/bin/ls").is_apple());
+        cache.get("/nonexistent/monirust-test");
+        assert_eq!(cache.len(), 2);
+        cache.retain(|path| path == "/bin/ls");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get("/bin/ls").is_apple());
+        assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
     fn classifies_developer_id_names_and_teams() {
         assert_eq!(
             classify_certificate(
                 Some("Developer ID Application: Brave Software, Inc. (KL8N8XSYF4)"),
-                "KL8N8XSYF4"
+                "KL8N8XSYF4",
+                "com.brave.Browser"
             ),
             Signature::DeveloperId {
                 name: "Brave Software, Inc.".to_owned(),
@@ -463,7 +483,8 @@ mod tests {
         assert_eq!(
             classify_certificate(
                 Some("Developer ID Application: Orbital Labs, LLC (U.S.) (HUAQ24HBR6)"),
-                "HUAQ24HBR6"
+                "HUAQ24HBR6",
+                "dev.orbital.app"
             ),
             Signature::DeveloperId {
                 name: "Orbital Labs, LLC (U.S.)".to_owned(),
@@ -471,7 +492,11 @@ mod tests {
             }
         );
         assert_eq!(
-            classify_certificate(Some("Apple Development: Albert (ABCDE12345)"), "ABCDE12345"),
+            classify_certificate(
+                Some("Apple Development: Albert (ABCDE12345)"),
+                "ABCDE12345",
+                "dev.albert.app"
+            ),
             Signature::DeveloperId {
                 name: "Albert".to_owned(),
                 team: "ABCDE12345".to_owned(),
@@ -482,24 +507,53 @@ mod tests {
     #[test]
     fn classifies_app_store_apps_and_apple_teams() {
         assert_eq!(
-            classify_certificate(Some("Apple Mac OS Application Signing"), "UBF8T346G9"),
+            classify_certificate(Some("macOS Software Signing"), "", "com.apple.ls"),
+            Signature::Apple
+        );
+        assert_eq!(
+            classify_certificate(Some("Software Signing"), "", "com.apple.ls"),
+            Signature::Apple
+        );
+        assert_eq!(
+            classify_certificate(
+                Some("Apple Mac OS Application Signing"),
+                "UBF8T346G9",
+                "com.microsoft.Excel"
+            ),
             Signature::AppStore {
                 name: None,
                 team: "UBF8T346G9".to_owned(),
             }
         );
         assert_eq!(
-            classify_certificate(Some("Apple Mac OS Application Signing"), "59GAB85EFG"),
+            classify_certificate(
+                Some("Apple Mac OS Application Signing"),
+                "59GAB85EFG",
+                "com.apple.dt.Xcode"
+            ),
             Signature::Apple
         );
         assert_eq!(
-            classify_certificate(Some("Apple Mac OS Application Signing"), "APPLECOMPUTER"),
+            classify_certificate(
+                Some("Apple Mac OS Application Signing"),
+                "APPLECOMPUTER",
+                "com.apple.something"
+            ),
+            Signature::Apple
+        );
+        assert_eq!(
+            classify_certificate(
+                Some("Apple Mac OS Application Signing"),
+                "UNKNOWNTEAM",
+                "com.apple.reservedByApple"
+            ),
             Signature::Apple
         );
         assert_eq!(
             classify_certificate(
                 Some("Apple Distribution: FABRICA NACIONAL DE MONEDA Y TIMBRE (S4KN4A57KH)"),
-                "S4KN4A57KH"
+                "S4KN4A57KH",
+                "es.gob.fnmt.cert.certrerquest"
             ),
             Signature::AppStore {
                 name: Some("FABRICA NACIONAL DE MONEDA Y TIMBRE".to_owned()),
@@ -509,7 +563,8 @@ mod tests {
         assert_eq!(
             classify_certificate(
                 Some("Apple Distribution: Apple Inc. (K36BKF7T3D)"),
-                "K36BKF7T3D"
+                "K36BKF7T3D",
+                "com.apple.dt.Xcode"
             ),
             Signature::Apple
         );

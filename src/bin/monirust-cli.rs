@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use monirust::format::{self, MISSING};
 use monirust::group::Kind;
-use monirust::monitor::{Column, Filter, Hidden, Monitor, Sort, TrackedGroup};
+use monirust::monitor::{Column, Filter, GroupFigures, Hidden, Monitor, Sort, TrackedGroup};
 
 const USAGE: &str = "\
 Usage: monirust-cli [--cpu] [--expand] [--top N] [--filter TEXT] [--hide-macos] [--hide-apple]
@@ -59,9 +59,12 @@ fn main() {
         let Some(group) = monitor.group(id) else {
             continue;
         };
-        print_group(group);
+        let Some(figures) = monitor.visible_group_figures(id, &filter, hidden) else {
+            continue;
+        };
+        print_group(group, &figures);
         if expand {
-            monitor.visible_members(id, sort, &filter, &mut members);
+            monitor.visible_members_with_hidden(id, sort, &filter, hidden, &mut members);
             for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
                 let label = format!("{:>6} {}", process.pid, process.name);
                 println!(
@@ -81,8 +84,8 @@ fn main() {
     );
 }
 
-fn print_group(group: &TrackedGroup) {
-    let note = match (group.unreadable, group.kind()) {
+fn print_group(group: &TrackedGroup, figures: &GroupFigures) {
+    let note = match (figures.unreadable, group.kind()) {
         (0, Kind::App | Kind::Other) => String::new(),
         (0, Kind::System) => "  (system)".to_owned(),
         (hidden, _) => format!("  ({hidden} not readable without root)"),
@@ -90,9 +93,11 @@ fn print_group(group: &TrackedGroup) {
     println!(
         "{:<34} {:>5} {:>7} {:>10}{note}",
         truncate(&group.name, 34),
-        group.members.len(),
-        group.readable_cpu().map_or(MISSING.to_owned(), format::cpu),
-        group
+        figures.members,
+        figures
+            .readable_cpu()
+            .map_or(MISSING.to_owned(), format::cpu),
+        figures
             .readable_memory()
             .map_or(MISSING.to_owned(), format::memory),
     );
