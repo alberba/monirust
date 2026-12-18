@@ -29,6 +29,7 @@ use objc2_foundation::{
 use super::controller::Controller;
 use super::quit;
 use super::rows::Row;
+use super::web;
 
 const WIDTH: f64 = 600.0;
 const MARGIN: f64 = 24.0;
@@ -61,6 +62,7 @@ pub struct Sheet {
     quit_button: Retained<NSButton>,
     sections: Vec<SectionRefs>,
     finder_path: Option<String>,
+    search_name: Option<String>,
     exit_message: &'static str,
     decimal: char,
     exited: bool,
@@ -268,6 +270,16 @@ pub fn show_in_finder(controller: &Controller) {
     let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
     let urls = NSArray::from_retained_slice(&[url]);
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
+}
+
+/// Opens a web search for the sheet's row in the default browser, leaving
+/// the sheet open.
+pub fn search_web(controller: &Controller) {
+    let name =
+        controller.info_mut(|slot| slot.as_ref().and_then(|sheet| sheet.search_name.clone()));
+    if let Some(name) = name {
+        web::open_name(&name);
+    }
 }
 
 /// Copies every field, with its section and label, as plain text.
@@ -912,8 +924,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         content_view.addSubview(&document);
     }
 
-    // Search the Web sits here once src/app/web.rs (`web::open_name`) lands
-    // with #19.
+    let search_name = web::row_name(controller, row);
     let show_button = unsafe {
         NSButton::buttonWithTitle_target_action(
             ns_string!("Show in Finder"),
@@ -922,6 +933,14 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
             mtm,
         )
     };
+    let search_button = search_name.as_ref().map(|_| unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Search the Web"),
+            Some(controller),
+            Some(sel!(searchWebFromInfo:)),
+            mtm,
+        )
+    });
     let copy_button = unsafe {
         NSButton::buttonWithTitle_target_action(
             ns_string!("Copy"),
@@ -953,7 +972,13 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     close_button.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
 
     let mut button_x = MARGIN;
-    for button in [&show_button, &copy_button, &quit_button] {
+    let mut buttons: Vec<&NSButton> = vec![&show_button];
+    if let Some(button) = &search_button {
+        buttons.push(button);
+    }
+    buttons.push(&copy_button);
+    buttons.push(&quit_button);
+    for button in buttons {
         button.sizeToFit();
         let width = button.frame().size.width.max(60.0);
         let y = total_height - button_top - BUTTON_HEIGHT;
@@ -986,6 +1011,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         quit_button,
         sections: sections_refs,
         finder_path: content.finder_path,
+        search_name,
         exit_message: content.exit_message,
         decimal,
         exited: false,

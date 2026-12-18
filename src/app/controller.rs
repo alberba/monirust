@@ -538,6 +538,11 @@ define_class!(
             info::copy(self);
         }
 
+        #[unsafe(method(searchWebFromInfo:))]
+        fn search_web_from_info(&self, _sender: Option<&AnyObject>) {
+            info::search_web(self);
+        }
+
         #[unsafe(method(quitFromInfo:))]
         fn quit_from_info(&self, _sender: Option<&AnyObject>) {
             info::quit(self);

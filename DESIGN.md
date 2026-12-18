@@ -159,7 +159,7 @@ SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q)
 
 ### Search the Web command
 
-View › Search the Web for “name” (⇧⌘G) and the row's context menu, above a separator and Quit Process…. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
+View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
 
 ### Quit Abandoned Processes
 
@@ -175,7 +175,7 @@ View › Quit Abandoned Processes…, and a toolbar button that appears only whi
 
 ### Information sheet
 
-A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. Only one sheet is presented at a time: Get Info and the Quit command are disabled while any sheet is attached. A double click on a group's disclosure triangle still expands or collapses it.
+A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. Only one sheet is presented at a time: Get Info, the Quit commands and Help › What's New are disabled while any sheet is attached. A double click on a group's disclosure triangle still expands or collapses it.
 
 Three sections of selectable label/value rows, plus an action row:
 
@@ -183,7 +183,7 @@ Three sections of selectable label/value rows, plus an action row:
 2. **Signature and Provenance:** who signed the executable (Apple, Developer ID or App Store with name and team, ad hoc, unsigned), bundle identifier and version. Group rows describe their `.app` bundle.
 3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory over the members the table shows, naming any members Hide Apple Apps hides. Figures are updated on every sample while the sheet is open, in the same format and semantic colours as the table.
 
-The action row has **Show in Finder**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape); Search the Web sits between Show in Finder and Copy once #19 lands. On the main window the table keeps refreshing behind the sheet; nothing extra is read for processes whose sheet is not open. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
+The action row has **Show in Finder**, **Search the Web**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape), in that order. **Search the Web** opens the default browser for the same name as View › Search the Web (the executable name of a process, the app name of a group) and leaves the sheet open; like the command, it is absent on the **macOS** group, which is no app to search for. On the main window the table keeps refreshing behind the sheet; nothing extra is read for processes whose sheet is not open. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
 
 ### What's New sheet
 
