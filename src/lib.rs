@@ -5,6 +5,7 @@
 //! build on it.
 
 pub mod diff;
+pub mod expansion;
 pub mod format;
 pub mod group;
 pub mod monitor;
