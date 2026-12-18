@@ -4,8 +4,9 @@
 //! Everything here works without root. For processes owned by another user
 //! the kernel refuses [`usage`], so callers must treat it as optional.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
+use std::ptr;
 
 use libc::{c_int, pid_t};
 
@@ -48,6 +49,44 @@ struct Timebase {
 
 /// `PROC_PIDUNIQIDENTIFIERINFO`, from xnu's private `proc_info_private.h`.
 const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
+
+/// `struct if_data64` from `<net/if_var.h>` (4-byte packed), through the byte
+/// counters; the rest only pads to the size the kernel writes.
+#[repr(C, packed(4))]
+struct IfData64 {
+    _head: [u8; 8],
+    _mtu: u32,
+    _metric: u32,
+    _baudrate: u64,
+    _ipackets: u64,
+    _ierrors: u64,
+    _opackets: u64,
+    _oerrors: u64,
+    _collisions: u64,
+    ifi_ibytes: u64,
+    ifi_obytes: u64,
+    _imcasts: u64,
+    _omcasts: u64,
+    _iqdrops: u64,
+    _noproto: u64,
+    _recvtiming: u32,
+    _xmittiming: u32,
+    _lastchange: [u8; 8],
+}
+
+/// `struct ifmibdata` from `<net/if_mib.h>`: the generic interface data
+/// returned by `net.link.generic` with 64-bit `if_data64` counters.
+#[repr(C)]
+struct IfMibData {
+    _name: [u8; 16],
+    _pcount: u32,
+    flags: u32,
+    _snd_len: u32,
+    _snd_maxlen: u32,
+    _snd_drops: u32,
+    _filler: [u32; 4],
+    data: IfData64,
+}
 
 /// `struct proc_uniqidentifierinfo` from the same header.
 #[repr(C)]
@@ -231,13 +270,20 @@ pub struct ShortInfo {
 
 /// Tells one process apart from any other, for every process, whoever owns
 /// it. Cheap enough to read on every sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Identity {
     /// Unique for the whole boot session, so a reused pid gets a new one.
     pub unique_id: u64,
     /// Changes when the process calls `exec`, so a new program image in the
     /// same process reads as a different process.
     pub version: i32,
+}
+
+/// Cumulative block-storage counters of one process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
 }
 
 /// Resource counters; only readable for the current user's processes.
@@ -248,6 +294,16 @@ pub struct Usage {
     pub footprint: u64,
     /// Start time on the [`now_ns`] clock.
     pub start_ns: u64,
+    /// Cumulative disk bytes, only when [`usage`] was asked for them.
+    pub disk: Option<DiskUsage>,
+}
+
+/// Cumulative block-storage bytes read and written since boot, summed over
+/// the machine's `IOBlockStorageDriver` services.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskStats {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
 }
 
 /// What [`process_strings`] reads from a process's `KERN_PROCARGS2` block.
@@ -399,7 +455,7 @@ pub fn short_info(pid: pid_t) -> Option<ShortInfo> {
         ppid: info.pbsi_ppid as pid_t,
         uid: info.pbsi_uid,
         name: name.to_string_lossy().into_owned(),
-        start_ns: sysctl_start_ns(pid),
+        start_ns: start_time(pid),
         zombie: info.pbsi_status == libc::SZOMB,
     })
 }
@@ -409,9 +465,10 @@ fn start_ns(sec: u64, usec: u64) -> u64 {
         .saturating_add(usec.saturating_mul(1_000))
 }
 
-/// Start time of `pid` from `KERN_PROC_PID`, readable for every process.
-/// The kernel's `kinfo_proc` begins with `p_starttime`, a `timeval`.
-fn sysctl_start_ns(pid: pid_t) -> Option<u64> {
+/// Wall-clock start time of `pid`, in nanoseconds since the Unix epoch.
+/// Readable for every process, including those owned by another user: the
+/// kernel's `kinfo_proc` begins with `p_starttime`, a `timeval`.
+pub fn start_time(pid: pid_t) -> Option<u64> {
     let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut buf = [0u8; 1024];
     let mut len = buf.len();
@@ -457,7 +514,9 @@ pub fn path(pid: pid_t) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-pub fn usage(pid: pid_t) -> Option<Usage> {
+/// Reads the resource counters of `pid`. The disk counters are read only
+/// when `disk` is true.
+pub fn usage(pid: pid_t, disk: bool) -> Option<Usage> {
     let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: the buffer matches the layout the V4 flavor writes.
     let status = unsafe {
@@ -476,6 +535,14 @@ pub fn usage(pid: pid_t) -> Option<Usage> {
         cpu_ns: ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
         footprint: info.ri_phys_footprint,
         start_ns: ticks_to_ns(info.ri_proc_start_abstime),
+        disk: if disk {
+            Some(DiskUsage {
+                bytes_read: info.ri_diskio_bytesread,
+                bytes_written: info.ri_diskio_byteswritten,
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -550,9 +617,22 @@ pub fn thread_count() -> Option<u64> {
 
 /// The process macOS holds responsible for `pid`, when it is another process.
 pub fn responsible_pid(pid: pid_t) -> Option<pid_t> {
+    responsibility(pid).filter(|&responsible| responsible != pid)
+}
+
+/// The process macOS holds responsible for `pid`, which can be `pid` itself.
+pub fn responsibility(pid: pid_t) -> Option<pid_t> {
     // SAFETY: takes a pid by value and returns a pid or a negative error.
     let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
-    (responsible > 0 && responsible != pid).then_some(responsible)
+    (responsible > 0).then_some(responsible)
+}
+
+/// Wall-clock time now, in nanoseconds since the Unix epoch.
+pub fn now_unix_ns() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
 }
 
 /// Whether the process macOS holds responsible for `pid` still exists. A
@@ -939,6 +1019,83 @@ pub fn cpu_ticks() -> Option<CpuTicks> {
     })
 }
 
+/// Cumulative bytes sent and received on the machine's interfaces, excluding
+/// loopback, since boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkTotals {
+    pub sent: u64,
+    pub received: u64,
+}
+
+const NETLINK_GENERIC: c_int = 0;
+const IFMIB_IFALLDATA: c_int = 3;
+const IFDATA_GENERAL: c_int = 1;
+
+/// Sums the 64-bit byte counters of every non-loopback interface from the
+/// public `net.link.generic` MIB (`ifmibdata`). The 32-bit `if_data` that
+/// `getifaddrs` exposes wraps every 4 GB; this is the same source netstat and
+/// Activity Monitor read.
+pub fn network_totals() -> Option<NetworkTotals> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_LINK,
+        NETLINK_GENERIC,
+        IFMIB_IFALLDATA,
+        0,
+        IFDATA_GENERAL,
+    ];
+    for _ in 0..3 {
+        let mut len = 0usize;
+        // SAFETY: a null buffer asks only for the size of the interface table.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || len == 0 {
+            return None;
+        }
+        // Headroom for interfaces added between the two calls.
+        let mut buf = vec![0u8; len + 180 * 4];
+        let mut written = buf.len();
+        // SAFETY: `buf` owns `written` writable bytes and `mib` is six ints.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut written,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 {
+            buf.truncate(written.min(buf.len()));
+            return Some(parse_ifmibdata(&buf));
+        }
+    }
+    None
+}
+
+fn parse_ifmibdata(buf: &[u8]) -> NetworkTotals {
+    let mut totals = NetworkTotals::default();
+    for chunk in buf.as_chunks::<{ size_of::<IfMibData>() }>().0 {
+        // SAFETY: each chunk is a whole `struct ifmibdata` written by the
+        // kernel.
+        let row = unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<IfMibData>()) };
+        if row.flags & libc::IFF_LOOPBACK as u32 == 0 {
+            totals.received = totals.received.saturating_add(row.data.ifi_ibytes);
+            totals.sent = totals.sent.saturating_add(row.data.ifi_obytes);
+        }
+    }
+    totals
+}
+
 /// Machine-wide memory figures in bytes, computed the way Activity Monitor
 /// does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1029,6 +1186,153 @@ fn page_size() -> u64 {
     u64::try_from(size).unwrap_or(4096)
 }
 
+/// Cumulative bytes read and written by the machine's block-storage drivers
+/// since boot, from IOKit's `IOBlockStorageDriver` statistics. `None` when
+/// IOKit exposes no statistics.
+pub fn disk_stats() -> Option<DiskStats> {
+    // SAFETY: the C string is NUL-terminated; `IOServiceMatching` returns a
+    // matching dictionary owned by the caller.
+    let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
+    if matching.is_null() {
+        return None;
+    }
+    let mut iterator = 0u32;
+    // SAFETY: `matching` is a matching dictionary (consumed by the call) and
+    // `iterator` is a valid out-pointer.
+    let status = unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) };
+    if status != 0 {
+        return None;
+    }
+    let mut stats = DiskStats::default();
+    let mut found = false;
+    loop {
+        // SAFETY: `iterator` is a valid IOKit iterator; it returns 0 at the end.
+        let entry = unsafe { IOIteratorNext(iterator) };
+        if entry == 0 {
+            break;
+        }
+        if let Some((bytes_read, bytes_written)) = storage_statistics(entry) {
+            stats.bytes_read = stats.bytes_read.saturating_add(bytes_read);
+            stats.bytes_written = stats.bytes_written.saturating_add(bytes_written);
+            found = true;
+        }
+        // SAFETY: `entry` came from `IOIteratorNext` and is not used afterwards.
+        unsafe { IOObjectRelease(entry) };
+    }
+    // SAFETY: `iterator` came from `IOServiceGetMatchingServices`.
+    unsafe { IOObjectRelease(iterator) };
+    found.then_some(stats)
+}
+
+/// Reads the cumulative read and written bytes of one `IOBlockStorageDriver`
+/// entry from its `Statistics` dictionary.
+fn storage_statistics(entry: u32) -> Option<(u64, u64)> {
+    let key = cf_string("Statistics")?;
+    // SAFETY: `entry` is a registry entry, `key` is a CFString and a null
+    // allocator asks for the default one; the returned property is +1.
+    let raw = unsafe { IORegistryEntryCreateCFProperty(entry, key.0, ptr::null(), 0) };
+    if raw.is_null() {
+        return None;
+    }
+    let property = Owned(raw);
+    // SAFETY: both are plain CoreFoundation type IDs.
+    if unsafe { CFGetTypeID(property.0) } != unsafe { CFDictionaryGetTypeID() } {
+        return None;
+    }
+    let bytes_read = dictionary_u64(property.0, "Bytes (Read)")?;
+    let bytes_written = dictionary_u64(property.0, "Bytes (Write)")?;
+    Some((bytes_read, bytes_written))
+}
+
+fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
+    let key = cf_string(key)?;
+    // SAFETY: `dictionary` is a CFDictionary and `key.0` is a CFString.
+    let value = unsafe { CFDictionaryGetValue(dictionary, key.0) };
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: both are plain CoreFoundation type IDs.
+    if unsafe { CFGetTypeID(value) } != unsafe { CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut number = 0i64;
+    // SAFETY: `value` is a CFNumber and `number` is writable for the
+    // 64-bit signed integer type requested.
+    let ok = unsafe {
+        CFNumberGetValue(
+            value,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&raw mut number).cast::<c_void>(),
+        )
+    };
+    if ok == 0 || number < 0 {
+        return None;
+    }
+    u64::try_from(number).ok()
+}
+
+type CFTypeRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFStringEncoding = u32;
+type IOObject = u32;
+const UTF8: CFStringEncoding = 0x0800_0100;
+/// `kCFNumberSInt64Type` from `<CoreFoundation/CFNumber.h>`.
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+
+fn cf_string(text: &str) -> Option<Owned> {
+    let text = CString::new(text).ok()?;
+    // SAFETY: `text` is NUL-terminated and UTF-8 is a valid encoding.
+    let raw = unsafe { CFStringCreateWithCString(ptr::null(), text.as_ptr(), UTF8) };
+    (!raw.is_null()).then_some(Owned(raw))
+}
+
+/// A +1 CoreFoundation object released on drop.
+struct Owned(CFTypeRef);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a +1 CoreFoundation object.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> CFDictionaryRef;
+    fn IOServiceGetMatchingServices(
+        main_port: u32,
+        matching: CFDictionaryRef,
+        existing: *mut u32,
+    ) -> c_int;
+    fn IOIteratorNext(iterator: u32) -> IOObject;
+    fn IORegistryEntryCreateCFProperty(
+        entry: IOObject,
+        key: CFStringRef,
+        allocator: CFAllocatorRef,
+        options: u32,
+    ) -> CFTypeRef;
+    fn IOObjectRelease(object: IOObject) -> c_int;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithCString(
+        allocator: CFAllocatorRef,
+        c_str: *const c_char,
+        encoding: CFStringEncoding,
+    ) -> CFStringRef;
+    fn CFDictionaryGetValue(dictionary: CFDictionaryRef, key: CFStringRef) -> CFTypeRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: CFTypeRef, number_type: isize, value_ptr: *mut c_void) -> u8;
+    fn CFRelease(cf: CFTypeRef);
+}
+
 /// Reads a fixed-size sysctl value by name.
 fn sysctl_value<T>(name: &CStr) -> Option<T> {
     let mut value = MaybeUninit::<T>::zeroed();
@@ -1061,7 +1365,7 @@ mod tests {
         assert!(!info.zombie);
         let identity = identity(pid).expect("own identity");
         assert!(identity.unique_id > 0);
-        assert!(usage(pid).is_some_and(|usage| usage.footprint > 0));
+        assert!(usage(pid, false).is_some_and(|usage| usage.footprint > 0));
         assert!(process_strings(pid).is_some());
         // launchd belongs to root: identity is readable, usage is not.
         assert!(super::identity(1).is_some());
@@ -1070,6 +1374,7 @@ mod tests {
         assert!(
             home_dir(current_uid()).is_some_and(|home| home.starts_with('/') && !home.is_empty())
         );
+        assert!(responsibility(pid).is_some());
         // Launchd jobs responsible for themselves, and live processes whose
         // responsible process still exists, count as having a living one.
         assert!(responsible_alive(pid));
@@ -1124,6 +1429,63 @@ mod tests {
     }
 
     #[test]
+    fn ifmib_records_match_the_kernel_abi() {
+        assert_eq!(size_of::<IfData64>(), 128);
+        assert_eq!(size_of::<IfMibData>(), 180);
+        assert_eq!(std::mem::offset_of!(IfMibData, flags), 20);
+        assert_eq!(std::mem::offset_of!(IfMibData, data), 52);
+        assert_eq!(std::mem::offset_of!(IfData64, ifi_ibytes), 64);
+        assert_eq!(std::mem::offset_of!(IfData64, ifi_obytes), 72);
+    }
+
+    fn ifmib(flags: u32, ibytes: u64, obytes: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; size_of::<IfMibData>()];
+        buf[20..24].copy_from_slice(&flags.to_ne_bytes());
+        buf[116..124].copy_from_slice(&ibytes.to_ne_bytes());
+        buf[124..132].copy_from_slice(&obytes.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn parses_ifmib_and_excludes_loopback() {
+        let mut buf = Vec::new();
+        buf.extend(ifmib(0, 6_000_000_000, 800_000_000));
+        buf.extend(ifmib(libc::IFF_LOOPBACK as u32, 9_000_000, 8_000_000));
+        buf.extend(ifmib(libc::IFF_UP as u32, 250, 50));
+        assert_eq!(
+            parse_ifmibdata(&buf),
+            NetworkTotals {
+                sent: 800_000_050,
+                received: 6_000_000_250,
+            }
+        );
+        // Trailing partial records and empty buffers are ignored.
+        assert_eq!(
+            parse_ifmibdata(&buf[..buf.len() - 1]),
+            NetworkTotals {
+                sent: 800_000_000,
+                received: 6_000_000_000,
+            }
+        );
+        assert_eq!(parse_ifmibdata(&[]), NetworkTotals::default());
+    }
+
+    #[test]
+    fn reads_wall_clock_start_time() {
+        let pid = std::process::id() as pid_t;
+        let now = now_unix_ns().expect("wall clock");
+        let started = start_time(pid).expect("own start time");
+        assert!(started <= now, "start time is in the past");
+        assert!(
+            now - started < 60 * 1_000_000_000,
+            "start time is close to now"
+        );
+        // launchd belongs to root, and its start time is public too.
+        let root_started = start_time(1).expect("launchd start time");
+        assert!(root_started <= now);
+    }
+
+    #[test]
     fn host_statistics_are_readable() {
         let memory = memory_stats().expect("memory stats");
         assert!(memory.physical > 0 && memory.used > 0 && memory.used <= memory.physical);
@@ -1133,6 +1495,15 @@ mod tests {
             MemoryPressure::Normal | MemoryPressure::Warning | MemoryPressure::Critical
         ));
         assert!(memory_pressure_free_percent().is_some_and(|free| (0.0..=100.0).contains(&free)));
+    }
+
+    #[test]
+    fn reads_machine_network_totals() {
+        let totals = network_totals().expect("interface counters");
+        assert!(totals.received > 0 || totals.sent > 0);
+        let later = network_totals().expect("interface counters");
+        assert!(later.received >= totals.received);
+        assert!(later.sent >= totals.sent);
     }
 
     #[test]
@@ -1157,6 +1528,34 @@ mod tests {
         // launchd belongs to root: its task figures are not disclosed.
         assert_eq!(threads(1), None);
         assert_eq!(compressed(1), None);
+    }
+
+    #[test]
+    fn reads_machine_and_process_disk_counters() {
+        let stats = disk_stats().expect("IOBlockStorageDriver statistics");
+        assert!(stats.bytes_read > 0 || stats.bytes_written > 0);
+        let pid = std::process::id() as pid_t;
+        let without = usage(pid, false).expect("own usage");
+        assert!(
+            without.disk.is_none(),
+            "disk counters are read only on request"
+        );
+        let before = usage(pid, true).expect("own usage with disk");
+        let before_disk = before.disk.expect("requested disk counters");
+        let path = std::env::temp_dir().join(format!("monirust-test-disk-{pid}"));
+        let mut file = std::fs::File::create(&path).expect("temp file");
+        use std::io::Write;
+        file.write_all(&[0x5a; 1024 * 1024]).expect("write");
+        file.sync_all().expect("sync");
+        drop(file);
+        let after = usage(pid, true).expect("own usage with disk");
+        let after_disk = after.disk.expect("requested disk counters");
+        let _ = std::fs::remove_file(&path);
+        assert!(after_disk.bytes_written >= before_disk.bytes_written);
+        assert!(
+            after_disk.bytes_written > before_disk.bytes_written,
+            "writing a file counts toward the process's disk bytes"
+        );
     }
 
     #[test]

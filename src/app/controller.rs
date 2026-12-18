@@ -18,9 +18,9 @@ use std::fmt::Write;
 use libc::pid_t;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
-use monirust::format::{Cpu, CpuTime, MISSING, Memory};
+use monirust::format::{Cpu, CpuTime, MISSING, Memory, Rate};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
+use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort};
 use monirust::sys::{self, Identity};
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
@@ -45,6 +45,7 @@ use objc2_foundation::{
 
 use super::cells::Col;
 use super::ignored;
+use super::info;
 use super::prefs;
 use super::quit;
 use super::rows::Row;
@@ -63,9 +64,6 @@ const HIDE_APPLE_KEY: &str = "HideAppleApps";
 /// A view switch samples at once; when the last sample is younger than this
 /// (half [`INTERVAL`], in nanoseconds), CPU rates keep their previous values.
 const MIN_RATE_INTERVAL_NS: u64 = 1_000_000_000;
-/// Equal width of each view-selector segment, matching the old group item so
-/// the centred selector keeps its size.
-const VIEW_SEGMENT_WIDTH: f64 = 200.0 / 3.0;
 
 /// What a loaded row currently displays, so unchanged rows are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -78,6 +76,14 @@ struct Shown {
     threads: Option<u64>,
     memory: Option<Memory>,
     compressed: Option<Memory>,
+    bytes_written: Option<Memory>,
+    bytes_read: Option<Memory>,
+    write_rate: Option<Rate>,
+    read_rate: Option<Rate>,
+    sent_bytes: Option<Memory>,
+    received_bytes: Option<Memory>,
+    sent_rate: Option<Rate>,
+    received_rate: Option<Rate>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -212,6 +218,14 @@ impl State {
                         threads: figures.readable_threads(),
                         memory: figures.readable_memory().map(Memory::new),
                         compressed: figures.readable_compressed().map(Memory::new),
+                        bytes_written: figures.readable_bytes_written().map(Memory::new),
+                        bytes_read: figures.readable_bytes_read().map(Memory::new),
+                        write_rate: figures.readable_write_rate().map(Rate::new),
+                        read_rate: figures.readable_read_rate().map(Rate::new),
+                        sent_bytes: figures.readable_network_sent().map(Memory::new),
+                        received_bytes: figures.readable_network_received().map(Memory::new),
+                        sent_rate: figures.readable_network_sent_rate().map(Rate::new),
+                        received_rate: figures.readable_network_received_rate().map(Rate::new),
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -227,6 +241,14 @@ impl State {
                     threads: process.threads.map(u64::from),
                     memory: process.memory.map(Memory::new),
                     compressed: process.compressed.map(Memory::new),
+                    bytes_written: process.bytes_written.map(Memory::new),
+                    bytes_read: process.bytes_read.map(Memory::new),
+                    write_rate: process.write_rate.map(Rate::new),
+                    read_rate: process.read_rate.map(Rate::new),
+                    sent_bytes: process.network_sent.map(Memory::new),
+                    received_bytes: process.network_received.map(Memory::new),
+                    sent_rate: process.network_sent_rate.map(Rate::new),
+                    received_rate: process.network_received_rate.map(Rate::new),
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -293,6 +315,62 @@ impl State {
             },
             Col::CompressedMemory => match shown.compressed {
                 Some(memory) => memory.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::BytesWritten => match shown.bytes_written {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::BytesRead => match shown.bytes_read {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::WriteRate => match shown.write_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReadRate => match shown.read_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::SentBytes => match shown.sent_bytes {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReceivedBytes => match shown.received_bytes {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::SentRate => match shown.sent_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReceivedRate => match shown.received_rate {
+                Some(rate) => rate.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
                     return true;
@@ -380,6 +458,8 @@ pub struct Ivars {
     /// True while the view's columns are being replaced, so delegate
     /// callbacks and notifications of the change do not persist half a view.
     syncing_view: Cell<bool>,
+    /// The information sheet attached to the window, if open.
+    info: RefCell<Option<info::Sheet>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
     samples: Cell<u64>,
@@ -511,6 +591,48 @@ define_class!(
             quit::show_failure(self, message);
         }
 
+        #[unsafe(method(getInfo:))]
+        fn get_info(&self, sender: Option<&AnyObject>) {
+            let from_outline = sender
+                .and_then(|sender| sender.downcast_ref::<NSOutlineView>())
+                .is_some();
+            if from_outline {
+                info::open_double_click(self);
+            } else {
+                info::open_selected(self);
+            }
+        }
+
+        #[unsafe(method(getInfoClicked:))]
+        fn get_info_clicked(&self, _sender: Option<&AnyObject>) {
+            info::open_clicked(self);
+        }
+
+        #[unsafe(method(showInFinder:))]
+        fn show_in_finder(&self, _sender: Option<&AnyObject>) {
+            info::show_in_finder(self);
+        }
+
+        #[unsafe(method(copyInfo:))]
+        fn copy_info(&self, _sender: Option<&AnyObject>) {
+            info::copy(self);
+        }
+
+        #[unsafe(method(searchWebFromInfo:))]
+        fn search_web_from_info(&self, _sender: Option<&AnyObject>) {
+            info::search_web(self);
+        }
+
+        #[unsafe(method(quitFromInfo:))]
+        fn quit_from_info(&self, _sender: Option<&AnyObject>) {
+            info::quit(self);
+        }
+
+        #[unsafe(method(closeInfo:))]
+        fn close_info(&self, _sender: Option<&AnyObject>) {
+            info::close(self);
+        }
+
         #[unsafe(method(whatsNew:))]
         fn whats_new(&self, _sender: Option<&AnyObject>) {
             whats_new::show(self);
@@ -553,11 +675,17 @@ define_class!(
             }
             let ui = window::build(self, view, sort, mtm);
             let _ = self.ivars().ui.set(ui);
-            // Fill the table before the window first appears.
-            self.refresh();
+            // Show the window before the first refresh, so any source that
+            // exists only while the window is visible sees it as visible.
             let ui = self.ui();
             ui.window.makeKeyAndOrderFront(None);
+            self.refresh();
             self.start_timer();
+            if views::VIEWS[index].needs().system_disk {
+                // The first machine disk sample only sets the baseline; take
+                // a fresh interval shortly after so rates appear at once.
+                self.refresh_after(RESUME_DELAY);
+            }
             NSApplication::sharedApplication(mtm).activate();
             whats_new::show_on_update(self, previous_install);
             updater::check_at_launch(self);
@@ -575,6 +703,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().state.borrow_mut().monitor.stop_network();
             self.persist_columns();
             self.updater().shutdown();
         }
@@ -803,11 +932,7 @@ define_class!(
                     )
                 };
                 control.setSelectedSegment(self.state().view_index as NSInteger);
-                // Match the equal segment widths of the toolbar item group
-                // this replaces, so the selector keeps its size and position.
-                for segment in 0..titles.count() {
-                    control.setWidth_forSegment(VIEW_SEGMENT_WIDTH, segment as NSInteger);
-                }
+                control.sizeToFit();
                 control.setToolTip(Some(ns_string!("Switch view")));
                 control.setAccessibilityLabel(Some(ns_string!("View")));
                 let item =
@@ -932,6 +1057,8 @@ define_class!(
                     });
                     true
                 }
+                Some(action) if action == sel!(getInfo:) => info::can_open_selected(self),
+                Some(action) if action == sel!(getInfoClicked:) => info::can_open_clicked(self),
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
                 Some(action) if action == sel!(searchWeb:) => {
                     let name = self.target_row().and_then(|row| web::row_name(self, row));
@@ -1005,6 +1132,7 @@ impl Controller {
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
             syncing_view: Cell::new(false),
+            info: RefCell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
             rewritten: Cell::new(0),
@@ -1025,9 +1153,28 @@ impl Controller {
         &self.ivars().updater
     }
 
+    /// Locale decimal separator used for figures.
+    pub(super) fn decimal(&self) -> char {
+        self.ivars().state.borrow().decimal
+    }
+
+    /// Runs `f` on the information sheet slot, if any.
+    pub(super) fn info_mut<R>(&self, f: impl FnOnce(&mut Option<info::Sheet>) -> R) -> R {
+        f(&mut self.ivars().info.borrow_mut())
+    }
+
     /// The right-click menu of the table.
     pub fn context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
+        // SAFETY: `getInfoClicked:` takes a sender, as actions do.
+        let get_info = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Get Info"),
+                Some(sel!(getInfoClicked:)),
+                ns_string!(""),
+            )
+        };
         // SAFETY: `searchWeb:` takes a sender, as actions do.
         let search = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1038,7 +1185,11 @@ impl Controller {
             )
         };
         // SAFETY: the controller outlives the menu.
-        unsafe { search.setTarget(Some(self)) };
+        unsafe {
+            get_info.setTarget(Some(self));
+            search.setTarget(Some(self));
+        }
+        menu.addItem(&get_info);
         menu.addItem(&search);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         // SAFETY: `quitProcess:` takes a sender, as actions do.
@@ -1096,11 +1247,15 @@ impl Controller {
         self.refresh_sample(true, false);
     }
 
-    /// Samples for a view switch. When the last sample is younger than half
+    /// Samples at once for a change in what is shown: a view switch or an
+    /// opened information sheet. When the last sample is younger than half
     /// the refresh interval, measuring new rates over a few milliseconds would
     /// make % CPU and the machine CPU shares jump, so they keep their previous
-    /// values and the next timer sample measures a full interval.
-    fn refresh_for_switch(&self) {
+    /// values and the next timer sample measures a full interval. A full
+    /// sample restarts the timer so the next tick measures a whole interval
+    /// instead of what is left of it. It only samples and refreshes the UI;
+    /// it does not append history.
+    pub(super) fn refresh_for_display_change(&self) {
         let keep_rates = self
             .state()
             .monitor
@@ -1108,11 +1263,22 @@ impl Controller {
             .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
         self.refresh_sample(false, keep_rates);
         if !keep_rates {
-            // That was a full sample: restart the timer so the next one
-            // measures a whole interval instead of what is left of it.
             self.stop_timer();
             self.start_timer();
         }
+    }
+
+    /// Figures to sample: the current view's, plus what an open information
+    /// sheet still shows live (none after it shows an exit).
+    fn refresh_needs(&self) -> Needs {
+        let needs = self.state().view().needs();
+        let sheet = self
+            .ivars()
+            .info
+            .borrow()
+            .as_ref()
+            .and_then(info::Sheet::live_needs);
+        sheet.map_or(needs, |sheet_needs| needs.union(sheet_needs))
     }
 
     fn refresh_sample(&self, record_history: bool, keep_rates: bool) {
@@ -1120,7 +1286,7 @@ impl Controller {
             let started = std::time::Instant::now();
             self.ivars().steps.set(0);
             self.ivars().rewritten.set(0);
-            let needs = self.state().view().needs();
+            let needs = self.refresh_needs();
             {
                 let mut state = self.ivars().state.borrow_mut();
                 if keep_rates {
@@ -1134,6 +1300,7 @@ impl Controller {
             self.update_cells();
             self.update_summary(record_history);
             self.update_abandoned_toolbar();
+            info::update(self);
             self.ivars().state.borrow_mut().prune();
             let samples = self.ivars().samples.get() + 1;
             self.ivars().samples.set(samples);
@@ -1300,6 +1467,7 @@ impl Controller {
             self.update_summary(false);
             self.update_filter_item();
             self.update_abandoned_toolbar();
+            info::update(self);
         });
     }
 
@@ -1344,6 +1512,7 @@ impl Controller {
 
     fn pause_sampling(&self) {
         self.stop_timer();
+        self.ivars().state.borrow_mut().monitor.stop_network();
     }
 
     /// Starts sampling again after the window becomes visible (from being
@@ -1594,17 +1763,11 @@ impl Controller {
         if state.summary_text.len() != bar.values.len() {
             state.reset_summary();
         }
-        for (index, (field, (labels, text))) in bar.values.iter().zip(&lines).enumerate() {
+        for (index, (labels, text)) in lines.iter().enumerate() {
             if state.summary_text[index] == *text && state.summary_labels[index] == *labels {
                 continue;
             }
             bar.set_lines(index, labels, text);
-            let color = if text == MISSING {
-                NSColor::secondaryLabelColor()
-            } else {
-                NSColor::labelColor()
-            };
-            field.setTextColor(Some(&color));
             state.summary_text[index].clone_from(text);
             state.summary_labels[index].clone_from(labels);
         }
@@ -1710,6 +1873,9 @@ impl Controller {
             state.sort = sort;
             state.shown.clear();
             state.reset_summary();
+            if !new_needs.network {
+                state.monitor.stop_network();
+            }
             if !sampling && state.pending_outline.is_none() {
                 state.pending_outline = Some(saved.clone());
             }
@@ -1720,11 +1886,14 @@ impl Controller {
         if !sampling {
             return;
         }
-        self.refresh_for_switch();
+        self.refresh_for_display_change();
         self.restore_outline(saved);
-        if !old_needs.system_cpu && new_needs.system_cpu {
-            // The first machine CPU sample after another view is only a
-            // baseline; take a fresh interval shortly after.
+        if (!old_needs.system_cpu && new_needs.system_cpu)
+            || (!old_needs.system_disk && new_needs.system_disk)
+            || (!old_needs.network && new_needs.network)
+        {
+            // The first machine CPU, disk or network sample after another
+            // view is only a baseline; take a fresh interval shortly after.
             self.refresh_after(RESUME_DELAY);
         }
     }
@@ -2041,18 +2210,25 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
         if let Some(image) = unsafe { cell.imageView() } {
             image.setImage(state.icon(row).as_deref());
         }
+        let network = state.view().needs().network;
         let tip = match row {
-            Row::Group(id) => state
-                .monitor
-                .visible_group_figures(id, &state.filter, state.hidden)
-                .and_then(|figures| {
-                    (figures.unreadable > 0).then(|| {
-                        format!(
-                            "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                            figures.unreadable, figures.members
-                        )
-                    })
-                }),
+            Row::Group(id) => {
+                if network && !state.monitor.network_available() {
+                    Some("Per-process network figures are unavailable right now.".to_owned())
+                } else {
+                    state
+                        .monitor
+                        .visible_group_figures(id, &state.filter, state.hidden)
+                        .and_then(|figures| {
+                            (figures.unreadable > 0).then(|| {
+                                format!(
+                                    "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                                    figures.unreadable, figures.members
+                                )
+                            })
+                        })
+                }
+            }
             Row::Process(pid) => state.monitor.process(pid).and_then(|process| {
                 process
                     .abandoned_reason(sys::now_ns())

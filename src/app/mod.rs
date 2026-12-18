@@ -4,6 +4,7 @@ mod cells;
 mod controller;
 mod graph;
 mod ignored;
+mod info;
 mod menu;
 mod prefs;
 mod quit;

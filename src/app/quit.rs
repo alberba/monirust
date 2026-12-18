@@ -41,12 +41,18 @@ pub enum Target {
     },
 }
 
-/// Whether the quit command applies to the current row. Called on every
-/// menu and toolbar validation, so it allocates nothing.
+/// Whether the quit command applies to the current row and can open its
+/// confirmation sheet now. Called on every menu and toolbar validation, so
+/// it allocates nothing.
 pub fn can_quit(controller: &Controller) -> bool {
-    let Some(row) = controller.target_row() else {
-        return false;
-    };
+    controller.ui().window.attachedSheet().is_none()
+        && controller
+            .target_row()
+            .is_some_and(|row| can_quit_row(controller, row))
+}
+
+/// Whether `row` can be quit by the current user.
+pub fn can_quit_row(controller: &Controller, row: Row) -> bool {
     let state = controller.state();
     let uid = sys::current_uid();
     match row {
@@ -68,11 +74,10 @@ pub fn can_quit(controller: &Controller) -> bool {
     }
 }
 
-fn target(controller: &Controller) -> Option<Target> {
-    if !can_quit(controller) {
+fn target(controller: &Controller, row: Row) -> Option<Target> {
+    if !can_quit_row(controller, row) {
         return None;
     }
-    let row = controller.target_row()?;
     let state = controller.state();
     let uid = sys::current_uid();
     Some(match row {
@@ -114,9 +119,19 @@ fn target(controller: &Controller) -> Option<Target> {
     })
 }
 
-/// Asks for confirmation in a sheet, then quits.
+/// Asks for confirmation for the selected row in a sheet, then quits.
 pub fn confirm(controller: &Controller) {
-    let Some(target) = target(controller) else {
+    if controller.ui().window.attachedSheet().is_some() {
+        return;
+    }
+    if let Some(row) = controller.target_row() {
+        confirm_row(controller, row);
+    }
+}
+
+/// Asks for confirmation for `row` in a sheet, then quits.
+pub fn confirm_row(controller: &Controller, row: Row) {
+    let Some(target) = target(controller, row) else {
         return;
     };
     let alert = NSAlert::new(controller.mtm());
@@ -301,7 +316,7 @@ fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
             // Views without a Memory column do not read it; the sheet does.
             memory: process
                 .memory
-                .or_else(|| sys::usage(process.pid).map(|usage| usage.footprint)),
+                .or_else(|| sys::usage(process.pid, false).map(|usage| usage.footprint)),
         });
     }
     entries.sort_by(|a, b| {

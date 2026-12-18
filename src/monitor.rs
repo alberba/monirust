@@ -13,15 +13,24 @@ use libc::pid_t;
 use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::group::{self, Key, Kind, Process};
+use crate::nstat::{NetworkStatistics, ProcessTraffic};
 use crate::signature::{Signature, SignatureCache};
-use crate::sys::{self, CpuTicks, Identity, MemoryPressure, MemoryStats};
+use crate::sys::{self, CpuTicks, DiskStats, Identity, MemoryPressure, MemoryStats, NetworkTotals};
 
 /// Stable for the life of a group; never reused.
 pub type GroupId = u64;
 
+/// Cumulative per-process traffic from the network manager, keyed by PID and
+/// process identity.
+type TrafficMap = HashMap<(pid_t, Identity), (u64, u64)>;
+
 /// Samples between checks of a candidate orphan's descriptors and evidence
 /// (~10 s at the two-second refresh interval).
 const ABANDONED_RECHECK_SAMPLES: u64 = 5;
+
+/// Refreshes to skip recreating the network manager after a query times out
+/// (~10 s at the two-second refresh interval).
+const NETWORK_BACKOFF_REFRESHES: u32 = 5;
 
 pub struct TrackedProcess {
     pub pid: pid_t,
@@ -53,8 +62,39 @@ pub struct TrackedProcess {
     /// Compressed memory in bytes, when the current view shows it and macOS
     /// lets monirust read it.
     pub compressed: Option<u64>,
+    /// Cumulative bytes read from storage since the process started, when the
+    /// current view shows disk figures and the kernel discloses them.
+    pub bytes_read: Option<u64>,
+    /// Cumulative bytes written to storage since the process started.
+    pub bytes_written: Option<u64>,
+    /// Bytes read per second over the last interval.
+    pub read_rate: Option<f32>,
+    /// Bytes written per second over the last interval.
+    pub write_rate: Option<f32>,
+    /// Cumulative bytes sent, when the Network view shows it and the private
+    /// NetworkStatistics framework is available.
+    pub network_sent: Option<u64>,
+    /// Cumulative bytes received, when the Network view shows it.
+    pub network_received: Option<u64>,
+    /// Bytes sent per second over the last interval.
+    pub network_sent_rate: Option<f32>,
+    /// Bytes received per second over the last interval.
+    pub network_received_rate: Option<f32>,
+    /// Whether per-process network figures are disclosed for this process
+    /// (the current user's processes, or one the framework reported). Used
+    /// for the group unreadable count while the Network view is shown.
+    pub network_readable: bool,
+    /// Counters at the previous sample, for the next interval's rate.
+    network_sent_prev: u64,
+    network_received_prev: u64,
+    /// Whether the previous sample held cumulative network counters for this
+    /// process (false for a new process or after the view was left).
+    network_seen: bool,
     /// Cumulative CPU time at the last sample.
     cpu_ns: u64,
+    /// Cumulative disk bytes at the last sample.
+    disk_bytes_read: u64,
+    disk_bytes_written: u64,
     /// Whether the kernel lets monirust read this process's usage at all.
     readable: bool,
     /// Sample in which the process was last seen.
@@ -107,6 +147,14 @@ pub struct TrackedGroup {
     pub threads: u64,
     pub memory: u64,
     pub compressed: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub read_rate: f32,
+    pub write_rate: f32,
+    pub network_sent: u64,
+    pub network_received: u64,
+    pub network_sent_rate: f32,
+    pub network_received_rate: f32,
     /// Members whose usage the kernel would not disclose.
     pub unreadable: usize,
     /// Members with a CPU figure for the last interval.
@@ -115,6 +163,12 @@ pub struct TrackedGroup {
     cpu_time_readable: usize,
     threads_readable: usize,
     compressed_readable: usize,
+    bytes_read_readable: usize,
+    bytes_written_readable: usize,
+    read_rate_measured: usize,
+    write_rate_measured: usize,
+    network_readable: usize,
+    network_rate_readable: usize,
     lowest_pid: pid_t,
 }
 
@@ -148,6 +202,71 @@ impl TrackedGroup {
     pub fn readable_compressed(&self) -> Option<u64> {
         (self.compressed_readable > 0).then_some(self.compressed)
     }
+
+    /// `None` when no member's bytes read are readable.
+    pub fn readable_bytes_read(&self) -> Option<u64> {
+        (self.bytes_read_readable > 0).then_some(self.bytes_read)
+    }
+
+    /// `None` when no member's bytes written are readable.
+    pub fn readable_bytes_written(&self) -> Option<u64> {
+        (self.bytes_written_readable > 0).then_some(self.bytes_written)
+    }
+
+    /// `None` when no member has a read rate for the last interval.
+    pub fn readable_read_rate(&self) -> Option<f32> {
+        (self.read_rate_measured > 0).then_some(self.read_rate)
+    }
+
+    /// `None` when no member has a write rate for the last interval.
+    pub fn readable_write_rate(&self) -> Option<f32> {
+        (self.write_rate_measured > 0).then_some(self.write_rate)
+    }
+
+    /// `None` when no member's network traffic is readable.
+    pub fn readable_network_sent(&self) -> Option<u64> {
+        (self.network_readable > 0).then_some(self.network_sent)
+    }
+
+    pub fn readable_network_received(&self) -> Option<u64> {
+        (self.network_readable > 0).then_some(self.network_received)
+    }
+
+    /// `None` when no member has a network rate for the last interval.
+    pub fn readable_network_sent_rate(&self) -> Option<f32> {
+        (self.network_rate_readable > 0).then_some(self.network_sent_rate)
+    }
+
+    pub fn readable_network_received_rate(&self) -> Option<f32> {
+        (self.network_rate_readable > 0).then_some(self.network_received_rate)
+    }
+}
+
+/// Whole-machine disk figures: bytes since boot and bytes per second over
+/// the last full sample interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskSummary {
+    /// Bytes read since boot, when IOKit provides block-storage statistics.
+    pub bytes_read: Option<u64>,
+    /// Bytes written since boot, when IOKit provides block-storage statistics.
+    pub bytes_written: Option<u64>,
+    /// Bytes read per second over the last full interval.
+    pub read_rate: Option<f32>,
+    /// Bytes written per second over the last full interval.
+    pub write_rate: Option<f32>,
+}
+
+/// Machine-wide network totals and rates for the summary panel and graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NetworkSummary {
+    /// Cumulative bytes sent since boot on non-loopback interfaces.
+    pub sent: u64,
+    /// Cumulative bytes received since boot on non-loopback interfaces.
+    pub received: u64,
+    /// Bytes per second over the last full interval; `None` when the sample
+    /// is only a baseline after a pause or view switch.
+    pub sent_rate: Option<f32>,
+    pub received_rate: Option<f32>,
 }
 
 /// Machine-wide figures for the summary bar.
@@ -170,6 +289,10 @@ pub struct Summary {
     pub fresh: Needs,
     /// Threads running on the whole machine, when the view shows them.
     pub threads: Option<u64>,
+    /// Whole-machine disk figures, when the view shows them.
+    pub disk: DiskSummary,
+    /// Whole-machine network totals and rates.
+    pub network: NetworkSummary,
 }
 
 /// Figures a view displays. [`Monitor::refresh`] reads only these.
@@ -191,6 +314,16 @@ pub struct Needs {
     pub system_memory: bool,
     /// Whole-machine thread count.
     pub system_threads: bool,
+    /// Per-process bytes read and written and their rates (from the usage
+    /// read).
+    pub disk: bool,
+    /// Whole-machine disk totals and rates from IOKit block-storage
+    /// statistics.
+    pub system_disk: bool,
+    /// Per-process network bytes sent and received (private framework).
+    pub network: bool,
+    /// Whole-machine network totals and rates.
+    pub system_network: bool,
 }
 
 impl Needs {
@@ -203,6 +336,10 @@ impl Needs {
         system_cpu: false,
         system_memory: false,
         system_threads: false,
+        disk: false,
+        system_disk: false,
+        network: false,
+        system_network: false,
     };
 
     pub const fn union(self, other: Self) -> Self {
@@ -215,12 +352,16 @@ impl Needs {
             system_cpu: self.system_cpu || other.system_cpu,
             system_memory: self.system_memory || other.system_memory,
             system_threads: self.system_threads || other.system_threads,
+            disk: self.disk || other.disk,
+            system_disk: self.system_disk || other.system_disk,
+            network: self.network || other.network,
+            system_network: self.system_network || other.system_network,
         }
     }
 
     /// Whether any per-process figure comes from `proc_pid_rusage`.
     pub fn reads_usage(self) -> bool {
-        self.cpu || self.cpu_time || self.memory
+        self.cpu || self.cpu_time || self.memory || self.disk
     }
 
     /// Whether every figure set in `required` is also set in `self`.
@@ -233,6 +374,10 @@ impl Needs {
             && (!required.system_cpu || self.system_cpu)
             && (!required.system_memory || self.system_memory)
             && (!required.system_threads || self.system_threads)
+            && (!required.disk || self.disk)
+            && (!required.system_disk || self.system_disk)
+            && (!required.network || self.network)
+            && (!required.system_network || self.system_network)
     }
 }
 
@@ -244,6 +389,14 @@ pub enum Column {
     Threads,
     Memory,
     CompressedMemory,
+    BytesWritten,
+    BytesRead,
+    WriteRate,
+    ReadRate,
+    SentBytes,
+    ReceivedBytes,
+    SentRate,
+    ReceivedRate,
     Processes,
     Pid,
 }
@@ -333,11 +486,25 @@ pub struct GroupFigures {
     pub threads: u64,
     pub memory: u64,
     pub compressed: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub read_rate: f32,
+    pub write_rate: f32,
+    pub network_sent: u64,
+    pub network_received: u64,
+    pub network_sent_rate: f32,
+    pub network_received_rate: f32,
     measured: usize,
     memory_readable: usize,
     cpu_time_readable: usize,
     threads_readable: usize,
     compressed_readable: usize,
+    bytes_read_readable: usize,
+    bytes_written_readable: usize,
+    read_rate_measured: usize,
+    write_rate_measured: usize,
+    network_readable: usize,
+    network_rate_readable: usize,
     lowest_pid: pid_t,
 }
 
@@ -366,6 +533,44 @@ impl GroupFigures {
     pub fn readable_compressed(&self) -> Option<u64> {
         (self.compressed_readable > 0).then_some(self.compressed)
     }
+
+    /// `None` when no visible member's bytes read are readable.
+    pub fn readable_bytes_read(&self) -> Option<u64> {
+        (self.bytes_read_readable > 0).then_some(self.bytes_read)
+    }
+
+    /// `None` when no visible member's bytes written are readable.
+    pub fn readable_bytes_written(&self) -> Option<u64> {
+        (self.bytes_written_readable > 0).then_some(self.bytes_written)
+    }
+
+    /// `None` when no visible member has a read rate for the last interval.
+    pub fn readable_read_rate(&self) -> Option<f32> {
+        (self.read_rate_measured > 0).then_some(self.read_rate)
+    }
+
+    /// `None` when no visible member has a write rate for the last interval.
+    pub fn readable_write_rate(&self) -> Option<f32> {
+        (self.write_rate_measured > 0).then_some(self.write_rate)
+    }
+
+    /// `None` when no visible member's network traffic is readable.
+    pub fn readable_network_sent(&self) -> Option<u64> {
+        (self.network_readable > 0).then_some(self.network_sent)
+    }
+
+    pub fn readable_network_received(&self) -> Option<u64> {
+        (self.network_readable > 0).then_some(self.network_received)
+    }
+
+    /// `None` when no visible member has a network rate for the last interval.
+    pub fn readable_network_sent_rate(&self) -> Option<f32> {
+        (self.network_rate_readable > 0).then_some(self.network_sent_rate)
+    }
+
+    pub fn readable_network_received_rate(&self) -> Option<f32> {
+        (self.network_rate_readable > 0).then_some(self.network_received_rate)
+    }
 }
 
 /// A newcomer's state, kept apart from the [`Process`] used to group it.
@@ -375,6 +580,12 @@ struct Fresh {
     cpu_time: Option<u64>,
     threads: Option<u32>,
     compressed: Option<u64>,
+    bytes_read: Option<u64>,
+    bytes_written: Option<u64>,
+    read_rate: Option<f32>,
+    write_rate: Option<f32>,
+    disk_bytes_read: u64,
+    disk_bytes_written: u64,
     readable: bool,
     ppid: pid_t,
     started_ns: u64,
@@ -404,6 +615,23 @@ pub struct Monitor {
     /// Whether the previous sample read per-process usage, so the first one
     /// after a gap can set a baseline instead of measuring over the gap.
     reads_usage_last: bool,
+    /// Whole-machine disk totals at the last sample that read them.
+    disk_totals: Option<DiskStats>,
+    /// Whether the previous sample read whole-machine disk totals.
+    disk_sampled_last: bool,
+    /// Whether the previous sample read per-process disk counters, so the
+    /// first Disk sample after another view (or at launch) is only a baseline.
+    disk_usage_last: bool,
+    /// Whether the previous sample read per-process network counters.
+    reads_network_last: bool,
+    /// Live private-framework manager, only while the Network view needs it.
+    network: Option<NetworkStatistics>,
+    /// Previous machine-wide interface counters for the next rate.
+    network_totals: Option<NetworkTotals>,
+    /// Whether the previous sample read machine network counters.
+    network_sampled_last: bool,
+    /// Refreshes left before retrying the network manager after a timeout.
+    network_backoff: u32,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -429,6 +657,73 @@ impl Monitor {
     /// [`refresh`]: Monitor::refresh
     pub fn resume(&mut self) {
         self.resuming = true;
+    }
+
+    /// Stops per-process network sampling and drops the private-framework
+    /// manager. Called when the window becomes hidden or the user leaves the
+    /// Network view, so no manager or callback queue stays alive.
+    pub fn stop_network(&mut self) {
+        self.network = None;
+        self.network_backoff = 0;
+        self.reads_network_last = false;
+        self.network_sampled_last = false;
+        self.summary.fresh.system_network = false;
+        self.summary.network.sent_rate = None;
+        self.summary.network.received_rate = None;
+        for process in self.processes.values_mut() {
+            clear_network_figures(process);
+            process.network_readable = true;
+        }
+        for group in self.groups.values_mut() {
+            group.network_sent = 0;
+            group.network_received = 0;
+            group.network_sent_rate = 0.0;
+            group.network_received_rate = 0.0;
+            group.network_readable = 0;
+            group.network_rate_readable = 0;
+        }
+    }
+
+    /// Whether the private framework manager is live and returning samples.
+    /// False when the framework is unavailable or after a timeout backoff.
+    pub fn network_available(&self) -> bool {
+        self.network.is_some()
+    }
+
+    /// Advances the post-timeout backoff and returns whether to try the
+    /// network manager on this refresh.
+    fn network_due(&mut self) -> bool {
+        if self.network_backoff > 0 {
+            self.network_backoff -= 1;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Queries per-process network counters while the manager is due and
+    /// healthy. On a timeout the manager is dropped and skipped for
+    /// [`NETWORK_BACKOFF_REFRESHES`] refreshes so a stalled framework cannot
+    /// freeze the UI on every tick.
+    fn sample_process_network(&mut self) -> Option<Vec<ProcessTraffic>> {
+        if !self.network_due() {
+            self.network = None;
+            return None;
+        }
+        if self.network.is_none() {
+            self.network = NetworkStatistics::new();
+        }
+        let had_manager = self.network.is_some();
+        let snapshot = self.network.as_mut().and_then(|stats| stats.sample());
+        if snapshot.is_some() {
+            self.network_backoff = 0;
+        } else {
+            if had_manager {
+                self.network_backoff = NETWORK_BACKOFF_REFRESHES;
+            }
+            self.network = None;
+        }
+        snapshot
     }
 
     /// Takes a new sample for a view showing `needs`. CPU figures cover the
@@ -461,10 +756,38 @@ impl Monitor {
         // pause marked with `resume`) only sets a fresh CPU baseline.
         let gap = self.generation > 0 && reads_usage && !self.reads_usage_last;
         let baseline = std::mem::take(&mut self.resuming) || gap;
+        // Disk counters are read only in the Disk view, so its first sample
+        // after launch, a pause or another view only sets a baseline.
+        let disk_baseline = baseline || !self.disk_usage_last;
         self.reads_usage_last = reads_usage;
+        self.disk_usage_last = needs.disk;
+        let reads_network = needs.network;
+        let network_gap = self.generation > 0 && reads_network && !self.reads_network_last;
+        let network_baseline = baseline || network_gap;
+        self.reads_network_last = reads_network;
         self.generation += 1;
         let generation = self.generation;
         let now = sys::now_ns();
+        let network_traffic = if reads_network {
+            self.sample_process_network()
+        } else {
+            self.network = None;
+            self.network_backoff = 0;
+            None
+        };
+        let network_traffic: Option<TrafficMap> = network_traffic.map(|entries| {
+            entries
+                .into_iter()
+                .map(
+                    |ProcessTraffic {
+                         pid,
+                         identity,
+                         sent,
+                         received,
+                     }| { ((pid, identity), (sent, received)) },
+                )
+                .collect()
+        });
         sys::list_pids(&mut self.pids);
 
         for index in 0..self.pids.len() {
@@ -477,7 +800,15 @@ impl Monitor {
                 Some(process) if process.identity == identity => {
                     process.seen = generation;
                     if process.readable && reads_usage {
-                        update_usage(process, now, self.sampled_at, baseline, keep_rates, needs);
+                        update_usage(
+                            process,
+                            now,
+                            self.sampled_at,
+                            baseline,
+                            disk_baseline,
+                            keep_rates,
+                            needs,
+                        );
                     } else if !reads_usage {
                         clear_process_figures(process);
                     }
@@ -487,7 +818,7 @@ impl Monitor {
                 Some(_) => self.forget(pid),
                 None => {}
             }
-            self.discover(pid, identity, now, baseline, needs);
+            self.discover(pid, identity, now, baseline, disk_baseline, needs);
         }
 
         let groups = &mut self.groups;
@@ -503,9 +834,18 @@ impl Monitor {
         self.groups.retain(|_, group| !group.members.is_empty());
         let groups = &self.groups;
         self.by_key.retain(|_, id| groups.contains_key(id));
+        apply_process_network(
+            &mut self.processes,
+            reads_network,
+            network_traffic.as_ref(),
+            network_baseline,
+            self.uid,
+            now,
+            self.sampled_at,
+        );
         self.add_up();
         self.summary.fresh = Needs::NONE;
-        self.sample_system(baseline, needs, keep_rates);
+        self.sample_system(now, baseline, needs, keep_rates);
         self.sampled_at = now;
         self.retain_signatures();
     }
@@ -533,7 +873,15 @@ impl Monitor {
     }
 
     /// Reads what does not change for a newly seen process.
-    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64, baseline: bool, needs: Needs) {
+    fn discover(
+        &mut self,
+        pid: pid_t,
+        identity: Identity,
+        now: u64,
+        baseline: bool,
+        disk_baseline: bool,
+        needs: Needs,
+    ) {
         let Some(info) = sys::short_info(pid) else {
             return;
         };
@@ -544,7 +892,10 @@ impl Monitor {
             .and_then(|path| path.rsplit('/').next())
             .filter(|file| !file.is_empty())
             .map_or(info.name, str::to_owned);
-        let usage = needs.reads_usage().then(|| sys::usage(pid)).flatten();
+        let usage = needs
+            .reads_usage()
+            .then(|| sys::usage(pid, needs.disk))
+            .flatten();
         let started_ns = usage.as_ref().map_or(0, |usage| usage.start_ns);
         // Only a failed real read shows the process is unreadable; a view
         // that does not read usage leaves it to be read when one does.
@@ -572,6 +923,17 @@ impl Monitor {
             .as_ref()
             .filter(|_| needs.memory)
             .map(|usage| usage.footprint);
+        let disk = usage.as_ref().and_then(|usage| usage.disk);
+        let disk_bytes_read = disk.map_or(0, |disk| disk.bytes_read);
+        let disk_bytes_written = disk.map_or(0, |disk| disk.bytes_written);
+        let bytes_read = disk.map(|disk| disk.bytes_read);
+        let bytes_written = disk.map(|disk| disk.bytes_written);
+        let read_rate = disk
+            .filter(|_| !disk_baseline)
+            .map(|disk| bytes_per_second(disk.bytes_read, now.saturating_sub(started_ns)));
+        let write_rate = disk
+            .filter(|_| !disk_baseline)
+            .map(|disk| bytes_per_second(disk.bytes_written, now.saturating_sub(started_ns)));
         // Only read the argument/environment block for processes that may
         // need attribution (not already in an app bundle) or may be
         // abandoned (already parented by launchd), and only for our user.
@@ -596,6 +958,12 @@ impl Monitor {
             cpu_time,
             threads,
             compressed,
+            bytes_read,
+            bytes_written,
+            read_rate,
+            write_rate,
+            disk_bytes_read,
+            disk_bytes_written,
             readable,
             ppid: info.ppid,
             started_ns,
@@ -643,6 +1011,12 @@ impl Monitor {
                 cpu_time,
                 threads,
                 compressed,
+                bytes_read,
+                bytes_written,
+                read_rate,
+                write_rate,
+                disk_bytes_read,
+                disk_bytes_written,
                 readable,
                 ppid,
                 started_ns,
@@ -670,12 +1044,26 @@ impl Monitor {
                             threads: 0,
                             memory: 0,
                             compressed: 0,
+                            bytes_read: 0,
+                            bytes_written: 0,
+                            read_rate: 0.0,
+                            write_rate: 0.0,
+                            network_sent: 0,
+                            network_received: 0,
+                            network_sent_rate: 0.0,
+                            network_received_rate: 0.0,
                             unreadable: 0,
                             measured: 0,
                             memory_readable: 0,
                             cpu_time_readable: 0,
                             threads_readable: 0,
                             compressed_readable: 0,
+                            bytes_read_readable: 0,
+                            bytes_written_readable: 0,
+                            read_rate_measured: 0,
+                            write_rate_measured: 0,
+                            network_readable: 0,
+                            network_rate_readable: 0,
                             lowest_pid: 0,
                         },
                     );
@@ -704,7 +1092,21 @@ impl Monitor {
                     started_ns,
                     abandoned: false,
                     compressed,
+                    bytes_read,
+                    bytes_written,
+                    read_rate,
+                    write_rate,
+                    network_sent: None,
+                    network_received: None,
+                    network_sent_rate: None,
+                    network_received_rate: None,
+                    network_readable: true,
+                    network_sent_prev: 0,
+                    network_received_prev: 0,
+                    network_seen: false,
                     cpu_ns,
+                    disk_bytes_read,
+                    disk_bytes_written,
                     readable,
                     seen: self.generation,
                     ppid,
@@ -822,25 +1224,45 @@ impl Monitor {
     }
 
     fn add_up(&mut self) {
+        let network_view = self.reads_network_last;
         for group in self.groups.values_mut() {
             group.cpu = 0.0;
             group.cpu_time = 0;
             group.threads = 0;
             group.memory = 0;
             group.compressed = 0;
+            group.bytes_read = 0;
+            group.bytes_written = 0;
+            group.read_rate = 0.0;
+            group.write_rate = 0.0;
+            group.network_sent = 0;
+            group.network_received = 0;
+            group.network_sent_rate = 0.0;
+            group.network_received_rate = 0.0;
             group.unreadable = 0;
             group.measured = 0;
             group.memory_readable = 0;
             group.cpu_time_readable = 0;
             group.threads_readable = 0;
             group.compressed_readable = 0;
+            group.bytes_read_readable = 0;
+            group.bytes_written_readable = 0;
+            group.read_rate_measured = 0;
+            group.write_rate_measured = 0;
+            group.network_readable = 0;
+            group.network_rate_readable = 0;
             group.lowest_pid = pid_t::MAX;
         }
         for process in self.processes.values() {
             let Some(group) = self.groups.get_mut(&process.group) else {
                 continue;
             };
-            if !process.readable {
+            let unreadable = if network_view {
+                !process.network_readable
+            } else {
+                !process.readable
+            };
+            if unreadable {
                 group.unreadable += 1;
             }
             if let Some(cpu) = process.cpu {
@@ -863,11 +1285,39 @@ impl Monitor {
                 group.compressed += compressed;
                 group.compressed_readable += 1;
             }
+            if let Some(bytes) = process.bytes_read {
+                group.bytes_read = group.bytes_read.saturating_add(bytes);
+                group.bytes_read_readable += 1;
+            }
+            if let Some(bytes) = process.bytes_written {
+                group.bytes_written = group.bytes_written.saturating_add(bytes);
+                group.bytes_written_readable += 1;
+            }
+            if let Some(rate) = process.read_rate {
+                group.read_rate += rate;
+                group.read_rate_measured += 1;
+            }
+            if let Some(rate) = process.write_rate {
+                group.write_rate += rate;
+                group.write_rate_measured += 1;
+            }
+            if let (Some(sent), Some(received)) = (process.network_sent, process.network_received) {
+                group.network_sent += sent;
+                group.network_received += received;
+                group.network_readable += 1;
+            }
+            if let Some(rate) = process.network_sent_rate {
+                group.network_sent_rate += rate;
+                group.network_rate_readable += 1;
+            }
+            if let Some(rate) = process.network_received_rate {
+                group.network_received_rate += rate;
+            }
             group.lowest_pid = group.lowest_pid.min(process.pid);
         }
     }
 
-    fn sample_system(&mut self, baseline: bool, needs: Needs, keep_rates: bool) {
+    fn sample_system(&mut self, now: u64, baseline: bool, needs: Needs, keep_rates: bool) {
         self.summary.fresh.system_cpu = false;
         if needs.system_cpu {
             if let Some(ticks) = sys::cpu_ticks() {
@@ -915,6 +1365,95 @@ impl Monitor {
         if needs.system_memory {
             self.sample_memory();
         }
+        self.summary.fresh.system_disk = false;
+        if needs.system_disk {
+            match sys::disk_stats() {
+                Some(stats) => {
+                    self.summary.disk.bytes_read = Some(stats.bytes_read);
+                    self.summary.disk.bytes_written = Some(stats.bytes_written);
+                    let contiguous = self.disk_totals.is_some() && self.disk_sampled_last;
+                    if keep_rates && contiguous {
+                        // Keep the rates shown before the switch; the next
+                        // sample measures from these totals.
+                        self.disk_totals = Some(stats);
+                    } else if baseline || !contiguous {
+                        // Only a baseline: the rates show nothing instead of
+                        // averaging over the pause or the time another view
+                        // was shown.
+                        self.summary.disk.read_rate = None;
+                        self.summary.disk.write_rate = None;
+                        self.disk_totals = Some(stats);
+                    } else {
+                        let before = self.disk_totals.unwrap_or_default();
+                        let elapsed = now.saturating_sub(self.sampled_at);
+                        self.summary.disk.read_rate = Some(bytes_per_second(
+                            stats.bytes_read.saturating_sub(before.bytes_read),
+                            elapsed,
+                        ));
+                        self.summary.disk.write_rate = Some(bytes_per_second(
+                            stats.bytes_written.saturating_sub(before.bytes_written),
+                            elapsed,
+                        ));
+                        self.summary.fresh.system_disk = elapsed > 0;
+                        self.disk_totals = Some(stats);
+                    }
+                    self.disk_sampled_last = true;
+                }
+                None => {
+                    self.summary.disk = DiskSummary::default();
+                    self.disk_totals = None;
+                    self.disk_sampled_last = true;
+                }
+            }
+        } else {
+            self.disk_sampled_last = false;
+        }
+        self.summary.fresh.system_network = false;
+        if needs.system_network {
+            self.sample_network(baseline, keep_rates, now);
+        } else {
+            self.network_sampled_last = false;
+            self.summary.network.sent_rate = None;
+            self.summary.network.received_rate = None;
+        }
+    }
+
+    fn sample_network(&mut self, baseline: bool, keep_rates: bool, now: u64) {
+        let Some(totals) = sys::network_totals() else {
+            self.network_sampled_last = false;
+            self.summary.network.sent_rate = None;
+            self.summary.network.received_rate = None;
+            return;
+        };
+        self.summary.network.sent = totals.sent;
+        self.summary.network.received = totals.received;
+        let contiguous = self.network_totals.is_some() && self.network_sampled_last;
+        let restart = self.network_totals.is_none() || baseline || keep_rates || !contiguous;
+        if restart {
+            // The first sample, or the first after a pause or view switch,
+            // only sets the baseline: totals show, rates show nothing until
+            // the next full interval, never a since-boot average or a spike.
+            self.network_totals = Some(totals);
+            self.summary.network.sent_rate = None;
+            self.summary.network.received_rate = None;
+            self.network_sampled_last = true;
+            return;
+        }
+        let before = self.network_totals.unwrap_or_default();
+        let elapsed_ns = now.saturating_sub(self.sampled_at);
+        if elapsed_ns > 0 {
+            self.summary.network.sent_rate = Some(bytes_per_second(
+                totals.sent.saturating_sub(before.sent),
+                elapsed_ns,
+            ));
+            self.summary.network.received_rate = Some(bytes_per_second(
+                totals.received.saturating_sub(before.received),
+                elapsed_ns,
+            ));
+            self.summary.fresh.system_network = true;
+        }
+        self.network_totals = Some(totals);
+        self.network_sampled_last = true;
     }
 
     fn sample_memory(&mut self) {
@@ -1186,7 +1725,12 @@ impl Monitor {
                 continue;
             }
             figures.members += 1;
-            if !process.readable {
+            let unreadable = if self.reads_network_last {
+                !process.network_readable
+            } else {
+                !process.readable
+            };
+            if unreadable {
                 figures.unreadable += 1;
             }
             if let Some(cpu) = process.cpu {
@@ -1208,6 +1752,34 @@ impl Monitor {
             if let Some(compressed) = process.compressed {
                 figures.compressed += compressed;
                 figures.compressed_readable += 1;
+            }
+            if let Some(bytes) = process.bytes_read {
+                figures.bytes_read = figures.bytes_read.saturating_add(bytes);
+                figures.bytes_read_readable += 1;
+            }
+            if let Some(bytes) = process.bytes_written {
+                figures.bytes_written = figures.bytes_written.saturating_add(bytes);
+                figures.bytes_written_readable += 1;
+            }
+            if let Some(rate) = process.read_rate {
+                figures.read_rate += rate;
+                figures.read_rate_measured += 1;
+            }
+            if let Some(rate) = process.write_rate {
+                figures.write_rate += rate;
+                figures.write_rate_measured += 1;
+            }
+            if let (Some(sent), Some(received)) = (process.network_sent, process.network_received) {
+                figures.network_sent += sent;
+                figures.network_received += received;
+                figures.network_readable += 1;
+            }
+            if let Some(rate) = process.network_sent_rate {
+                figures.network_sent_rate += rate;
+                figures.network_rate_readable += 1;
+            }
+            if let Some(rate) = process.network_received_rate {
+                figures.network_received_rate += rate;
             }
             figures.lowest_pid = figures.lowest_pid.min(pid);
         }
@@ -1287,6 +1859,76 @@ fn clear_process_figures(process: &mut TrackedProcess) {
     process.threads = None;
     process.memory = None;
     process.compressed = None;
+    process.bytes_read = None;
+    process.bytes_written = None;
+    process.read_rate = None;
+    process.write_rate = None;
+}
+
+fn clear_network_figures(process: &mut TrackedProcess) {
+    process.network_sent = None;
+    process.network_received = None;
+    process.network_sent_rate = None;
+    process.network_received_rate = None;
+    process.network_sent_prev = 0;
+    process.network_received_prev = 0;
+    process.network_seen = false;
+}
+
+fn apply_process_network(
+    processes: &mut HashMap<pid_t, TrackedProcess>,
+    reads_network: bool,
+    traffic: Option<&TrafficMap>,
+    baseline: bool,
+    own_uid: u32,
+    now: u64,
+    sampled_at: u64,
+) {
+    for process in processes.values_mut() {
+        if !reads_network {
+            clear_network_figures(process);
+            process.network_readable = true;
+            continue;
+        }
+        let Some(traffic) = traffic else {
+            clear_network_figures(process);
+            process.network_readable = false;
+            continue;
+        };
+        let (sent, received) = match traffic.get(&(process.pid, process.identity)).copied() {
+            Some(counters) => counters,
+            // The framework only reports sockets it can see; one of our own
+            // processes with no entry simply has no traffic. Another user's
+            // process is undisclosed, so keep its figures "—".
+            None if process.uid == own_uid => (0, 0),
+            None => {
+                clear_network_figures(process);
+                process.network_readable = false;
+                continue;
+            }
+        };
+        process.network_readable = true;
+        let fresh = process.network_seen && !baseline;
+        process.network_sent = Some(sent);
+        process.network_received = Some(received);
+        if fresh {
+            let elapsed_ns = now.saturating_sub(sampled_at);
+            process.network_sent_rate = Some(bytes_per_second(
+                sent.saturating_sub(process.network_sent_prev),
+                elapsed_ns,
+            ));
+            process.network_received_rate = Some(bytes_per_second(
+                received.saturating_sub(process.network_received_prev),
+                elapsed_ns,
+            ));
+        } else {
+            process.network_sent_rate = None;
+            process.network_received_rate = None;
+        }
+        process.network_sent_prev = sent;
+        process.network_received_prev = received;
+        process.network_seen = true;
+    }
 }
 
 fn update_usage(
@@ -1294,15 +1936,17 @@ fn update_usage(
     now: u64,
     sampled_at: u64,
     baseline: bool,
+    disk_baseline: bool,
     keep_rates: bool,
     needs: Needs,
 ) {
-    match sys::usage(process.pid) {
+    match sys::usage(process.pid, needs.disk) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
+            let elapsed = now.saturating_sub(since);
             let spent = usage.cpu_ns.saturating_sub(process.cpu_ns);
             process.cpu = match (needs.cpu, baseline, keep_rates) {
-                (true, false, false) => Some(rate(spent, now.saturating_sub(since))),
+                (true, false, false) => Some(rate(spent, elapsed)),
                 (true, false, true) => process.cpu,
                 _ => None,
             };
@@ -1313,6 +1957,34 @@ fn update_usage(
                 .compressed
                 .then(|| sys::compressed(process.pid))
                 .flatten();
+            match usage.disk {
+                Some(disk) => {
+                    let read = disk.bytes_read.saturating_sub(process.disk_bytes_read);
+                    let written = disk
+                        .bytes_written
+                        .saturating_sub(process.disk_bytes_written);
+                    process.read_rate = match (disk_baseline, keep_rates) {
+                        (false, false) => Some(bytes_per_second(read, elapsed)),
+                        (false, true) => process.read_rate,
+                        (true, _) => None,
+                    };
+                    process.write_rate = match (disk_baseline, keep_rates) {
+                        (false, false) => Some(bytes_per_second(written, elapsed)),
+                        (false, true) => process.write_rate,
+                        (true, _) => None,
+                    };
+                    process.bytes_read = Some(disk.bytes_read);
+                    process.bytes_written = Some(disk.bytes_written);
+                    process.disk_bytes_read = disk.bytes_read;
+                    process.disk_bytes_written = disk.bytes_written;
+                }
+                None => {
+                    process.bytes_read = None;
+                    process.bytes_written = None;
+                    process.read_rate = None;
+                    process.write_rate = None;
+                }
+            }
             process.cpu_ns = usage.cpu_ns;
         }
         None => {
@@ -1329,6 +2001,14 @@ fn rate(spent_ns: u64, elapsed_ns: u64) -> f32 {
         return 0.0;
     }
     (spent_ns as f64 / elapsed_ns as f64 * 100.0) as f32
+}
+
+/// Bytes transferred over wall time elapsed, in bytes per second.
+fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> f32 {
+    if elapsed_ns == 0 {
+        return 0.0;
+    }
+    (bytes as f64 * 1_000_000_000.0 / elapsed_ns as f64) as f32
 }
 
 fn detach(groups: &mut HashMap<GroupId, TrackedGroup>, id: GroupId, pid: pid_t) {
@@ -1348,6 +2028,10 @@ fn compare_names(a: &str, b: &str) -> Ordering {
 
 /// Unreadable figures sort below every readable one.
 fn compare_cpu(a: Option<f32>, b: Option<f32>) -> Ordering {
+    a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
+}
+
+fn compare_rate(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
 }
 
@@ -1381,6 +2065,34 @@ fn compare_groups(
         Column::CompressedMemory => a_figures
             .readable_compressed()
             .cmp(&b_figures.readable_compressed()),
+        Column::BytesWritten => a_figures
+            .readable_bytes_written()
+            .cmp(&b_figures.readable_bytes_written()),
+        Column::BytesRead => a_figures
+            .readable_bytes_read()
+            .cmp(&b_figures.readable_bytes_read()),
+        Column::WriteRate => compare_rate(
+            a_figures.readable_write_rate(),
+            b_figures.readable_write_rate(),
+        ),
+        Column::ReadRate => compare_rate(
+            a_figures.readable_read_rate(),
+            b_figures.readable_read_rate(),
+        ),
+        Column::SentBytes => a_figures
+            .readable_network_sent()
+            .cmp(&b_figures.readable_network_sent()),
+        Column::ReceivedBytes => a_figures
+            .readable_network_received()
+            .cmp(&b_figures.readable_network_received()),
+        Column::SentRate => compare_rate(
+            a_figures.readable_network_sent_rate(),
+            b_figures.readable_network_sent_rate(),
+        ),
+        Column::ReceivedRate => compare_rate(
+            a_figures.readable_network_received_rate(),
+            b_figures.readable_network_received_rate(),
+        ),
         Column::Processes => a_figures.members.cmp(&b_figures.members),
         Column::Pid => a_figures.lowest_pid.cmp(&b_figures.lowest_pid),
     };
@@ -1398,6 +2110,14 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
         Column::Threads => a.threads.cmp(&b.threads),
         Column::Memory => a.memory.cmp(&b.memory),
         Column::CompressedMemory => a.compressed.cmp(&b.compressed),
+        Column::BytesWritten => a.bytes_written.cmp(&b.bytes_written),
+        Column::BytesRead => a.bytes_read.cmp(&b.bytes_read),
+        Column::WriteRate => compare_rate(a.write_rate, b.write_rate),
+        Column::ReadRate => compare_rate(a.read_rate, b.read_rate),
+        Column::SentBytes => a.network_sent.cmp(&b.network_sent),
+        Column::ReceivedBytes => a.network_received.cmp(&b.network_received),
+        Column::SentRate => compare_rate(a.network_sent_rate, b.network_sent_rate),
+        Column::ReceivedRate => compare_rate(a.network_received_rate, b.network_received_rate),
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
@@ -1726,6 +2446,316 @@ mod tests {
     }
 
     #[test]
+    fn network_rates_need_two_samples_and_ignore_a_reused_pid() {
+        let mut monitor = fake_monitor();
+        let after = sys::now_ns();
+        let now = 10_000_000_000u64;
+        let ids: HashMap<pid_t, Identity> = monitor
+            .processes
+            .iter()
+            .map(|(&pid, process)| (pid, process.identity))
+            .collect();
+        let ident = |pid: pid_t| ids[&pid];
+        let mut traffic = HashMap::new();
+        traffic.insert((6, ident(6)), (1000u64, 2000u64));
+        traffic.insert((7, ident(7)), (500u64, 250u64));
+        // An old process that used pid 8 before it was reused: its bytes must
+        // not be credited to the current process with pid 8.
+        traffic.insert(
+            (
+                8,
+                Identity {
+                    unique_id: 999_999,
+                    version: 1,
+                },
+            ),
+            (7_000u64, 9_000u64),
+        );
+        apply_process_network(
+            &mut monitor.processes,
+            true,
+            Some(&traffic),
+            false,
+            501,
+            now,
+            after,
+        );
+        let six = monitor.process(6).unwrap();
+        assert_eq!(six.network_sent, Some(1000));
+        assert_eq!(six.network_received, Some(2000));
+        assert_eq!(six.network_sent_rate, None, "first sample is a baseline");
+        assert_eq!(six.network_received_rate, None);
+        let eight = monitor.process(8).unwrap();
+        assert_eq!(eight.network_sent, Some(0), "reused pid gets no old bytes");
+        assert_eq!(eight.network_received, Some(0));
+
+        // Two seconds later the interval rates are computed.
+        monitor.add_up();
+        let figures = monitor
+            .visible_group_figures(2, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(figures.readable_network_sent(), Some(1500));
+        assert_eq!(figures.readable_network_received(), Some(2250));
+        assert_eq!(figures.readable_network_sent_rate(), None);
+        let mut traffic = HashMap::new();
+        traffic.insert((6, ident(6)), (3000u64, 6000u64));
+        traffic.insert((7, ident(7)), (1000u64, 500u64));
+        apply_process_network(
+            &mut monitor.processes,
+            true,
+            Some(&traffic),
+            false,
+            501,
+            now + 2_000_000_000,
+            now,
+        );
+        let six = monitor.process(6).unwrap();
+        assert_eq!(six.network_sent, Some(3000));
+        assert_eq!(six.network_sent_rate, Some(1000.0));
+        assert_eq!(six.network_received_rate, Some(2000.0));
+        monitor.add_up();
+        let figures = monitor
+            .visible_group_figures(2, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(figures.readable_network_sent(), Some(4000));
+        assert_eq!(figures.readable_network_sent_rate(), Some(1250.0));
+
+        // After a pause only the baseline is taken: no stale or spike rate.
+        let mut more = HashMap::new();
+        more.insert((6, ident(6)), (9000u64, 18000u64));
+        apply_process_network(
+            &mut monitor.processes,
+            true,
+            Some(&more),
+            true,
+            501,
+            now + 10_000_000_000,
+            now + 2_000_000_000,
+        );
+        let six = monitor.process(6).unwrap();
+        assert_eq!(six.network_sent, Some(9000));
+        assert_eq!(six.network_sent_rate, None);
+        assert_eq!(six.network_received_rate, None);
+
+        // Without the framework every per-process figure is "—".
+        apply_process_network(&mut monitor.processes, true, None, false, 501, now, now);
+        assert_eq!(monitor.process(6).unwrap().network_sent, None);
+        assert_eq!(monitor.process(6).unwrap().network_sent_rate, None);
+        assert!(!monitor.process(6).unwrap().network_readable);
+    }
+
+    #[test]
+    fn network_other_user_figures_stay_unknown_and_count_unreadable() {
+        let mut monitor = fake_monitor();
+        // The fake macOS group member pid 1 is owned by root, not us.
+        monitor.processes.get_mut(&1).unwrap().uid = 0;
+        monitor.reads_network_last = true;
+        let after = sys::now_ns();
+        let now = 10_000_000_000u64;
+        let ids: HashMap<pid_t, Identity> = monitor
+            .processes
+            .iter()
+            .map(|(&pid, process)| (pid, process.identity))
+            .collect();
+        let mut traffic = HashMap::new();
+        traffic.insert((6, ids[&6]), (100u64, 200u64));
+        // A zero in the snapshot means the framework saw the process with no
+        // traffic; a missing own-user process also reads as 0.
+        traffic.insert((7, ids[&7]), (0u64, 0u64));
+        apply_process_network(
+            &mut monitor.processes,
+            true,
+            Some(&traffic),
+            false,
+            501,
+            now,
+            after,
+        );
+        let root = monitor.process(1).unwrap();
+        assert_eq!(root.network_sent, None, "root's traffic is undisclosed");
+        assert_eq!(root.network_received, None);
+        assert!(!root.network_readable);
+        let own_absent = monitor.process(2).unwrap();
+        assert_eq!(own_absent.network_sent, Some(0), "our process, no sockets");
+        assert!(own_absent.network_readable);
+        let seen_zero = monitor.process(7).unwrap();
+        assert_eq!(seen_zero.network_sent, Some(0));
+        assert!(seen_zero.network_readable);
+        let seen = monitor.process(6).unwrap();
+        assert_eq!(seen.network_sent, Some(100));
+        assert!(seen.network_readable);
+
+        monitor.add_up();
+        let macos = monitor
+            .visible_group_figures(1, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(macos.readable_network_sent(), Some(0));
+        assert_eq!(macos.unreadable, 1);
+        let terminal = monitor
+            .visible_group_figures(2, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(terminal.readable_network_sent(), Some(100));
+        assert_eq!(terminal.unreadable, 0);
+
+        // Without the framework every process is unreadable and "—".
+        apply_process_network(&mut monitor.processes, true, None, false, 501, now, now);
+        monitor.add_up();
+        let macos = monitor
+            .visible_group_figures(1, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(macos.readable_network_sent(), None);
+        assert_eq!(macos.unreadable, 3);
+    }
+
+    #[test]
+    fn network_backoff_skips_refreshes_after_a_timeout() {
+        let mut monitor = Monitor::new();
+        monitor.network_backoff = NETWORK_BACKOFF_REFRESHES;
+        for remaining in (0..NETWORK_BACKOFF_REFRESHES).rev() {
+            assert!(!monitor.network_due());
+            assert_eq!(monitor.network_backoff, remaining);
+        }
+        assert!(monitor.network_due());
+        // While backing off, the real framework is never touched.
+        monitor.network_backoff = 1;
+        monitor.network = None;
+        assert!(monitor.sample_process_network().is_none());
+        assert_eq!(monitor.network_backoff, 0);
+        assert!(monitor.network.is_none());
+    }
+
+    #[test]
+    fn network_columns_sort_groups_and_processes() {
+        let mut monitor = fake_monitor();
+        for (pid, sent, received, sent_rate, received_rate) in [
+            (4, 10, 20, 1.0, 2.0),
+            (6, 300, 400, 30.0, 40.0),
+            (8, 800, 600, 80.0, 60.0),
+            (9, 500, 900, 50.0, 70.0),
+            (10, 100, 100, 10.0, 10.0),
+        ] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.network_sent = Some(sent);
+            process.network_received = Some(received);
+            process.network_sent_rate = Some(sent_rate);
+            process.network_received_rate = Some(received_rate);
+        }
+        let mut ids = Vec::new();
+        let sort = |column| Sort {
+            column,
+            ascending: false,
+        };
+        monitor.visible_groups(
+            sort(Column::ReceivedRate),
+            &Filter::default(),
+            Hidden::default(),
+            &mut ids,
+        );
+        let names: Vec<_> = ids
+            .iter()
+            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Brave Browser", "Safari", "Terminal", "node", "macOS"]
+        );
+        monitor.visible_groups(
+            sort(Column::ReceivedBytes),
+            &Filter::default(),
+            Hidden::default(),
+            &mut ids,
+        );
+        let names: Vec<_> = ids
+            .iter()
+            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(names[..3], ["Brave Browser", "Safari", "Terminal"]);
+        // Processes inside Terminal sort by the same network figures; the
+        // unreadable members sort below the readable ones.
+        let mut members = Vec::new();
+        monitor.visible_members(2, sort(Column::SentBytes), &Filter::default(), &mut members);
+        assert_eq!(members, [6, 4, 7, 5]);
+    }
+
+    #[test]
+    fn network_machine_rates_reset_after_a_pause() {
+        let mut monitor = Monitor::new();
+        // The very first machine network sample is also only a baseline.
+        monitor.sample_network(false, false, 1_000_000_000);
+        assert!(!monitor.summary().fresh.system_network);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        assert_eq!(monitor.summary().network.received_rate, None);
+        assert!(monitor.summary().network.sent > 0);
+        monitor.sampled_at = 1_000_000_000;
+        monitor.sample_network(false, false, 3_000_000_000);
+        assert!(monitor.summary().fresh.system_network);
+        assert!(monitor.summary().network.sent_rate.is_some());
+        assert!(monitor.summary().network.received_rate.is_some());
+
+        monitor.stop_network();
+        assert!(!monitor.summary().fresh.system_network);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        // First sample after the pause only sets the baseline.
+        monitor.sampled_at = 3_000_000_000;
+        monitor.sample_network(true, false, 5_000_000_000);
+        assert!(!monitor.summary().fresh.system_network);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        assert_eq!(monitor.summary().network.received_rate, None);
+        assert!(monitor.summary().network.sent > 0);
+        // The next full interval produces rates.
+        monitor.sampled_at = 5_000_000_000;
+        monitor.sample_network(false, false, 7_000_000_000);
+        assert!(monitor.summary().fresh.system_network);
+        assert!(monitor.summary().network.sent_rate.is_some());
+        assert!(monitor.summary().network.received_rate.is_some());
+    }
+
+    #[test]
+    fn network_figures_are_read_only_in_the_network_view() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        let network_view = Needs {
+            network: true,
+            system_network: true,
+            ..Needs::NONE
+        };
+        monitor.refresh(network_view);
+        let available = monitor.network.is_some();
+        let me = monitor.process(pid).unwrap();
+        if available {
+            assert!(me.network_sent.is_some());
+            assert_eq!(me.network_sent_rate, None, "first sample is a baseline");
+        } else {
+            assert_eq!(me.network_sent, None, "fallback shows — per process");
+            assert_eq!(me.network_sent_rate, None);
+        }
+        // The first machine network sample is a baseline too: no rates/gap.
+        assert!(!monitor.summary().fresh.system_network);
+        assert!(monitor.summary().network.sent > 0);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        assert_eq!(monitor.summary().network.received_rate, None);
+
+        monitor.refresh(network_view);
+        assert!(monitor.summary().fresh.system_network);
+        assert!(monitor.summary().network.sent_rate.is_some());
+        assert!(monitor.summary().network.received_rate.is_some());
+        if available {
+            assert!(monitor.process(pid).unwrap().network_sent_rate.is_some());
+        }
+
+        // Leaving the Network view drops the manager and clears its figures.
+        monitor.refresh(Needs {
+            memory: true,
+            ..Needs::NONE
+        });
+        assert!(monitor.network.is_none());
+        assert!(!monitor.network_available());
+        assert_eq!(monitor.process(pid).unwrap().network_sent, None);
+        assert_eq!(monitor.summary().network.sent_rate, None);
+        assert!(!monitor.summary().fresh.system_network);
+    }
+
+    #[test]
     fn first_sample_after_a_pause_only_sets_the_baseline() {
         let mut monitor = Monitor::new();
         monitor.refresh(ALL_NEEDS);
@@ -1785,10 +2815,23 @@ mod tests {
         assert!(me.readable);
         assert_eq!(me.cpu, None, "the first read after the gap is a baseline");
         assert!(me.memory.is_some_and(|memory| memory > 0));
+        // The process may share a group with other processes (for example
+        // when launched from an app with a bundle identifier), so compare the
+        // group's count with its own unreadable members rather than assuming
+        // the group holds only this process.
+        let group = monitor.group(me.group).expect("group exists");
+        let unreadable = group
+            .members
+            .iter()
+            .filter(|&&member| {
+                monitor
+                    .process(member)
+                    .is_some_and(|process| !process.readable)
+            })
+            .count();
         assert_eq!(
-            monitor.group(me.group).unwrap().unreadable,
-            0,
-            "own process is readable"
+            group.unreadable, unreadable,
+            "own process is readable and the group counts only unreadable members"
         );
 
         // The next sample measures a real interval with a sane CPU figure.
@@ -1804,6 +2847,197 @@ mod tests {
             "CPU {cpu}% is not a sane share of {cores} cores"
         );
         assert!(me.memory.is_some_and(|memory| memory > 0));
+    }
+
+    const DISK_NEEDS: Needs = Needs {
+        disk: true,
+        system_disk: true,
+        ..Needs::NONE
+    };
+
+    #[test]
+    fn disk_view_reads_only_disk_figures() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        // A view without usage first, so the first Disk sample is a baseline
+        // for per-process rates.
+        monitor.refresh(Needs {
+            system_memory: true,
+            ..Needs::NONE
+        });
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert!(me.bytes_read.is_some());
+        assert!(me.bytes_written.is_some());
+        assert_eq!(me.read_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.write_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.cpu, None);
+        assert_eq!(me.cpu_time, None);
+        assert_eq!(me.threads, None);
+        assert_eq!(me.memory, None);
+        assert_eq!(me.compressed, None);
+        let summary = *monitor.summary();
+        assert!(summary.disk.bytes_read.is_some());
+        assert!(summary.disk.bytes_written.is_some());
+        assert_eq!(summary.disk.read_rate, None);
+        assert_eq!(summary.disk.write_rate, None);
+        assert!(!summary.fresh.system_disk);
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_bytes_written().is_some());
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next sample measures rates over the interval.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        let summary = *monitor.summary();
+        assert!(summary.disk.read_rate.is_some());
+        assert!(summary.disk.write_rate.is_some());
+        assert!(summary.fresh.system_disk);
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_write_rate().is_some());
+        assert!(group.readable_read_rate().is_some());
+
+        // Other views do not show disk figures and do not read them.
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert_eq!(me.bytes_read, None);
+        assert_eq!(me.bytes_written, None);
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+        assert!(me.memory.is_some() && me.cpu.is_some());
+        assert!(!monitor.summary().fresh.system_disk);
+    }
+
+    #[test]
+    fn switching_from_all_to_disk_takes_a_process_baseline() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert!(me.cpu.is_some() && me.memory.is_some());
+        assert_eq!(me.bytes_read, None);
+        assert_eq!(me.bytes_written, None);
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+
+        // All reads usage for CPU and memory, but not the disk counters;
+        // the first Disk sample over a full interval is still a baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(me.bytes_read.is_some());
+        assert!(me.bytes_written.is_some());
+        assert_eq!(me.read_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.write_rate, None, "baseline sample shows no rate");
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_bytes_written().is_some());
+        assert_eq!(group.readable_read_rate(), None);
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next Disk sample measures rates from the baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+
+        // Back in All the counters stop; returning to Disk is a baseline
+        // again rather than a rate spanning the time All was shown.
+        monitor.refresh(ALL_NEEDS);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+    }
+
+    #[test]
+    fn disk_rates_show_nothing_after_a_pause() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(DISK_NEEDS);
+        assert_eq!(
+            monitor.process(pid).unwrap().write_rate,
+            None,
+            "launching in Disk only sets the baseline"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        assert!(monitor.summary().fresh.system_disk);
+
+        monitor.resume();
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert_eq!(me.read_rate, None, "no average over the pause");
+        assert_eq!(me.write_rate, None, "no average over the pause");
+        assert!(me.bytes_read.is_some() && me.bytes_written.is_some());
+        let summary = *monitor.summary();
+        assert_eq!(summary.disk.read_rate, None);
+        assert_eq!(summary.disk.write_rate, None);
+        assert!(summary.disk.bytes_read.is_some());
+        assert!(summary.disk.bytes_written.is_some());
+        assert!(!summary.fresh.system_disk);
+        let group = monitor.group(me.group).expect("own group");
+        assert_eq!(group.readable_read_rate(), None);
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next sample measures from the baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(monitor.summary().fresh.system_disk);
+    }
+
+    #[test]
+    fn process_disk_rates_follow_written_bytes() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(DISK_NEEDS);
+        monitor.refresh(DISK_NEEDS);
+        let before = monitor
+            .process(pid)
+            .and_then(|process| process.bytes_written)
+            .expect("cumulative written bytes");
+        let path = std::env::temp_dir().join(format!("monirust-test-rate-{}", pid));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&path).expect("temp file");
+            file.write_all(&[0x5a; 1024 * 1024]).expect("write");
+            file.sync_all().expect("sync");
+        }
+        let _ = std::fs::remove_file(&path);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        let after = me.bytes_written.expect("cumulative written bytes");
+        assert!(after > before, "bytes written grow after a file write");
+        let rate = me.write_rate.expect("write rate after an interval");
+        assert!(rate.is_finite() && rate > 0.0, "write rate {rate}");
+        assert_eq!(bytes_per_second(5_000_000, 1_000_000_000), 5_000_000.0);
+        assert_eq!(bytes_per_second(1024, 0), 0.0);
     }
 
     #[test]
@@ -1968,12 +3202,26 @@ mod tests {
                 threads: 0,
                 memory: 0,
                 compressed: 0,
+                bytes_read: 0,
+                bytes_written: 0,
+                read_rate: 0.0,
+                write_rate: 0.0,
+                network_sent: 0,
+                network_received: 0,
+                network_sent_rate: 0.0,
+                network_received_rate: 0.0,
                 unreadable: 0,
                 measured: 0,
                 memory_readable: 0,
                 cpu_time_readable: 0,
                 threads_readable: 0,
                 compressed_readable: 0,
+                bytes_read_readable: 0,
+                bytes_written_readable: 0,
+                read_rate_measured: 0,
+                write_rate_measured: 0,
+                network_readable: 0,
+                network_rate_readable: 0,
                 lowest_pid: 0,
             },
         );
@@ -2010,7 +3258,21 @@ mod tests {
                 started_ns: 0,
                 abandoned: false,
                 compressed: None,
+                bytes_read: None,
+                bytes_written: None,
+                read_rate: None,
+                write_rate: None,
+                network_sent: None,
+                network_received: None,
+                network_sent_rate: None,
+                network_received_rate: None,
+                network_readable: true,
+                network_sent_prev: 0,
+                network_received_prev: 0,
+                network_seen: false,
                 cpu_ns: 0,
+                disk_bytes_read: 0,
+                disk_bytes_written: 0,
                 readable: memory.is_some(),
                 seen: 0,
                 ppid: 0,
@@ -2315,6 +3577,103 @@ mod tests {
                 "{column:?}: {values:?}"
             );
         }
+    }
+
+    #[test]
+    fn disk_columns_sum_visible_members_and_sort() {
+        let mut monitor = fake_monitor();
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        // Hidden Apple members of Terminal (4, 5) have huge disk figures;
+        // visible members (6, 7) add up to 300 written, 100 read, 30.0 used
+        // and 5.0 read per second. Brave Browser (9) has 500, 400, 25.0 and
+        // 6.0. If sorting or sums saw the hidden members, Terminal would sort
+        // above Brave on every column.
+        for (pid, written, read, write_rate, read_rate) in [
+            (4, 10_000, 10_000, 1_000.0, 1_000.0),
+            (5, 10_000, 10_000, 1_000.0, 1_000.0),
+            (6, 100, 40, 10.0, 2.0),
+            (7, 200, 60, 20.0, 3.0),
+            (9, 500, 400, 25.0, 6.0),
+        ] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.bytes_written = Some(written);
+            process.bytes_read = Some(read);
+            process.write_rate = Some(write_rate);
+            process.read_rate = Some(read_rate);
+        }
+        let terminal = monitor
+            .visible_group_figures(2, &Filter::default(), apple)
+            .expect("Terminal stays visible");
+        assert_eq!(terminal.readable_bytes_written(), Some(300));
+        assert_eq!(terminal.readable_bytes_read(), Some(100));
+        assert_eq!(terminal.readable_write_rate(), Some(30.0));
+        assert_eq!(terminal.readable_read_rate(), Some(5.0));
+        let brave = monitor
+            .visible_group_figures(4, &Filter::default(), apple)
+            .expect("Brave Browser stays visible");
+        assert_eq!(brave.readable_bytes_written(), Some(500));
+        assert_eq!(brave.readable_bytes_read(), Some(400));
+        assert_eq!(brave.readable_write_rate(), Some(25.0));
+        assert_eq!(brave.readable_read_rate(), Some(6.0));
+
+        for (column, expected) in [
+            (Column::BytesWritten, ["Brave Browser", "Terminal"]),
+            (Column::BytesRead, ["Brave Browser", "Terminal"]),
+            (Column::WriteRate, ["Terminal", "Brave Browser"]),
+            (Column::ReadRate, ["Brave Browser", "Terminal"]),
+        ] {
+            let mut groups = Vec::new();
+            monitor.visible_groups(
+                Sort {
+                    column,
+                    ascending: false,
+                },
+                &Filter::default(),
+                apple,
+                &mut groups,
+            );
+            let names: Vec<_> = groups
+                .iter()
+                .map(|&id| monitor.group(id).unwrap().name.as_str())
+                .collect();
+            assert_eq!(&names[..2], expected, "{column:?}");
+            let values: Vec<_> = groups
+                .iter()
+                .map(|&id| {
+                    let figures = monitor
+                        .visible_group_figures(id, &Filter::default(), apple)
+                        .unwrap();
+                    match column {
+                        Column::BytesWritten => figures.readable_bytes_written().map(|v| v as f32),
+                        Column::BytesRead => figures.readable_bytes_read().map(|v| v as f32),
+                        Column::WriteRate => figures.readable_write_rate(),
+                        Column::ReadRate => figures.readable_read_rate(),
+                        _ => unreachable!(),
+                    }
+                    .unwrap_or(-1.0)
+                })
+                .collect();
+            assert!(
+                values.windows(2).all(|pair| pair[0] >= pair[1]),
+                "{column:?}: {values:?}"
+            );
+        }
+
+        let mut members = Vec::new();
+        monitor.visible_members_with_hidden(
+            2,
+            Sort {
+                column: Column::WriteRate,
+                ascending: false,
+            },
+            &Filter::default(),
+            apple,
+            &mut members,
+        );
+        assert_eq!(members, [7, 6]);
     }
 
     #[test]
