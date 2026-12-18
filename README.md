@@ -103,7 +103,17 @@ curl -fsSL https://raw.githubusercontent.com/alberba/monirust/main/install.sh | 
 It needs no Rust toolchain. Run it again to update. To install a specific
 version, set `MONIRUST_VERSION`, for example `MONIRUST_VERSION=v0.1.0`.
 
-The app is not signed with a Developer ID. A copy installed with the command
+With [Homebrew](https://brew.sh) instead:
+
+```sh
+brew install --cask alberba/tap/monirust
+```
+
+`brew upgrade` updates it and `brew uninstall monirust` removes it. Writing the
+full name `alberba/tap/monirust` trusts that one cask; Homebrew refuses casks
+from other people's taps until you trust them.
+
+The app is not signed with a Developer ID. A copy installed with either command
 above opens normally, but one downloaded from the Releases page in a browser is
 blocked by Gatekeeper until you allow it in System Settings › Privacy &
 Security.
