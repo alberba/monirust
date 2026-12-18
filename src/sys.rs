@@ -399,7 +399,7 @@ pub fn short_info(pid: pid_t) -> Option<ShortInfo> {
         ppid: info.pbsi_ppid as pid_t,
         uid: info.pbsi_uid,
         name: name.to_string_lossy().into_owned(),
-        start_ns: sysctl_start_ns(pid),
+        start_ns: start_time(pid),
         zombie: info.pbsi_status == libc::SZOMB,
     })
 }
@@ -409,9 +409,10 @@ fn start_ns(sec: u64, usec: u64) -> u64 {
         .saturating_add(usec.saturating_mul(1_000))
 }
 
-/// Start time of `pid` from `KERN_PROC_PID`, readable for every process.
-/// The kernel's `kinfo_proc` begins with `p_starttime`, a `timeval`.
-fn sysctl_start_ns(pid: pid_t) -> Option<u64> {
+/// Wall-clock start time of `pid`, in nanoseconds since the Unix epoch.
+/// Readable for every process, including those owned by another user: the
+/// kernel's `kinfo_proc` begins with `p_starttime`, a `timeval`.
+pub fn start_time(pid: pid_t) -> Option<u64> {
     let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
     let mut buf = [0u8; 1024];
     let mut len = buf.len();
@@ -558,6 +559,14 @@ pub fn responsibility(pid: pid_t) -> Option<pid_t> {
     // SAFETY: takes a pid by value and returns a pid or a negative error.
     let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
     (responsible > 0).then_some(responsible)
+}
+
+/// Wall-clock time now, in nanoseconds since the Unix epoch.
+pub fn now_unix_ns() -> Option<u64> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_nanos()).ok())
 }
 
 /// Whether the process macOS holds responsible for `pid` still exists. A
@@ -1127,6 +1136,21 @@ mod tests {
         assert_eq!(size_of::<PipeFdInfo>(), 184);
         assert_eq!(size_of::<SocketFdInfo>(), 792);
         assert_eq!(size_of::<VnodeFdInfoWithPath>(), 1200);
+    }
+
+    #[test]
+    fn reads_wall_clock_start_time() {
+        let pid = std::process::id() as pid_t;
+        let now = now_unix_ns().expect("wall clock");
+        let started = start_time(pid).expect("own start time");
+        assert!(started <= now, "start time is in the past");
+        assert!(
+            now - started < 60 * 1_000_000_000,
+            "start time is close to now"
+        );
+        // launchd belongs to root, and its start time is public too.
+        let root_started = start_time(1).expect("launchd start time");
+        assert!(root_started <= now);
     }
 
     #[test]

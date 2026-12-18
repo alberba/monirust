@@ -41,12 +41,14 @@ pub enum Target {
     },
 }
 
-/// Whether the quit command applies to the current row. Called on every
-/// menu and toolbar validation, so it allocates nothing.
+/// Whether the quit command applies to the current row and can open its
+/// confirmation sheet now. Called on every menu and toolbar validation, so
+/// it allocates nothing.
 pub fn can_quit(controller: &Controller) -> bool {
-    controller
-        .target_row()
-        .is_some_and(|row| can_quit_row(controller, row))
+    controller.ui().window.attachedSheet().is_none()
+        && controller
+            .target_row()
+            .is_some_and(|row| can_quit_row(controller, row))
 }
 
 /// Whether `row` can be quit by the current user.
@@ -119,6 +121,9 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
 
 /// Asks for confirmation for the selected row in a sheet, then quits.
 pub fn confirm(controller: &Controller) {
+    if controller.ui().window.attachedSheet().is_some() {
+        return;
+    }
     if let Some(row) = controller.target_row() {
         confirm_row(controller, row);
     }

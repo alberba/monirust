@@ -11,7 +11,7 @@ use block2::RcBlock;
 use libc::pid_t;
 use monirust::format::{Cpu, MISSING, Memory};
 use monirust::group::Kind;
-use monirust::monitor::GroupId;
+use monirust::monitor::{Filter, GroupId};
 use monirust::sys::{self, Identity};
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, Message, sel};
@@ -70,7 +70,8 @@ enum Target {
     Process {
         pid: pid_t,
         identity: Identity,
-        start_ns: Option<u64>,
+        /// Wall-clock start time, nanoseconds since the Unix epoch.
+        start_unix_ns: Option<u64>,
     },
     Group {
         id: GroupId,
@@ -337,9 +338,9 @@ pub fn update(controller: &Controller) {
         let decimal = sheet.decimal;
         for (kind, field) in &sheet.live {
             let value = live_value(&state, &sheet.target, *kind, decimal);
-            field.setTextColor(Some(&value_color(&value)));
             if field.stringValue().to_string() != value {
                 field.setStringValue(&NSString::from_str(&value));
+                field.setTextColor(Some(&value_color(&value)));
             }
         }
         let can_quit = quit::can_quit_row(controller, sheet.row);
@@ -370,37 +371,49 @@ fn live_value(
         None => MISSING.to_owned(),
     };
     match target {
-        Target::Process { pid, start_ns, .. } => {
+        Target::Process {
+            pid, start_unix_ns, ..
+        } => {
             let process = state.monitor.process(*pid);
             match field {
                 LiveField::Cpu => format_cpu(process.and_then(|process| process.cpu)),
-                LiveField::CpuTime => sys::usage(*pid).map_or_else(
-                    || MISSING.to_owned(),
-                    |usage| format_cpu_time(usage.cpu_ns, decimal),
-                ),
+                LiveField::CpuTime => process
+                    .and_then(|process| process.cpu_time_ns())
+                    .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
                 LiveField::Memory => format_memory(process.and_then(|process| process.memory)),
                 LiveField::Threads => sys::thread_count(*pid)
                     .map_or_else(|| MISSING.to_owned(), |count| count.to_string()),
-                LiveField::RunningTime => start_ns.map_or_else(
-                    || MISSING.to_owned(),
-                    |start| format_duration(sys::now_ns().saturating_sub(start) / 1_000_000_000),
-                ),
+                LiveField::RunningTime => start_unix_ns
+                    .and_then(|start| {
+                        sys::now_unix_ns()
+                            .map(|now| format_duration(now.saturating_sub(start) / 1_000_000_000))
+                    })
+                    .unwrap_or_else(|| MISSING.to_owned()),
                 _ => MISSING.to_owned(),
             }
         }
         Target::Group { id } => {
             let group = state.monitor.group(*id);
+            let figures =
+                state
+                    .monitor
+                    .visible_group_figures(*id, &Filter::default(), state.hidden);
             match field {
                 LiveField::Processes => group.map_or_else(
                     || MISSING.to_owned(),
-                    |group| group.members.len().to_string(),
+                    |group| {
+                        let visible = figures.map_or(0, |figures| figures.members);
+                        group_processes_text(group.members.len(), visible)
+                    },
                 ),
-                LiveField::GroupCpu => format_cpu(group.and_then(|group| group.readable_cpu())),
+                LiveField::GroupCpu => {
+                    format_cpu(figures.and_then(|figures| figures.readable_cpu()))
+                }
                 LiveField::GroupMemory => {
-                    format_memory(group.and_then(|group| group.readable_memory()))
+                    format_memory(figures.and_then(|figures| figures.readable_memory()))
                 }
                 LiveField::GroupCpuTime => group
-                    .and_then(|group| group.cpu_time_ns(&state.monitor))
+                    .and_then(|group| group.cpu_time_ns(&state.monitor, state.hidden))
                     .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
                 _ => MISSING.to_owned(),
             }
@@ -419,9 +432,8 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let path = process.path.clone();
             let bundle = path.as_deref().and_then(enclosing_bundle);
             let (bundle_id, version) = bundle.map_or((None, None), bundle_info);
-            let usage = sys::usage(pid);
-            let start_ns = usage.as_ref().map(|usage| usage.start_ns);
-            let started = start_ns.map_or_else(|| MISSING.to_owned(), started_text);
+            let start_unix_ns = sys::start_time(pid);
+            let started = start_unix_ns.map_or_else(|| MISSING.to_owned(), started_text);
             let parent = describe_process(controller, parent_pid(pid));
             let responsible_pid = sys::responsibility(pid);
             let responsible = match responsible_pid {
@@ -446,7 +458,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let target = Target::Process {
                 pid,
                 identity,
-                start_ns,
+                start_unix_ns,
             };
             let sections = vec![
                 SectionData {
@@ -610,15 +622,14 @@ fn describe_process(controller: &Controller, pid: Option<pid_t>) -> String {
     }
 }
 
-/// Bundle (`.app`, `.xpc` or `.appex`) containing `path`, if any. `.app`
-/// wins so an app's helpers report the app, not their own nested bundle.
+/// Innermost bundle (`.app`, `.xpc` or `.appex`) containing `path`, if any,
+/// so an app's helpers report their own bundle rather than the host app.
 fn enclosing_bundle(path: &str) -> Option<&str> {
-    for extension in [".app/", ".xpc/", ".appex/"] {
-        if let Some(index) = path.find(extension) {
-            return Some(&path[..index + extension.len() - 1]);
-        }
-    }
-    None
+    [".app/", ".xpc/", ".appex/"]
+        .into_iter()
+        .filter_map(|extension| path.rfind(extension).map(|index| (index, extension)))
+        .max_by_key(|&(index, _)| index)
+        .map(|(index, extension)| &path[..index + extension.len() - 1])
 }
 
 fn bundle_info(path: &str) -> (Option<String>, Option<String>) {
@@ -636,9 +647,8 @@ fn bundle_info(path: &str) -> (Option<String>, Option<String>) {
     (id, version)
 }
 
-fn started_text(start_ns: u64) -> String {
-    let elapsed = sys::now_ns().saturating_sub(start_ns) as f64 / 1_000_000_000.0;
-    let date = NSDate::dateWithTimeIntervalSinceNow(-elapsed);
+fn started_text(start_unix_ns: u64) -> String {
+    let date = NSDate::dateWithTimeIntervalSince1970(start_unix_ns as f64 / 1_000_000_000.0);
     NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
         &date,
         NSDateFormatterStyle::MediumStyle,
@@ -647,8 +657,46 @@ fn started_text(start_ns: u64) -> String {
     .to_string()
 }
 
+/// Group process count as the row reports it, naming members Hide Apple
+/// Apps leaves out of the summed usage.
+fn group_processes_text(members: usize, visible: usize) -> String {
+    let hidden = members.saturating_sub(visible);
+    if hidden > 0 {
+        format!("{visible} ({hidden} hidden by Hide Apple Apps)")
+    } else {
+        visible.to_string()
+    }
+}
+
 fn format_arguments(arguments: &[String]) -> String {
-    arguments.join(" ")
+    arguments
+        .iter()
+        .map(|argument| quote_argument(argument))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Quotes an argument shell-style when it is empty or contains whitespace or
+/// quotes, so it cannot be mistaken for several arguments.
+fn quote_argument(argument: &str) -> String {
+    let needs_quotes = argument.is_empty()
+        || argument
+            .chars()
+            .any(|character| character.is_whitespace() || character == '\'' || character == '"');
+    if !needs_quotes {
+        return argument.to_owned();
+    }
+    let mut quoted = String::with_capacity(argument.len() + 2);
+    quoted.push('\'');
+    for character in argument.chars() {
+        if character == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(character);
+        }
+    }
+    quoted.push('\'');
+    quoted
 }
 
 /// Compact duration such as `3d 4h 5m` or `2m 3s`.
@@ -1028,10 +1076,26 @@ mod tests {
     }
 
     #[test]
-    fn arguments_join_with_spaces() {
+    fn group_processes_name_hidden_members() {
+        assert_eq!(group_processes_text(6, 6), "6");
         assert_eq!(
-            format_arguments(&["/bin/tool".to_owned(), "--flag".to_owned()]),
-            "/bin/tool --flag"
+            group_processes_text(6, 1),
+            "1 (5 hidden by Hide Apple Apps)"
+        );
+    }
+
+    #[test]
+    fn arguments_quote_spaces_and_quotes() {
+        assert_eq!(
+            format_arguments(&[
+                "/bin/tool".to_owned(),
+                "--flag".to_owned(),
+                "/Applications/My App.app".to_owned(),
+                "say \"hi\"".to_owned(),
+                "it's".to_owned(),
+                String::new(),
+            ]),
+            "/bin/tool --flag '/Applications/My App.app' 'say \"hi\"' 'it'\\''s' ''"
         );
     }
 
@@ -1045,7 +1109,13 @@ mod tests {
         );
         assert_eq!(
             enclosing_bundle("/Applications/Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/x"),
-            Some("/Applications/Outer.app")
+            Some("/Applications/Outer.app/Contents/Helpers/Inner.app")
+        );
+        assert_eq!(
+            enclosing_bundle(
+                "/Applications/Outer.app/Contents/XPCServices/Inner.xpc/Contents/MacOS/Inner"
+            ),
+            Some("/Applications/Outer.app/Contents/XPCServices/Inner.xpc")
         );
         assert_eq!(
             enclosing_bundle(

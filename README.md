@@ -257,10 +257,12 @@ arguments, when it started and how long it has run), signature and provenance
 CPU time, memory and threads, updated every sample) and actions: Show in
 Finder, Copy every field as text, and Quit… (which opens the same confirmation
 as the toolbar and menu). On an app row the sheet describes the bundle: path,
-version, signature, number of processes and summed usage. Values are selectable;
-what macOS does not disclose, such as another user's arguments, shows "—". If
-the process or app exits while the sheet is open, it says so and keeps the last
-values readable. Only one sheet is open at a time.
+version, signature, number of processes and summed usage, matching the row's
+visible members and naming any members Hide Apple Apps hides. Values are
+selectable; what macOS does not disclose, such as another user's arguments,
+shows "—". If the process or app exits while the sheet is open, it says so and
+keeps the last values readable. Only one sheet is open at a time: Get Info and
+Quit are disabled while any sheet is attached.
 
 ### Processes left behind by closed apps
 

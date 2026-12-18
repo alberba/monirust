@@ -175,13 +175,13 @@ View › Quit Abandoned Processes…, and a toolbar button that appears only whi
 
 ### Information sheet
 
-A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. Only one sheet is presented at a time: Get Info is disabled while any sheet is attached. A double click on a group's disclosure triangle still expands or collapses it.
+A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. Only one sheet is presented at a time: Get Info and the Quit command are disabled while any sheet is attached. A double click on a group's disclosure triangle still expands or collapses it.
 
 Three sections of selectable label/value rows, plus an action row:
 
 1. **Identity and Origin:** process rows show name, PID, app, parent process, responsible process, user, executable path, arguments, start time and running time; group rows show name and bundle path.
 2. **Signature and Provenance:** who signed the executable (Apple, Developer ID or App Store with name and team, ad hoc, unsigned), bundle identifier and version. Group rows describe their `.app` bundle.
-3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory. Figures are updated on every sample while the sheet is open, in the same format and semantic colours as the table.
+3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory over the members the table shows, naming any members Hide Apple Apps hides. Figures are updated on every sample while the sheet is open, in the same format and semantic colours as the table.
 
 The action row has **Show in Finder**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape); Search the Web sits between Show in Finder and Copy once #19 lands. On the main window the table keeps refreshing behind the sheet; nothing extra is read for processes whose sheet is not open. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
 
