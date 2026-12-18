@@ -4,16 +4,18 @@
 use std::cell::RefCell;
 
 use monirust::history::{
-    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, capacity_for_width, scale_max,
+    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, capacity_for_width, scale_label, scale_max,
 };
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSColor, NSView};
-use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize};
+use objc2_app_kit::{NSBezierPath, NSColor, NSFont, NSTextField, NSView};
+use objc2_foundation::{MainThreadMarker, NSLocale, NSPoint, NSRect, NSSize, NSString};
 
 pub struct Ivars {
     spec: GraphSpec,
     history: RefCell<History>,
+    decimal: char,
+    peak_label: Retained<NSTextField>,
 }
 
 define_class!(
@@ -42,12 +44,29 @@ define_class!(
 impl GraphView {
     pub fn new(frame: NSRect, spec: GraphSpec, mtm: MainThreadMarker) -> Retained<Self> {
         let capacity = capacity_for_width(frame.size.width);
+        let decimal = NSLocale::currentLocale()
+            .decimalSeparator()
+            .to_string()
+            .chars()
+            .next()
+            .unwrap_or('.');
+        let peak_label = NSTextField::labelWithString(&NSString::from_str(""), mtm);
+        peak_label.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        peak_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        peak_label.setHidden(true);
         let this = Self::alloc(mtm).set_ivars(Ivars {
             spec,
             history: RefCell::new(History::with_capacity(capacity)),
+            decimal,
+            peak_label,
         });
         // SAFETY: NSView's designated initializer; the ivars are already set.
-        unsafe { msg_send![super(this), initWithFrame: frame] }
+        let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
+        view.addSubview(&view.ivars().peak_label);
+        view.update_peak_label();
+        view
     }
 
     /// Adds one sample and asks for one redraw, unless the graph is hidden.
@@ -63,12 +82,14 @@ impl GraphView {
             }
             history.push(reading);
         }
+        self.update_peak_label();
         self.request_display();
     }
 
     /// Empties the history; the graph starts blank until the next sample.
     pub fn clear(&self) {
         self.ivars().history.borrow_mut().clear();
+        self.update_peak_label();
         self.request_display();
     }
 
@@ -79,6 +100,7 @@ impl GraphView {
         }
         let capacity = capacity_for_width(self.bounds().size.width);
         self.ivars().history.borrow_mut().set_capacity(capacity);
+        self.update_peak_label();
         self.request_display();
     }
 
@@ -88,10 +110,42 @@ impl GraphView {
             return;
         }
         self.ivars().history.borrow_mut().clear();
+        self.update_peak_label();
         self.setHidden(!active);
         if active {
             self.request_display();
         }
+    }
+
+    /// Shows the formatted top of a [`Scale::PeakOfHistory`] graph in a small
+    /// secondary label at the top-left of the graph; fixed scales have no
+    /// label.
+    fn update_peak_label(&self) {
+        let spec = self.ivars().spec;
+        let label = &self.ivars().peak_label;
+        let text = {
+            let history = self.ivars().history.borrow();
+            scale_label(&spec, &history, self.ivars().decimal)
+        };
+        let Some(text) = text else {
+            label.setHidden(true);
+            return;
+        };
+        label.setHidden(false);
+        if label.stringValue().to_string() != text {
+            label.setStringValue(&NSString::from_str(&text));
+            label.sizeToFit();
+        }
+        self.place_peak_label();
+    }
+
+    fn place_peak_label(&self) {
+        let bounds = self.bounds();
+        let label = &self.ivars().peak_label;
+        let mut frame = label.frame();
+        frame.origin = NSPoint::new(4.0, (bounds.size.height - frame.size.height - 2.0).max(0.0));
+        frame.size.width = frame.size.width.min((bounds.size.width - 8.0).max(0.0));
+        label.setFrame(frame);
     }
 
     /// True while the view is attached to a window that is on screen. AppKit

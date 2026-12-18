@@ -34,13 +34,19 @@ pub enum Scale {
     Fixed(f32),
     /// Values are divided by the peak in the visible history: the highest
     /// sum of the series in [`Mode::Stacked`], or the highest single series
-    /// in [`Mode::Overlaid`]. Samples with a gap are ignored.
-    PeakOfHistory,
+    /// in [`Mode::Overlaid`]. Samples with a gap are ignored. The scale's
+    /// top is never lower than `floor`, so a few hundred bytes per second at
+    /// idle do not fill the whole height.
+    PeakOfHistory { floor: f32 },
 }
+
+/// Formats a raw value at the top of a graph's scale in the graph's units,
+/// with `decimal` as the decimal separator (for example `1.2 MB/s`).
+pub type UnitFormatter = fn(f32, char) -> String;
 
 /// What a graph draws: how many series, how they combine, their colours and
 /// how their values map to the height.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy)]
 pub struct GraphSpec {
     /// How the series combine.
     pub mode: Mode,
@@ -53,6 +59,9 @@ pub struct GraphSpec {
     pub per_sample_ink: bool,
     /// How raw values map to the height of the graph.
     pub scale: Scale,
+    /// Formats the value at the top of the scale in the graph's units; used
+    /// by the peak label of a [`Scale::PeakOfHistory`] graph.
+    pub unit: UnitFormatter,
 }
 
 /// One sample: each series as a raw value in the same units as the graph's
@@ -104,7 +113,12 @@ pub fn scale_max(scale: Scale, mode: Mode, series: usize, history: &History) -> 
                 0.0
             }
         }
-        Scale::PeakOfHistory => {
+        Scale::PeakOfHistory { floor } => {
+            let floor = if floor.is_finite() && floor > 0.0 {
+                floor
+            } else {
+                0.0
+            };
             let series = series.min(MAX_SERIES);
             let mut peak = 0.0_f32;
             for sample in history.iter() {
@@ -131,7 +145,22 @@ pub fn scale_max(scale: Scale, mode: Mode, series: usize, history: &History) -> 
                     peak = value;
                 }
             }
-            peak
+            peak.max(floor)
+        }
+    }
+}
+
+/// Text for the label at the top of a graph drawn from `spec` over
+/// `history`, with `decimal` as the decimal separator. Fixed scales show no
+/// label; [`Scale::PeakOfHistory`] formats the scale top with the graph's
+/// [`UnitFormatter`].
+pub fn scale_label(spec: &GraphSpec, history: &History, decimal: char) -> Option<String> {
+    match spec.scale {
+        Scale::Fixed(_) => None,
+        Scale::PeakOfHistory { .. } => {
+            let series = spec.series.min(MAX_SERIES).min(spec.inks.len());
+            let top = scale_max(spec.scale, spec.mode, series, history);
+            Some((spec.unit)(top, decimal))
         }
     }
 }
@@ -277,30 +306,146 @@ mod tests {
         history.push(Reading::new(&[10.0, 5.0], 0));
         // Stacked uses the sum of the series and ignores gap samples.
         assert_eq!(
-            scale_max(Scale::PeakOfHistory, Mode::Stacked, 2, &history),
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
             50.0
         );
         // Overlaid uses the largest single series.
         assert_eq!(
-            scale_max(Scale::PeakOfHistory, Mode::Overlaid, 2, &history),
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Overlaid,
+                2,
+                &history
+            ),
             30.0
         );
         // Only the samples that fit count: the peak drops when it scrolls out.
         history.push(Reading::new(&[15.0, 15.0], 0));
         assert_eq!(
-            scale_max(Scale::PeakOfHistory, Mode::Stacked, 2, &history),
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
             30.0
         );
         assert_eq!(
-            scale_max(Scale::PeakOfHistory, Mode::Overlaid, 2, &history),
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Overlaid,
+                2,
+                &history
+            ),
             15.0
         );
         // Non-finite values are ignored.
         let mut odd = History::with_capacity(1);
         odd.push(Reading::new(&[f32::NAN, 12.0], 0));
         assert_eq!(
-            scale_max(Scale::PeakOfHistory, Mode::Overlaid, 2, &odd),
+            scale_max(Scale::PeakOfHistory { floor: 0.0 }, Mode::Overlaid, 2, &odd),
             12.0
+        );
+    }
+
+    #[test]
+    fn peak_of_history_keeps_a_minimum_floor() {
+        let mut history = History::with_capacity(3);
+        // Idle rates stay tiny: the floor is the top of the scale.
+        history.push(Reading::new(&[0.2, 0.3], 0));
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 10.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
+            10.0
+        );
+        // Once the visible peak rises above the floor, the peak is the top.
+        history.push(Reading::new(&[12.0, 8.0], 0));
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 10.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
+            20.0
+        );
+        // An empty history uses the floor when it is valid.
+        let empty = History::with_capacity(0);
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 25.0 },
+                Mode::Stacked,
+                1,
+                &empty
+            ),
+            25.0
+        );
+        // Invalid floors are ignored, as are invalid fixed maxima.
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: -5.0 },
+                Mode::Stacked,
+                1,
+                &empty
+            ),
+            0.0
+        );
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: f32::NAN },
+                Mode::Stacked,
+                1,
+                &empty
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn scale_label_is_only_shown_for_peak_scales() {
+        let fixed = GraphSpec {
+            mode: Mode::Stacked,
+            series: 2,
+            inks: &[Ink::Blue, Ink::Red],
+            per_sample_ink: false,
+            scale: Scale::Fixed(100.0),
+            unit: crate::format::percent,
+        };
+        let history = History::with_capacity(2);
+        assert_eq!(scale_label(&fixed, &history, ','), None);
+
+        let peak = GraphSpec {
+            mode: Mode::Overlaid,
+            series: 1,
+            inks: &[Ink::Green],
+            per_sample_ink: false,
+            scale: Scale::PeakOfHistory { floor: 1024.0 },
+            unit: crate::format::rate,
+        };
+        assert_eq!(
+            scale_label(&peak, &history, ','),
+            Some("1,0 KB/s".to_owned())
+        );
+        let mut history = History::with_capacity(2);
+        history.push(Reading::new(&[1_258_291.2], 0)); // 1.2 MB/s
+        assert_eq!(
+            scale_label(&peak, &history, '.'),
+            Some("1.2 MB/s".to_owned())
+        );
+        let mut history = History::with_capacity(2);
+        history.push(Reading::new(&[512.0], 0));
+        assert_eq!(
+            scale_label(&peak, &history, '.'),
+            Some("1.0 KB/s".to_owned())
         );
     }
 

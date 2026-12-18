@@ -113,6 +113,41 @@ pub fn cpu(percent: f32) -> String {
     out
 }
 
+/// Formats a graph scale's percentage top, e.g. `100.0 %`, with `decimal`
+/// as the decimal separator.
+pub fn percent(value: f32, decimal: char) -> String {
+    let mut out = String::new();
+    Cpu::new(value).write(&mut out, decimal);
+    out.push_str(" %");
+    out
+}
+
+/// Formats a byte rate as the largest binary unit: `512 B/s`, `1.0 KB/s`,
+/// `1.2 MB/s`, `1.50 GB/s`, with `decimal` as the decimal separator.
+pub fn rate(value: f32, decimal: char) -> String {
+    if !value.is_finite() || value <= 0.0 {
+        return "0 B/s".to_owned();
+    }
+    let bytes = f64::from(value);
+    let mut out = String::new();
+    if bytes < KB {
+        let _ = write!(out, "{} B/s", bytes.round() as u64);
+    } else if bytes < MB {
+        let tenths = (bytes / KB * 10.0).round() as u64;
+        write_fixed(&mut out, tenths / 10, tenths % 10, 1, decimal);
+        out.push_str(" KB/s");
+    } else if bytes < GB {
+        let tenths = (bytes / MB * 10.0).round() as u64;
+        write_fixed(&mut out, tenths / 10, tenths % 10, 1, decimal);
+        out.push_str(" MB/s");
+    } else {
+        let hundredths = (bytes / GB * 100.0).round() as u64;
+        write_fixed(&mut out, hundredths / 100, hundredths % 100, 2, decimal);
+        out.push_str(" GB/s");
+    }
+    out
+}
+
 /// A process lifetime as the largest whole unit: `45 s`, `3 min`, `23 h`,
 /// `2 d`.
 pub fn age(seconds: u64) -> String {
@@ -177,6 +212,25 @@ mod tests {
         out.clear();
         Memory::new(2 * 1024 * 1024 * 1024).write(&mut out, ',');
         assert_eq!(out, "2,00 GB");
+    }
+
+    #[test]
+    fn rates_use_the_largest_binary_unit_and_separator() {
+        assert_eq!(rate(0.0, '.'), "0 B/s");
+        assert_eq!(rate(-10.0, '.'), "0 B/s");
+        assert_eq!(rate(f32::NAN, '.'), "0 B/s");
+        assert_eq!(rate(512.4, '.'), "512 B/s");
+        assert_eq!(rate(1024.0, '.'), "1.0 KB/s");
+        assert_eq!(rate(1024.0, ','), "1,0 KB/s");
+        assert_eq!(rate(1.2 * 1024.0 * 1024.0, '.'), "1.2 MB/s");
+        assert_eq!(rate(1.5 * 1024.0 * 1024.0 * 1024.0, '.'), "1.50 GB/s");
+    }
+
+    #[test]
+    fn percent_formats_a_graph_scale_top() {
+        assert_eq!(percent(100.0, '.'), "100.0 %");
+        assert_eq!(percent(100.0, ','), "100,0 %");
+        assert_eq!(percent(0.0, '.'), "0.0 %");
     }
 
     #[test]

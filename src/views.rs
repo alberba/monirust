@@ -193,6 +193,7 @@ impl GraphKind {
                 inks: &[Ink::Blue, Ink::Red],
                 per_sample_ink: false,
                 scale: Scale::Fixed(100.0),
+                unit: crate::format::percent,
             },
             GraphKind::Memory => GraphSpec {
                 mode: Mode::Overlaid,
@@ -200,17 +201,31 @@ impl GraphKind {
                 inks: &[Ink::Green, Ink::Orange, Ink::Red],
                 per_sample_ink: true,
                 scale: Scale::Fixed(100.0),
+                unit: crate::format::percent,
             },
         }
     }
 
     /// One sample of this graph from the current whole-machine summary, as
-    /// raw values in the units of the graph's scale.
+    /// raw values in the units of the graph's scale. A source without a
+    /// fresh reading (for example the first CPU sample after a pause or
+    /// view switch, or a missed tick) becomes [`Reading::no_value`], which
+    /// keeps the graph's columns aligned with the other graphs.
     pub fn reading(self, summary: &Summary) -> Reading {
+        let fresh = summary.fresh.includes(self.needs());
         match self {
-            GraphKind::Cpu => Reading::new(&[summary.cpu_user, summary.cpu_system], 0),
+            GraphKind::Cpu => {
+                if fresh {
+                    Reading::new(&[summary.cpu_user, summary.cpu_system], 0)
+                } else {
+                    Reading::no_value(0)
+                }
+            }
             GraphKind::Memory => {
                 let ink = summary.pressure.index();
+                if !fresh {
+                    return Reading::no_value(ink);
+                }
                 match summary.pressure_free_percent {
                     // Pressure used: (100 - free percent), a share of 100 on
                     // the graph's Fixed(100) scale.
@@ -454,6 +469,11 @@ mod tests {
 
     #[test]
     fn graph_readings_come_from_the_summary() {
+        let fresh = Needs {
+            system_cpu: true,
+            system_memory: true,
+            ..Needs::NONE
+        };
         let summary = Summary {
             cpu_user: 25.0,
             cpu_system: 10.0,
@@ -466,6 +486,7 @@ mod tests {
             },
             pressure: crate::sys::MemoryPressure::Warning,
             pressure_free_percent: Some(30.0),
+            fresh,
             threads: None,
         };
         let cpu = GraphKind::Cpu.reading(&summary);
@@ -486,6 +507,76 @@ mod tests {
         let missing = GraphKind::Memory.reading(&critical);
         assert!(missing.gap, "an unavailable sysctl is a gap, not zero");
         assert_eq!(missing.ink, 0);
+
+        // A source without a fresh reading becomes a gap, never a stale or
+        // zero point. The other graph in the same view still has its value.
+        let stale_cpu = Summary {
+            fresh: Needs {
+                system_memory: true,
+                ..Needs::NONE
+            },
+            ..summary
+        };
+        assert!(GraphKind::Cpu.reading(&stale_cpu).gap);
+        assert!(!GraphKind::Memory.reading(&stale_cpu).gap);
+        let stale_memory = Summary {
+            fresh: Needs {
+                system_cpu: true,
+                ..Needs::NONE
+            },
+            ..summary
+        };
+        assert!(!GraphKind::Cpu.reading(&stale_memory).gap);
+        assert!(GraphKind::Memory.reading(&stale_memory).gap);
+    }
+
+    #[test]
+    fn a_missed_cpu_tick_appends_a_gap_and_keeps_all_graphs_aligned() {
+        let mut histories: Vec<(GraphKind, crate::history::History)> = ALL
+            .graphs
+            .iter()
+            .map(|&kind| (kind, crate::history::History::with_capacity(3)))
+            .collect();
+        let fresh_both = Needs {
+            system_cpu: true,
+            system_memory: true,
+            ..Needs::NONE
+        };
+        let base = Summary {
+            cpu_user: 20.0,
+            cpu_system: 5.0,
+            cpu_idle: 75.0,
+            memory: MemoryStats::default(),
+            pressure: crate::sys::MemoryPressure::Normal,
+            pressure_free_percent: Some(60.0),
+            fresh: fresh_both,
+            threads: None,
+        };
+        let missed_cpu = Summary {
+            fresh: Needs {
+                system_memory: true,
+                ..Needs::NONE
+            },
+            ..base
+        };
+        for summary in [base, missed_cpu, base] {
+            for (kind, history) in &mut histories {
+                history.push(kind.reading(&summary));
+            }
+        }
+        assert_eq!(histories.len(), 2);
+        for (_, history) in &histories {
+            assert_eq!(history.len(), 3, "every timer tick adds a slot");
+        }
+        let cpu: Vec<_> = histories[0].1.iter().collect();
+        assert!(!cpu[0].gap);
+        assert!(cpu[1].gap, "the missed CPU tick is a gap in place");
+        assert!(!cpu[2].gap);
+        let memory: Vec<_> = histories[1].1.iter().collect();
+        assert!(memory.iter().all(|sample| !sample.gap));
+        // Columns line up: sample index 1 is the gap for CPU and the value
+        // for memory.
+        assert_eq!(memory[1].values[0], 40.0);
     }
 
     #[test]
@@ -547,6 +638,7 @@ mod tests {
             },
             pressure: crate::sys::MemoryPressure::Normal,
             pressure_free_percent: Some(50.0),
+            fresh: Needs::NONE,
             threads: Some(4110),
         };
         let counts = Counts {

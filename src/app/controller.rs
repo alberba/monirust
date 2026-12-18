@@ -1604,14 +1604,10 @@ impl Controller {
             state.summary_labels[index].clone_from(labels);
         }
         // One point per timer sample for each graph of the current view.
-        // The first CPU sample after a pause or another view only sets the
-        // baseline and keeps the previous shares, so it is not a point.
+        // Each graph decides whether its own source is fresh; a stale source
+        // is pushed as a gap so the graphs stay column-aligned.
         if record_history {
-            let cpu_fresh = state.monitor.cpu_shares_fresh();
             for (kind, graph) in &bar.graphs {
-                if kind.needs().system_cpu && !cpu_fresh {
-                    continue;
-                }
                 graph.push(kind.reading(&summary));
             }
         }

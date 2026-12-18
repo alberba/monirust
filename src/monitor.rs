@@ -163,6 +163,11 @@ pub struct Summary {
     /// Percent of memory the system reports as free, from
     /// `kern.memorystatus_level`; `None` when unavailable.
     pub pressure_free_percent: Option<f32>,
+    /// Which of the figures in this sample are fresh: interval figures
+    /// measured over a full interval since the previous sample (not only a
+    /// baseline or rates kept from before), and instantaneous figures read
+    /// in this sample. Graphs check this per source before recording a point.
+    pub fresh: Needs,
     /// Threads running on the whole machine, when the view shows them.
     pub threads: Option<u64>,
 }
@@ -216,6 +221,18 @@ impl Needs {
     /// Whether any per-process figure comes from `proc_pid_rusage`.
     pub fn reads_usage(self) -> bool {
         self.cpu || self.cpu_time || self.memory
+    }
+
+    /// Whether every figure set in `required` is also set in `self`.
+    pub const fn includes(self, required: Self) -> bool {
+        (!required.cpu || self.cpu)
+            && (!required.cpu_time || self.cpu_time)
+            && (!required.threads || self.threads)
+            && (!required.memory || self.memory)
+            && (!required.compressed || self.compressed)
+            && (!required.system_cpu || self.system_cpu)
+            && (!required.system_memory || self.system_memory)
+            && (!required.system_threads || self.system_threads)
     }
 }
 
@@ -387,9 +404,6 @@ pub struct Monitor {
     /// Whether the previous sample read per-process usage, so the first one
     /// after a gap can set a baseline instead of measuring over the gap.
     reads_usage_last: bool,
-    /// Whether the last sample computed fresh machine CPU shares rather than
-    /// only setting the baseline.
-    cpu_fresh: bool,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -490,6 +504,7 @@ impl Monitor {
         let groups = &self.groups;
         self.by_key.retain(|_, id| groups.contains_key(id));
         self.add_up();
+        self.summary.fresh = Needs::NONE;
         self.sample_system(baseline, needs, keep_rates);
         self.sampled_at = now;
         self.retain_signatures();
@@ -853,7 +868,7 @@ impl Monitor {
     }
 
     fn sample_system(&mut self, baseline: bool, needs: Needs, keep_rates: bool) {
-        self.cpu_fresh = false;
+        self.summary.fresh.system_cpu = false;
         if needs.system_cpu {
             if let Some(ticks) = sys::cpu_ticks() {
                 if keep_rates && self.cpu_ticks.is_some() {
@@ -882,7 +897,7 @@ impl Monitor {
                             self.summary.cpu_user = user as f32 / total * 100.0;
                             self.summary.cpu_system = system as f32 / total * 100.0;
                             self.summary.cpu_idle = idle as f32 / total * 100.0;
-                            self.cpu_fresh = true;
+                            self.summary.fresh.system_cpu = true;
                         }
                         self.cpu_ticks = Some(ticks);
                     }
@@ -908,6 +923,7 @@ impl Monitor {
         }
         self.summary.pressure = sys::memory_pressure();
         self.summary.pressure_free_percent = sys::memory_pressure_free_percent();
+        self.summary.fresh.system_memory = true;
     }
 
     /// Abandoned processes visible under the hide options.
@@ -1001,7 +1017,7 @@ impl Monitor {
     /// [`refresh`]: Monitor::refresh
     /// [`resume`]: Monitor::resume
     pub fn cpu_shares_fresh(&self) -> bool {
-        self.cpu_fresh
+        self.summary.fresh.system_cpu
     }
 
     pub fn process_count(&self) -> usize {
@@ -1724,6 +1740,7 @@ mod tests {
     fn first_sample_after_a_pause_only_sets_the_baseline() {
         let mut monitor = Monitor::new();
         monitor.refresh(ALL_NEEDS);
+        assert!(monitor.summary().fresh.system_cpu && monitor.summary().fresh.system_memory);
         let pid = std::process::id() as pid_t;
         let group = monitor.process(pid).unwrap().group;
 
@@ -1736,6 +1753,10 @@ mod tests {
             !monitor.cpu_shares_fresh(),
             "machine shares kept from before the pause are not fresh"
         );
+        assert!(
+            monitor.summary().fresh.system_memory,
+            "memory is read fresh even when CPU is only a baseline"
+        );
         assert_eq!(monitor.group(group).unwrap().readable_cpu(), None);
         assert!(
             monitor.groups.values().all(|g| g.readable_cpu().is_none()),
@@ -1743,7 +1764,9 @@ mod tests {
         );
 
         // The next sample measures from the baseline.
+        monitor.cpu_ticks = Some(CpuTicks::default());
         monitor.refresh(ALL_NEEDS);
+        assert!(monitor.summary().fresh.system_cpu);
         assert!(monitor.process(pid).unwrap().cpu.is_some());
         assert!(monitor.group(group).unwrap().readable_cpu().is_some());
     }
@@ -1818,11 +1841,18 @@ mod tests {
             ),
             shares
         );
+        assert!(
+            !monitor.summary().fresh.system_cpu,
+            "kept shares are not a fresh CPU interval"
+        );
+        assert!(monitor.summary().fresh.system_memory);
 
         // The next normal sample measures a fresh interval from the kept
         // counters, with a fresh CPU figure and machine shares.
         std::thread::sleep(std::time::Duration::from_millis(50));
+        monitor.cpu_ticks = Some(CpuTicks::default());
         monitor.refresh(ALL_NEEDS);
+        assert!(monitor.summary().fresh.system_cpu);
         assert!(monitor.process(pid).unwrap().cpu.is_some());
         let total =
             monitor.summary().cpu_user + monitor.summary().cpu_system + monitor.summary().cpu_idle;
@@ -1849,6 +1879,8 @@ mod tests {
         };
         monitor.refresh(memory_view);
         assert!(!monitor.cpu_shares_fresh());
+        assert!(monitor.summary().fresh.system_memory);
+        assert!(!monitor.summary().fresh.system_cpu);
 
         // Back to CPU: the first sample is a baseline, so the old shares
         // stay instead of averaging the time in between.
