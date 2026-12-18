@@ -68,7 +68,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 - **The whole machine at a glance.** Each view has its own bottom panel: CPU
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
-  Memory.
+  Memory. Beside the figures, a history graph scrolls one point per sample:
+  CPU load with system and user stacked, and memory pressure coloured green,
+  yellow or red by the system's pressure level.
 
 ## Views
 
@@ -79,9 +81,9 @@ the toolbar's overflow menu when the window is too narrow:
 
 | View | Columns | Bottom panel |
 | --- | --- | --- |
-| **All** | Name, % CPU, Memory, Processes, PID | System, User, Idle; Physical Memory, Memory Used, Cached Files, Swap Used; Processes, Apps |
-| **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes |
-| **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used |
+| **All** | Name, % CPU, Memory, Processes, PID | System, User, Idle; Physical Memory, Memory Used, Cached Files, Swap Used; Processes, Apps; CPU load and memory pressure graphs |
+| **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes; CPU load graph |
+| **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure graph |
 
 Group rows still sum their processes. Each view remembers its own sort, column
 widths and order, and the selected view is remembered between launches.
@@ -89,6 +91,12 @@ Switching views keeps the selection, expanded groups, scroll position and
 search. The All view is today's window, and reads no figures a view does not
 show. Swap is a whole-machine figure; Compressed Memory is per process for
 your own processes and shows "—" for processes macOS does not disclose it for.
+
+The history graphs keep one 2-second point per point of graph width, newest at
+the right, and start empty when the window becomes visible again after being
+hidden. All shows both graphs when there is room, or only the CPU graph when
+the window is too narrow for both; no graph is drawn while the window is
+hidden, minimised or covered.
 
 ## Light by design
 
