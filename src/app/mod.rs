@@ -2,6 +2,7 @@
 
 mod cells;
 mod controller;
+mod graph;
 mod ignored;
 mod menu;
 mod prefs;

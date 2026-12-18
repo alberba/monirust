@@ -1,0 +1,518 @@
+//! History graphs: a fixed-size ring buffer of samples and the data that
+//! describes how to draw them.
+//!
+//! The window draws these samples with AppKit (`src/app/graph.rs`); this
+//! module holds the UI-free part so tests cover the buffer and so other views
+//! (Disk, Network, Energy) can describe their own series.
+
+/// Largest number of series a graph sample carries.
+pub const MAX_SERIES: usize = 4;
+
+/// How a graph combines its series vertically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Series are stacked bottom to top; the top of the last one is their sum.
+    Stacked,
+    /// Every series starts at the baseline and draws over the others.
+    Overlaid,
+}
+
+/// Semantic system colour used by a graph, resolved by the window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ink {
+    Blue,
+    Red,
+    Green,
+    Yellow,
+    Orange,
+}
+
+/// How a graph maps raw values to its height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Scale {
+    /// Values are divided by this fixed maximum, which fills the height.
+    Fixed(f32),
+    /// Values are divided by the peak in the visible history: the highest
+    /// sum of the series in [`Mode::Stacked`], or the highest single series
+    /// in [`Mode::Overlaid`]. Samples with a gap are ignored. The scale's
+    /// top is never lower than `floor`, so a few hundred bytes per second at
+    /// idle do not fill the whole height.
+    PeakOfHistory { floor: f32 },
+}
+
+/// Formats a raw value at the top of a graph's scale in the graph's units,
+/// with `decimal` as the decimal separator (for example `1.2 MB/s`).
+pub type UnitFormatter = fn(f32, char) -> String;
+
+/// What a graph draws: how many series, how they combine, their colours and
+/// how their values map to the height.
+#[derive(Debug, Clone, Copy)]
+pub struct GraphSpec {
+    /// How the series combine.
+    pub mode: Mode,
+    /// Number of values used in each [`Reading`].
+    pub series: usize,
+    /// Fixed colour per series, or one palette indexed by [`Reading::ink`]
+    /// when `per_sample_ink` is set.
+    pub inks: &'static [Ink],
+    /// Whether each sample picks its own colour from `inks`.
+    pub per_sample_ink: bool,
+    /// How raw values map to the height of the graph.
+    pub scale: Scale,
+    /// Formats the value at the top of the scale in the graph's units; used
+    /// by the peak label of a [`Scale::PeakOfHistory`] graph.
+    pub unit: UnitFormatter,
+}
+
+/// One sample: each series as a raw value in the same units as the graph's
+/// [`Scale`], the palette index when the graph is coloured sample by sample,
+/// and whether the sample has no value.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Reading {
+    pub values: [f32; MAX_SERIES],
+    pub ink: u8,
+    /// True for a sample with no value (for example the first sample after a
+    /// pause): it keeps its place on the time axis, but the graph leaves its
+    /// column blank and it does not affect auto-scaling.
+    pub gap: bool,
+}
+
+impl Reading {
+    /// Builds a reading from the leading raw values; remaining series stay
+    /// zero.
+    pub fn new(values: &[f32], ink: u8) -> Self {
+        let mut reading = Reading {
+            ink,
+            ..Reading::default()
+        };
+        for (slot, value) in reading.values.iter_mut().zip(values) {
+            *slot = *value;
+        }
+        reading
+    }
+
+    /// Builds a sample with no value, drawn as a gap.
+    pub fn no_value(ink: u8) -> Self {
+        Reading {
+            ink,
+            gap: true,
+            ..Reading::default()
+        }
+    }
+}
+
+/// Highest value the vertical axis shows for a graph with `scale`, `mode` and
+/// `series` over the visible `history`. Returns `0.0` when there is nothing
+/// to scale.
+pub fn scale_max(scale: Scale, mode: Mode, series: usize, history: &History) -> f32 {
+    match scale {
+        Scale::Fixed(max) => {
+            if max.is_finite() && max > 0.0 {
+                max
+            } else {
+                0.0
+            }
+        }
+        Scale::PeakOfHistory { floor } => {
+            let floor = if floor.is_finite() && floor > 0.0 {
+                floor
+            } else {
+                0.0
+            };
+            let series = series.min(MAX_SERIES);
+            let mut peak = 0.0_f32;
+            for sample in history.iter() {
+                if sample.gap {
+                    continue;
+                }
+                let value = match mode {
+                    Mode::Stacked => sample
+                        .values
+                        .iter()
+                        .take(series)
+                        .copied()
+                        .filter(|value| value.is_finite() && *value > 0.0)
+                        .sum::<f32>(),
+                    Mode::Overlaid => sample
+                        .values
+                        .iter()
+                        .take(series)
+                        .copied()
+                        .filter(|value| value.is_finite())
+                        .fold(0.0_f32, f32::max),
+                };
+                if value.is_finite() && value > peak {
+                    peak = value;
+                }
+            }
+            peak.max(floor)
+        }
+    }
+}
+
+/// Text for the label at the top of a graph drawn from `spec` over
+/// `history`, with `decimal` as the decimal separator. Fixed scales show no
+/// label; [`Scale::PeakOfHistory`] formats the scale top with the graph's
+/// [`UnitFormatter`].
+pub fn scale_label(spec: &GraphSpec, history: &History, decimal: char) -> Option<String> {
+    match spec.scale {
+        Scale::Fixed(_) => None,
+        Scale::PeakOfHistory { .. } => {
+            let series = spec.series.min(MAX_SERIES).min(spec.inks.len());
+            let top = scale_max(spec.scale, spec.mode, series, history);
+            Some((spec.unit)(top, decimal))
+        }
+    }
+}
+
+/// Number of 1-point samples that fit across a graph `width` points wide.
+pub fn capacity_for_width(width: f64) -> usize {
+    if !width.is_finite() || width < 1.0 {
+        return 0;
+    }
+    width.floor() as usize
+}
+
+/// A fixed-capacity ring buffer of samples, oldest first when iterated.
+#[derive(Debug, Clone, Default)]
+pub struct History {
+    samples: Vec<Reading>,
+    next: usize,
+    len: usize,
+}
+
+impl History {
+    pub fn with_capacity(capacity: usize) -> Self {
+        History {
+            samples: vec![Reading::default(); capacity],
+            next: 0,
+            len: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.samples.len()
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn clear(&mut self) {
+        self.next = 0;
+        self.len = 0;
+    }
+
+    /// Changes how many samples fit, keeping the newest ones in order.
+    pub fn set_capacity(&mut self, capacity: usize) {
+        let old_capacity = self.samples.len();
+        if capacity == old_capacity {
+            return;
+        }
+        let keep = self.len.min(capacity);
+        let mut samples = vec![Reading::default(); capacity];
+        if old_capacity > 0 && keep > 0 {
+            let oldest = (self.next + old_capacity - self.len) % old_capacity;
+            let skip = self.len - keep;
+            for (offset, slot) in samples.iter_mut().take(keep).enumerate() {
+                *slot = self.samples[(oldest + skip + offset) % old_capacity];
+            }
+        }
+        self.next = if capacity == 0 { 0 } else { keep % capacity };
+        self.len = keep;
+        self.samples = samples;
+    }
+
+    /// Adds `sample` as the newest one, dropping the oldest if full.
+    pub fn push(&mut self, sample: Reading) {
+        let capacity = self.samples.len();
+        if capacity == 0 {
+            return;
+        }
+        self.samples[self.next] = sample;
+        self.next = (self.next + 1) % capacity;
+        if self.len < capacity {
+            self.len += 1;
+        }
+    }
+
+    /// The sample `index` places from the oldest, if it exists.
+    pub fn get(&self, index: usize) -> Option<Reading> {
+        if index >= self.len || self.samples.is_empty() {
+            return None;
+        }
+        let capacity = self.samples.len();
+        let oldest = (self.next + capacity - self.len) % capacity;
+        Some(self.samples[(oldest + index) % capacity])
+    }
+
+    /// Samples from oldest to newest.
+    pub fn iter(&self) -> impl Iterator<Item = Reading> + '_ {
+        (0..self.len).filter_map(|index| self.get(index))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(value: f32) -> Reading {
+        Reading::new(&[value], 0)
+    }
+
+    fn values(history: &History) -> Vec<f32> {
+        history.iter().map(|reading| reading.values[0]).collect()
+    }
+
+    #[test]
+    fn reading_fills_the_leading_series() {
+        let reading = Reading::new(&[0.25, 0.5, 0.75], 2);
+        assert_eq!(&reading.values[..3], &[0.25, 0.5, 0.75]);
+        assert_eq!(reading.values[3], 0.0);
+        assert_eq!(reading.ink, 2);
+        assert!(!reading.gap);
+        let gap = Reading::no_value(1);
+        assert!(gap.gap);
+        assert_eq!(gap.ink, 1);
+        assert_eq!(gap.values, [0.0; MAX_SERIES]);
+    }
+
+    #[test]
+    fn fixed_scale_uses_its_maximum() {
+        let history = History::with_capacity(2);
+        assert_eq!(
+            scale_max(Scale::Fixed(100.0), Mode::Stacked, 2, &history),
+            100.0
+        );
+        assert_eq!(
+            scale_max(Scale::Fixed(-5.0), Mode::Stacked, 2, &history),
+            0.0
+        );
+        assert_eq!(
+            scale_max(Scale::Fixed(f32::NAN), Mode::Stacked, 2, &history),
+            0.0
+        );
+    }
+
+    #[test]
+    fn peak_of_history_scales_to_the_visible_samples_only() {
+        let mut history = History::with_capacity(3);
+        history.push(Reading::new(&[20.0, 30.0], 0));
+        history.push(Reading::no_value(0));
+        history.push(Reading::new(&[10.0, 5.0], 0));
+        // Stacked uses the sum of the series and ignores gap samples.
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
+            50.0
+        );
+        // Overlaid uses the largest single series.
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Overlaid,
+                2,
+                &history
+            ),
+            30.0
+        );
+        // Only the samples that fit count: the peak drops when it scrolls out.
+        history.push(Reading::new(&[15.0, 15.0], 0));
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
+            30.0
+        );
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 0.0 },
+                Mode::Overlaid,
+                2,
+                &history
+            ),
+            15.0
+        );
+        // Non-finite values are ignored.
+        let mut odd = History::with_capacity(1);
+        odd.push(Reading::new(&[f32::NAN, 12.0], 0));
+        assert_eq!(
+            scale_max(Scale::PeakOfHistory { floor: 0.0 }, Mode::Overlaid, 2, &odd),
+            12.0
+        );
+    }
+
+    #[test]
+    fn peak_of_history_keeps_a_minimum_floor() {
+        let mut history = History::with_capacity(3);
+        // Idle rates stay tiny: the floor is the top of the scale.
+        history.push(Reading::new(&[0.2, 0.3], 0));
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 10.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
+            10.0
+        );
+        // Once the visible peak rises above the floor, the peak is the top.
+        history.push(Reading::new(&[12.0, 8.0], 0));
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 10.0 },
+                Mode::Stacked,
+                2,
+                &history
+            ),
+            20.0
+        );
+        // An empty history uses the floor when it is valid.
+        let empty = History::with_capacity(0);
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: 25.0 },
+                Mode::Stacked,
+                1,
+                &empty
+            ),
+            25.0
+        );
+        // Invalid floors are ignored, as are invalid fixed maxima.
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: -5.0 },
+                Mode::Stacked,
+                1,
+                &empty
+            ),
+            0.0
+        );
+        assert_eq!(
+            scale_max(
+                Scale::PeakOfHistory { floor: f32::NAN },
+                Mode::Stacked,
+                1,
+                &empty
+            ),
+            0.0
+        );
+    }
+
+    #[test]
+    fn scale_label_is_only_shown_for_peak_scales() {
+        let fixed = GraphSpec {
+            mode: Mode::Stacked,
+            series: 2,
+            inks: &[Ink::Blue, Ink::Red],
+            per_sample_ink: false,
+            scale: Scale::Fixed(100.0),
+            unit: crate::format::percent,
+        };
+        let history = History::with_capacity(2);
+        assert_eq!(scale_label(&fixed, &history, ','), None);
+
+        let peak = GraphSpec {
+            mode: Mode::Overlaid,
+            series: 1,
+            inks: &[Ink::Green],
+            per_sample_ink: false,
+            scale: Scale::PeakOfHistory { floor: 1024.0 },
+            unit: crate::format::rate,
+        };
+        assert_eq!(
+            scale_label(&peak, &history, ','),
+            Some("1,0 KB/s".to_owned())
+        );
+        let mut history = History::with_capacity(2);
+        history.push(Reading::new(&[1_258_291.2], 0)); // 1.2 MB/s
+        assert_eq!(
+            scale_label(&peak, &history, '.'),
+            Some("1.2 MB/s".to_owned())
+        );
+        let mut history = History::with_capacity(2);
+        history.push(Reading::new(&[512.0], 0));
+        assert_eq!(
+            scale_label(&peak, &history, '.'),
+            Some("1.0 KB/s".to_owned())
+        );
+    }
+
+    #[test]
+    fn capacity_is_one_sample_per_point() {
+        assert_eq!(capacity_for_width(0.0), 0);
+        assert_eq!(capacity_for_width(-10.0), 0);
+        assert_eq!(capacity_for_width(f64::NAN), 0);
+        assert_eq!(capacity_for_width(0.9), 0);
+        assert_eq!(capacity_for_width(1.0), 1);
+        assert_eq!(capacity_for_width(123.9), 123);
+    }
+
+    #[test]
+    fn ring_buffer_keeps_the_newest_samples() {
+        let mut history = History::with_capacity(3);
+        assert!(history.is_empty());
+        for value in [1.0, 2.0, 3.0] {
+            history.push(sample(value));
+        }
+        assert_eq!(values(&history), [1.0, 2.0, 3.0]);
+        assert_eq!(history.len(), 3);
+
+        history.push(sample(4.0));
+        assert_eq!(values(&history), [2.0, 3.0, 4.0]);
+        assert_eq!(history.get(0).unwrap().values[0], 2.0);
+        assert_eq!(history.get(2).unwrap().values[0], 4.0);
+        assert!(history.get(3).is_none());
+
+        history.clear();
+        assert!(history.is_empty());
+        assert_eq!(history.iter().count(), 0);
+    }
+
+    #[test]
+    fn a_zero_capacity_buffer_stays_empty() {
+        let mut history = History::with_capacity(0);
+        history.push(sample(1.0));
+        assert!(history.is_empty());
+        assert_eq!(history.capacity(), 0);
+    }
+
+    #[test]
+    fn resizing_keeps_the_newest_samples_in_order() {
+        let mut history = History::with_capacity(5);
+        for value in 1..=5 {
+            history.push(sample(value as f32));
+        }
+        history.push(sample(6.0));
+        assert_eq!(values(&history), [2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        history.set_capacity(3);
+        assert_eq!(history.capacity(), 3);
+        assert_eq!(values(&history), [4.0, 5.0, 6.0]);
+
+        history.push(sample(7.0));
+        assert_eq!(values(&history), [5.0, 6.0, 7.0]);
+
+        history.set_capacity(5);
+        assert_eq!(values(&history), [5.0, 6.0, 7.0]);
+
+        history.push(sample(8.0));
+        assert_eq!(values(&history), [5.0, 6.0, 7.0, 8.0]);
+
+        history.set_capacity(0);
+        assert!(history.is_empty());
+        history.set_capacity(2);
+        assert!(history.is_empty());
+    }
+}

@@ -396,7 +396,18 @@ define_class!(
     impl Controller {
         #[unsafe(method(tick:))]
         fn tick(&self, _sender: Option<&AnyObject>) {
-            // A delayed refresh may arrive after the window was hidden.
+            // The regular timer: this is the only refresh that adds a point
+            // to the history graphs.
+            if self.ivars().timer.borrow().is_some() {
+                self.refresh_from_timer();
+            }
+        }
+
+        #[unsafe(method(refreshDelayed:))]
+        fn refresh_delayed(&self, _sender: Option<&AnyObject>) {
+            // Out-of-cadence refresh (after resume, a view switch or quitting
+            // a process): updates figures without adding graph history, and
+            // does nothing if the window was hidden in the meantime.
             if self.ivars().timer.borrow().is_some() {
                 self.refresh();
             }
@@ -563,29 +574,43 @@ define_class!(
         fn will_terminate(&self, _notification: &NSNotification) {
             self.persist_columns();
         }
+
+        #[unsafe(method(applicationDidHide:))]
+        fn did_hide(&self, _notification: &NSNotification) {
+            self.pause_sampling();
+        }
+
+        #[unsafe(method(applicationDidUnhide:))]
+        fn did_unhide(&self, _notification: &NSNotification) {
+            self.resume_sampling();
+        }
     }
 
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _notification: &NSNotification) {
             if self.window_visible() {
-                self.update_filter_item();
-                if self.ivars().timer.borrow().is_none() {
-                    // Memory is current at once. CPU figures need two samples
-                    // a short time apart: the first would average the whole
-                    // time hidden, so it is only a baseline.
-                    self.ivars().state.borrow_mut().monitor.resume();
-                    self.refresh();
-                    let pending = self.ivars().state.borrow_mut().pending_outline.take();
-                    if let Some(saved) = pending {
-                        self.restore_outline(saved);
-                    }
-                    self.refresh_after(RESUME_DELAY);
-                    self.start_timer();
-                }
+                self.resume_sampling();
             } else {
-                self.stop_timer();
+                self.pause_sampling();
             }
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            if let Some(ui) = self.ivars().ui.get() {
+                window::layout_summary(ui);
+            }
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _notification: &NSNotification) {
+            self.pause_sampling();
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
+            self.resume_sampling();
         }
 
         #[unsafe(method(windowDidEndLiveResize:))]
@@ -1054,9 +1079,16 @@ impl Controller {
         pending
     }
 
-    /// Samples and brings the window up to date.
+    /// Samples and brings the window up to date without adding graph
+    /// history (used on launch, resume, hide toggles, view switches and
+    /// delayed refreshes).
     pub fn refresh(&self) {
-        self.refresh_with(false);
+        self.refresh_sample(false, false);
+    }
+
+    /// Samples from the regular timer and appends one point to each graph.
+    fn refresh_from_timer(&self) {
+        self.refresh_sample(true, false);
     }
 
     /// Samples for a view switch. When the last sample is younger than half
@@ -1069,7 +1101,7 @@ impl Controller {
             .monitor
             .since_last_sample_ns()
             .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
-        self.refresh_with(keep_rates);
+        self.refresh_sample(false, keep_rates);
         if !keep_rates {
             // That was a full sample: restart the timer so the next one
             // measures a whole interval instead of what is left of it.
@@ -1078,7 +1110,7 @@ impl Controller {
         }
     }
 
-    fn refresh_with(&self, keep_rates: bool) {
+    fn refresh_sample(&self, record_history: bool, keep_rates: bool) {
         autoreleasepool(|_| {
             let started = std::time::Instant::now();
             self.ivars().steps.set(0);
@@ -1095,7 +1127,7 @@ impl Controller {
             let sampled = started.elapsed();
             self.sync_rows();
             self.update_cells();
-            self.update_summary();
+            self.update_summary(record_history);
             self.update_abandoned_toolbar();
             self.ivars().state.borrow_mut().prune();
             let samples = self.ivars().samples.get() + 1;
@@ -1201,8 +1233,8 @@ impl Controller {
     }
 
     fn refresh_after(&self, seconds: f64) {
-        // SAFETY: `tick:` takes one object argument.
-        unsafe { self.performSelector_withObject_afterDelay(sel!(tick:), None, seconds) };
+        // SAFETY: `refreshDelayed:` takes one object argument.
+        unsafe { self.performSelector_withObject_afterDelay(sel!(refreshDelayed:), None, seconds) };
     }
 
     fn start_timer(&self) {
@@ -1260,7 +1292,7 @@ impl Controller {
             self.sync_rows();
             self.expand_search_matches();
             self.update_cells();
-            self.update_summary();
+            self.update_summary(false);
             self.update_filter_item();
             self.update_abandoned_toolbar();
         });
@@ -1303,6 +1335,36 @@ impl Controller {
         );
         item.setImage(image.as_deref());
         item.setToolTip(Some(&NSString::from_str(tip)));
+    }
+
+    fn pause_sampling(&self) {
+        self.stop_timer();
+    }
+
+    /// Starts sampling again after the window becomes visible (from being
+    /// occluded, hidden or minimised). History starts empty whenever the
+    /// window becomes visible again. Memory is current at once; CPU figures
+    /// need two samples a short time apart, so the first is only a baseline.
+    fn resume_sampling(&self) {
+        if self.ivars().timer.borrow().is_some() {
+            return;
+        }
+        let Some(ui) = self.ivars().ui.get() else {
+            return;
+        };
+        if !ui.window.isVisible() {
+            return;
+        }
+        self.update_filter_item();
+        window::clear_graph_history(&ui.summary.borrow());
+        self.ivars().state.borrow_mut().monitor.resume();
+        self.refresh();
+        let pending = self.ivars().state.borrow_mut().pending_outline.take();
+        if let Some(saved) = pending {
+            self.restore_outline(saved);
+        }
+        self.refresh_after(RESUME_DELAY);
+        self.start_timer();
     }
 
     /// Brings the outline's rows in line with the monitor without reloading.
@@ -1506,7 +1568,7 @@ impl Controller {
         self.ivars().state.borrow_mut().rows = rows;
     }
 
-    fn update_summary(&self) {
+    fn update_summary(&self, record_history: bool) {
         let mut guard = self.ivars().state.borrow_mut();
         let state = &mut *guard;
         let summary = *state.monitor.summary();
@@ -1540,6 +1602,14 @@ impl Controller {
             field.setTextColor(Some(&color));
             state.summary_text[index].clone_from(text);
             state.summary_labels[index].clone_from(labels);
+        }
+        // One point per timer sample for each graph of the current view.
+        // Each graph decides whether its own source is fresh; a stale source
+        // is pushed as a gap so the graphs stay column-aligned.
+        if record_history {
+            for (kind, graph) in &bar.graphs {
+                graph.push(kind.reading(&summary));
+            }
         }
     }
 
@@ -1641,7 +1711,7 @@ impl Controller {
         }
         self.sync_view_controls();
         self.apply_view_columns(&columns, sort);
-        window::replace_summary(self.ui(), view.panels, self.mtm());
+        window::replace_summary(self.ui(), view, self.mtm());
         if !sampling {
             return;
         }

@@ -68,7 +68,10 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 - **The whole machine at a glance.** Each view has its own bottom panel: CPU
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
-  Memory.
+  Memory. Beside the figures, a history graph scrolls one point per sample:
+  CPU load with system and user stacked, and memory pressure (the share the
+  system reports as under pressure) coloured green, orange or red by the
+  system's pressure level.
 
 ## Views
 
@@ -79,9 +82,9 @@ the toolbar's overflow menu when the window is too narrow:
 
 | View | Columns | Bottom panel |
 | --- | --- | --- |
-| **All** | Name, % CPU, Memory, Processes, PID | System, User, Idle; Physical Memory, Memory Used, Cached Files, Swap Used; Processes, Apps |
-| **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes |
-| **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used |
+| **All** | Name, % CPU, Memory, Processes, PID | System, User, Idle; Physical Memory, Memory Used, Cached Files, Swap Used; Processes, Apps; CPU load and memory pressure graphs |
+| **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes; CPU load graph |
+| **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure graph |
 
 Group rows still sum their processes. Each view remembers its own sort, column
 widths and order, and the selected view is remembered between launches.
@@ -90,17 +93,28 @@ search. The All view is today's window, and reads no figures a view does not
 show. Swap is a whole-machine figure; Compressed Memory is per process for
 your own processes and shows "—" for processes macOS does not disclose it for.
 
+The history graphs keep one 2-second point per point of graph width, newest at
+the right, and start again from a zero baseline after the window becomes
+visible again or history clears. They are continuous areas rather than a
+cliff at the first sample: the part before the first sample is flat at 0 from
+the left edge and rises to the first value with the normal slope, a gap in the
+history is bridged by linear interpolation, and a gap at the newest end holds
+the last value. All shows both graphs when there is room, or only the CPU
+graph when the window is too narrow for both; no graph is drawn while the
+window is hidden, minimised or covered. Their area stays outlined even with no
+samples or near-zero load.
+
 ## Light by design
 
 A monitor should not show up in its own list.
 
 | | monirust | Activity Monitor |
 | --- | --- | --- |
-| Memory | **35–43 MB** | 164 MB |
-| CPU, window visible | **1.4–1.9 %** of one core | 2.6 % (in the background) |
+| Memory | **45–47 MB** | 164 MB |
+| CPU, window visible | **0.7 %** of one core (release build, All view at 760 pt; 0.0–3.6 % per second) | 2.6 % (in the background) |
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
-<sub>Measured once on an Apple Silicon Mac with about 600 processes. Your
+<sub>Measured once on an Apple Silicon Mac running a release build with about 600 processes. Your
 numbers will differ.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no

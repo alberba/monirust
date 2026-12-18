@@ -3,7 +3,7 @@
 use std::cell::RefCell;
 
 use monirust::monitor::Sort;
-use monirust::views::{Panel, View};
+use monirust::views::{GraphKind, View};
 use objc2::rc::Retained;
 use objc2::runtime::{NSObjectProtocol, ProtocolObject};
 use objc2::{MainThreadOnly, sel};
@@ -20,6 +20,7 @@ use objc2_foundation::{
 
 use super::cells::{Col, ROW_HEIGHT};
 use super::controller::Controller;
+use super::graph::GraphView;
 use super::prefs;
 
 /// Height of the summary bar below the table.
@@ -28,12 +29,25 @@ const SUMMARY_INSET_X: f64 = 24.0;
 const SUMMARY_INSET_Y: f64 = 12.0;
 /// Between the labels and the figures of a summary panel.
 const SUMMARY_GAP: f64 = 12.0;
+/// Between two figure panels of the summary bar.
+const PANEL_GAP: f64 = 12.0;
+/// Between the figure panels and the graphs, and between two graphs.
+const GRAPH_GAP: f64 = 16.0;
+/// A graph narrower than this many points is left out, in view order.
+const MIN_GRAPH_WIDTH: f64 = 32.0;
 
-/// The summary panels of the current view and their value fields.
+struct FigurePanel {
+    root: Retained<NSView>,
+    width: f64,
+}
+
+/// The summary panels and history graphs of the current view.
 pub struct SummaryBar {
     pub root: Retained<NSView>,
     pub values: Vec<Retained<NSTextField>>,
     pub labels: Vec<Retained<NSTextField>>,
+    panels: Vec<FigurePanel>,
+    pub graphs: Vec<(GraphKind, Retained<GraphView>)>,
 }
 
 impl SummaryBar {
@@ -131,29 +145,44 @@ pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMa
     scroll.setDocumentView(Some(&outline));
     content.addSubview(&scroll);
 
-    let summary = build_summary(width, view.panels, mtm);
+    let summary = build_summary(width, view, mtm);
     content.addSubview(&summary.root);
 
     window.setContentView(Some(&content));
     window.setInitialFirstResponder(Some(&outline));
-    Ui {
+    let ui = Ui {
         window,
         outline,
         scroll,
         content,
         summary: RefCell::new(summary),
-    }
+    };
+    layout_summary(&ui);
+    ui
 }
 
-/// Puts the summary panels of `panels` under the table, replacing the
-/// previous view's bar.
-pub fn replace_summary(ui: &Ui, panels: &[Panel], mtm: MainThreadMarker) {
-    let width = ui.content.frame().size.width;
-    let summary = build_summary(width, panels, mtm);
+/// Puts the summary panels and graphs of `view` under the table, replacing
+/// the previous view's bar.
+pub fn replace_summary(ui: &Ui, view: &View, mtm: MainThreadMarker) {
+    let width = ui.content.bounds().size.width;
+    let summary = build_summary(width, view, mtm);
     let old = ui.summary.replace(summary);
     old.root.removeFromSuperview();
     let root = ui.summary.borrow().root.clone();
     ui.content.addSubview(&root);
+}
+
+/// Re-lays the summary bar after the content width changed.
+pub fn layout_summary(ui: &Ui) {
+    let width = ui.content.bounds().size.width;
+    apply_layout(&ui.summary.borrow(), width);
+}
+
+/// Empties every graph: history starts empty when the window is visible again.
+pub fn clear_graph_history(summary: &SummaryBar) {
+    for (_, graph) in &summary.graphs {
+        graph.clear();
+    }
 }
 
 fn build_outline(
@@ -198,10 +227,11 @@ fn build_outline(
     outline
 }
 
-/// The bar below the table: one panel per figure group of the current view.
-/// Returns the bar, a text field per panel that holds its values, and its
-/// labels (counts panels gain lines while filters hide rows).
-pub fn build_summary(width: f64, panels: &[Panel], mtm: MainThreadMarker) -> SummaryBar {
+/// The bar below the table: one panel per figure group of the current view
+/// and its history graphs. Returns the bar, a text field per panel, its
+/// labels (counts panels gain lines while filters hide rows) and the graph
+/// views.
+pub fn build_summary(width: f64, view: &View, mtm: MainThreadMarker) -> SummaryBar {
     let bar = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, SUMMARY_HEIGHT)),
@@ -226,11 +256,11 @@ pub fn build_summary(width: f64, panels: &[Panel], mtm: MainThreadMarker) -> Sum
     // Laid out with frames and autoresizing, like the rest of the window:
     // a single Auto Layout constraint would pull every table cell into the
     // layout engine, which costs CPU and memory on each refresh.
-    let inner = width - 2.0 * SUMMARY_INSET_X;
-    let count = panels.len();
-    let mut values = Vec::with_capacity(count);
-    let mut labels_fields = Vec::with_capacity(count);
-    for (index, panel) in panels.iter().enumerate() {
+    let panel_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
+    let mut values = Vec::with_capacity(view.panels.len());
+    let mut labels_fields = Vec::with_capacity(view.panels.len());
+    let mut panels = Vec::with_capacity(view.panels.len());
+    for panel in view.panels {
         let label = multiline(panel.labels(), mtm);
         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         label.sizeToFit();
@@ -248,7 +278,6 @@ pub fn build_summary(width: f64, panels: &[Panel], mtm: MainThreadMarker) -> Sum
 
         let value_width = panel.value_width();
         let panel_width = label_size.width + SUMMARY_GAP + value_width;
-        let panel_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
         label.setFrameOrigin(NSPoint::new(0.0, panel_height - label_size.height));
         value.setFrame(NSRect::new(
             NSPoint::new(
@@ -257,47 +286,133 @@ pub fn build_summary(width: f64, panels: &[Panel], mtm: MainThreadMarker) -> Sum
             ),
             NSSize::new(value_width, label_size.height),
         ));
-        // First panel on the left, last on the right; a single panel centred.
-        // Flexible margins keep them there as the window resizes.
-        let (x, mask) = if count == 1 {
-            (
-                SUMMARY_INSET_X + (inner - panel_width).max(0.0) / 2.0,
-                NSAutoresizingMaskOptions::ViewMinXMargin
-                    | NSAutoresizingMaskOptions::ViewMaxXMargin,
-            )
-        } else if index == 0 {
-            (SUMMARY_INSET_X, NSAutoresizingMaskOptions::ViewMaxXMargin)
-        } else if index + 1 == count {
-            (
-                width - SUMMARY_INSET_X - panel_width,
-                NSAutoresizingMaskOptions::ViewMinXMargin,
-            )
-        } else {
-            (
-                SUMMARY_INSET_X + (inner - panel_width) * index as f64 / (count - 1) as f64,
-                NSAutoresizingMaskOptions::ViewMinXMargin
-                    | NSAutoresizingMaskOptions::ViewMaxXMargin,
-            )
-        };
-        let panel = NSView::initWithFrame(
+        let root = NSView::initWithFrame(
             NSView::alloc(mtm),
             NSRect::new(
-                NSPoint::new(x, SUMMARY_INSET_Y),
+                NSPoint::new(0.0, SUMMARY_INSET_Y),
                 NSSize::new(panel_width, panel_height),
             ),
         );
-        panel.setAutoresizingMask(mask);
-        panel.addSubview(&label);
-        panel.addSubview(&value);
-        bar.addSubview(&panel);
+        root.addSubview(&label);
+        root.addSubview(&value);
+        bar.addSubview(&root);
         values.push(value);
+        panels.push(FigurePanel {
+            root,
+            width: panel_width,
+        });
     }
 
-    SummaryBar {
+    let graph_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
+    let mut graphs = Vec::with_capacity(view.graphs.len());
+    for &kind in view.graphs {
+        let graph = GraphView::new(
+            NSRect::new(
+                NSPoint::new(0.0, SUMMARY_INSET_Y),
+                NSSize::new(0.0, graph_height),
+            ),
+            kind.spec(),
+            mtm,
+        );
+        bar.addSubview(&graph);
+        graphs.push((kind, graph));
+    }
+
+    let summary = SummaryBar {
         root: bar,
         values,
         labels: labels_fields,
+        panels,
+        graphs,
+    };
+    apply_layout(&summary, width);
+    summary
+}
+
+fn apply_layout(bar: &SummaryBar, width: f64) {
+    let panel_widths: Vec<f64> = bar.panels.iter().map(|panel| panel.width).collect();
+    let layout = layout_bar(width, &panel_widths, bar.graphs.len());
+    for (panel, &x) in bar.panels.iter().zip(&layout.panels) {
+        panel.root.setFrameOrigin(NSPoint::new(x, SUMMARY_INSET_Y));
     }
+    let graph_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
+    for ((_, graph), &(x, graph_width)) in bar.graphs.iter().zip(&layout.graphs) {
+        let active = graph_width > 0.0;
+        if active {
+            graph.setFrame(NSRect::new(
+                NSPoint::new(x, SUMMARY_INSET_Y),
+                NSSize::new(graph_width, graph_height),
+            ));
+        }
+        graph.set_active(active);
+        if active {
+            graph.frame_changed();
+        }
+    }
+}
+
+struct BarLayout {
+    panels: Vec<f64>,
+    /// Origin x and width of each graph; width 0 means the graph is hidden.
+    graphs: Vec<(f64, f64)>,
+}
+
+/// Positions the figure panels and the graphs in a summary bar `width`
+/// points wide. Figures keep their natural widths; graphs share what is left,
+/// and the later graphs of a view are dropped if each cannot be at least
+/// [`MIN_GRAPH_WIDTH`] wide.
+fn layout_bar(width: f64, panel_widths: &[f64], graph_count: usize) -> BarLayout {
+    let inner = (width - 2.0 * SUMMARY_INSET_X).max(0.0);
+    let left = SUMMARY_INSET_X;
+    let count = panel_widths.len();
+    let widths: f64 = panel_widths.iter().sum();
+    let gap = if count > 1 {
+        ((inner - widths) / (count - 1) as f64).clamp(0.0, PANEL_GAP)
+    } else {
+        0.0
+    };
+    let figures_width = widths + gap * count.saturating_sub(1) as f64;
+    let available = (inner - figures_width - GRAPH_GAP).max(0.0);
+    let mut shown = 0;
+    let mut graph_width = 0.0;
+    for k in (1..=graph_count).rev() {
+        let needed = k as f64 * MIN_GRAPH_WIDTH + k.saturating_sub(1) as f64 * GRAPH_GAP;
+        if available >= needed {
+            shown = k;
+            graph_width = (available - k.saturating_sub(1) as f64 * GRAPH_GAP) / k as f64;
+            break;
+        }
+    }
+    let panels = if shown == 0 {
+        panel_widths
+            .iter()
+            .enumerate()
+            .map(|(index, panel_width)| {
+                if count == 1 {
+                    left + (inner - panel_width).max(0.0) / 2.0
+                } else {
+                    left + (inner - panel_width) * index as f64 / (count - 1) as f64
+                }
+            })
+            .collect()
+    } else {
+        let mut x = left;
+        let mut origins = Vec::with_capacity(count);
+        for panel_width in panel_widths {
+            origins.push(x);
+            x += panel_width + gap;
+        }
+        origins
+    };
+    let mut graphs = vec![(0.0, 0.0); graph_count];
+    if shown > 0 {
+        let start = left + figures_width + GRAPH_GAP;
+        for (index, slot) in graphs.iter_mut().take(shown).enumerate() {
+            let x = start + index as f64 * (graph_width + GRAPH_GAP);
+            *slot = (x, graph_width);
+        }
+    }
+    BarLayout { panels, graphs }
 }
 
 fn multiline(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
@@ -308,4 +423,53 @@ fn multiline(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
     field.setMaximumNumberOfLines(0);
     field.setUsesSingleLineMode(false);
     field
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bars_without_graphs_keep_the_old_spread() {
+        let layout = layout_bar(760.0, &[120.0, 180.0, 120.0], 0);
+        assert_eq!(layout.panels, [24.0, 290.0, 616.0]);
+        assert!(layout.graphs.is_empty());
+
+        let centered = layout_bar(760.0, &[180.0], 0);
+        assert_eq!(centered.panels, [24.0 + (712.0 - 180.0) / 2.0]);
+    }
+
+    #[test]
+    fn graphs_take_the_remaining_width_and_drop_in_priority_order() {
+        // With the panel widths measured at 760 points, two graphs of about
+        // 114 points fit in All; one fits when narrower; none in the minimum
+        // window width.
+        let widths = [122.5, 184.5, 121.5];
+        let wide = layout_bar(760.0, &widths, 2);
+        assert_eq!(wide.panels, [24.0, 158.5, 355.0]);
+        assert_eq!(wide.graphs, [(492.5, 113.75), (622.25, 113.75)]);
+        assert!(wide.graphs.iter().all(|&(_, w)| w >= MIN_GRAPH_WIDTH));
+
+        let single = layout_bar(570.0, &widths, 2);
+        assert!(single.graphs[0].1 >= MIN_GRAPH_WIDTH);
+        assert_eq!(single.graphs[1].1, 0.0);
+
+        let tight = layout_bar(480.0, &widths, 2);
+        assert!(tight.graphs.iter().all(|&(_, w)| w == 0.0));
+        // No graph: the figure panels spread as before.
+        assert_eq!(tight.panels[0], SUMMARY_INSET_X);
+    }
+
+    #[test]
+    fn a_single_graph_fits_at_the_minimum_window_width() {
+        // CPU-like panels measured at the minimum window width leave room for
+        // a small graph; Memory-like panels much more.
+        let cpu = layout_bar(480.0, &[122.5, 110.5, 121.5], 1);
+        assert!(cpu.graphs[0].1 >= MIN_GRAPH_WIDTH);
+        assert_eq!(cpu.graphs[0].1, 37.5);
+        assert!(cpu.graphs[0].0 + cpu.graphs[0].1 <= 480.0 - SUMMARY_INSET_X + 1e-9);
+
+        let memory = layout_bar(480.0, &[184.5], 1);
+        assert!(memory.graphs[0].1 > 200.0);
+    }
 }

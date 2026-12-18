@@ -7,6 +7,7 @@
 //! stay as they are.
 
 use crate::format::{MISSING, Memory};
+use crate::history::{GraphSpec, Ink, Mode, Reading, Scale};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
 
 /// One panel of the bottom summary bar.
@@ -170,6 +171,86 @@ pub struct Counts {
     pub apps: usize,
 }
 
+/// A history graph of the bottom panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphKind {
+    /// CPU load over time: user and system stacked as percentages of the
+    /// machine.
+    Cpu,
+    /// Memory pressure over time: the share of memory the system reports as
+    /// under pressure (`100 - kern.memorystatus_level`), coloured by the
+    /// system's pressure level.
+    Memory,
+}
+
+impl GraphKind {
+    /// How this graph is drawn: series count, stacking, colours and scale.
+    pub fn spec(self) -> GraphSpec {
+        match self {
+            GraphKind::Cpu => GraphSpec {
+                mode: Mode::Stacked,
+                series: 2,
+                inks: &[Ink::Blue, Ink::Red],
+                per_sample_ink: false,
+                scale: Scale::Fixed(100.0),
+                unit: crate::format::percent,
+            },
+            GraphKind::Memory => GraphSpec {
+                mode: Mode::Overlaid,
+                series: 1,
+                inks: &[Ink::Green, Ink::Orange, Ink::Red],
+                per_sample_ink: true,
+                scale: Scale::Fixed(100.0),
+                unit: crate::format::percent,
+            },
+        }
+    }
+
+    /// One sample of this graph from the current whole-machine summary, as
+    /// raw values in the units of the graph's scale. A source without a
+    /// fresh reading (for example the first CPU sample after a pause or
+    /// view switch, or a missed tick) becomes [`Reading::no_value`], which
+    /// keeps the graph's columns aligned with the other graphs.
+    pub fn reading(self, summary: &Summary) -> Reading {
+        let fresh = summary.fresh.includes(self.needs());
+        match self {
+            GraphKind::Cpu => {
+                if fresh {
+                    Reading::new(&[summary.cpu_user, summary.cpu_system], 0)
+                } else {
+                    Reading::no_value(0)
+                }
+            }
+            GraphKind::Memory => {
+                let ink = summary.pressure.index();
+                if !fresh {
+                    return Reading::no_value(ink);
+                }
+                match summary.pressure_free_percent {
+                    // Pressure used: (100 - free percent), a share of 100 on
+                    // the graph's Fixed(100) scale.
+                    Some(free) => Reading::new(&[100.0 - free], ink),
+                    None => Reading::no_value(ink),
+                }
+            }
+        }
+    }
+
+    /// Whole-machine figures this graph shows.
+    pub fn needs(self) -> Needs {
+        match self {
+            GraphKind::Cpu => Needs {
+                system_cpu: true,
+                ..Needs::NONE
+            },
+            GraphKind::Memory => Needs {
+                system_memory: true,
+                ..Needs::NONE
+            },
+        }
+    }
+}
+
 /// A selectable view of the same processes, with its own columns, sort and
 /// bottom panels.
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +267,9 @@ pub struct View {
     pub default_sort: Sort,
     /// Panels of the bottom summary bar, left to right.
     pub panels: &'static [Panel],
+    /// History graphs of the bottom panel, in priority order: if the window
+    /// is too narrow for all of them, the later ones are left out.
+    pub graphs: &'static [GraphKind],
 }
 
 impl View {
@@ -195,9 +279,13 @@ impl View {
             .columns
             .iter()
             .fold(Needs::NONE, |needs, &column| needs.union(column.needs()));
-        self.panels
+        let panels = self
+            .panels
             .iter()
-            .fold(columns, |needs, &panel| needs.union(panel.needs()))
+            .fold(columns, |needs, &panel| needs.union(panel.needs()));
+        self.graphs
+            .iter()
+            .fold(panels, |needs, &graph| needs.union(graph.needs()))
     }
 }
 
@@ -247,6 +335,7 @@ pub const ALL: View = View {
         ascending: false,
     },
     panels: &[Panel::Cpu, Panel::Memory, Panel::Counts],
+    graphs: &[GraphKind::Cpu, GraphKind::Memory],
 };
 
 /// Processor-focused view with CPU time, threads and machine thread count.
@@ -267,6 +356,7 @@ pub const CPU: View = View {
         ascending: false,
     },
     panels: &[Panel::Cpu, Panel::Threads, Panel::Processes],
+    graphs: &[GraphKind::Cpu],
 };
 
 /// Memory-focused view with compressed memory and machine memory figures.
@@ -286,6 +376,7 @@ pub const MEMORY: View = View {
         ascending: false,
     },
     panels: &[Panel::Memory],
+    graphs: &[GraphKind::Memory],
 };
 
 /// Every view, in toolbar and View menu order.
@@ -355,6 +446,137 @@ mod tests {
         assert_eq!(ALL.panels, &[Panel::Cpu, Panel::Memory, Panel::Counts]);
         assert_eq!(CPU.panels, &[Panel::Cpu, Panel::Threads, Panel::Processes]);
         assert_eq!(MEMORY.panels, &[Panel::Memory]);
+        assert_eq!(ALL.graphs, &[GraphKind::Cpu, GraphKind::Memory]);
+        assert_eq!(CPU.graphs, &[GraphKind::Cpu]);
+        assert_eq!(MEMORY.graphs, &[GraphKind::Memory]);
+    }
+
+    #[test]
+    fn graphs_are_stacked_or_per_sample_and_use_semantic_inks() {
+        let cpu = GraphKind::Cpu.spec();
+        assert_eq!(cpu.mode, Mode::Stacked);
+        assert_eq!(cpu.series, 2);
+        assert_eq!(cpu.inks, &[Ink::Blue, Ink::Red]);
+        assert!(!cpu.per_sample_ink);
+        assert_eq!(cpu.scale, Scale::Fixed(100.0));
+
+        let memory = GraphKind::Memory.spec();
+        assert_eq!(memory.series, 1);
+        assert_eq!(memory.inks, &[Ink::Green, Ink::Orange, Ink::Red]);
+        assert!(memory.per_sample_ink);
+        assert_eq!(memory.scale, Scale::Fixed(100.0));
+    }
+
+    #[test]
+    fn graph_readings_come_from_the_summary() {
+        let fresh = Needs {
+            system_cpu: true,
+            system_memory: true,
+            ..Needs::NONE
+        };
+        let summary = Summary {
+            cpu_user: 25.0,
+            cpu_system: 10.0,
+            cpu_idle: 65.0,
+            memory: MemoryStats {
+                physical: 1000,
+                used: 400,
+                cached: 100,
+                swap_used: 50,
+            },
+            pressure: crate::sys::MemoryPressure::Warning,
+            pressure_free_percent: Some(30.0),
+            fresh,
+            threads: None,
+        };
+        let cpu = GraphKind::Cpu.reading(&summary);
+        assert_eq!(&cpu.values[..2], &[25.0, 10.0]);
+        assert!(!cpu.gap);
+        let memory = GraphKind::Memory.reading(&summary);
+        // 100 - 30 % free = 70 % pressure used, plotted as 0.7 of the height.
+        assert_eq!(memory.values[0], 70.0);
+        assert!(!memory.gap);
+        assert_eq!(memory.ink, 1, "warning is the second palette colour");
+
+        let mut critical = summary;
+        critical.pressure = crate::sys::MemoryPressure::Critical;
+        assert_eq!(GraphKind::Memory.reading(&critical).ink, 2);
+        critical.pressure = crate::sys::MemoryPressure::Normal;
+        assert_eq!(GraphKind::Memory.reading(&critical).ink, 0);
+        critical.pressure_free_percent = None;
+        let missing = GraphKind::Memory.reading(&critical);
+        assert!(missing.gap, "an unavailable sysctl is a gap, not zero");
+        assert_eq!(missing.ink, 0);
+
+        // A source without a fresh reading becomes a gap, never a stale or
+        // zero point. The other graph in the same view still has its value.
+        let stale_cpu = Summary {
+            fresh: Needs {
+                system_memory: true,
+                ..Needs::NONE
+            },
+            ..summary
+        };
+        assert!(GraphKind::Cpu.reading(&stale_cpu).gap);
+        assert!(!GraphKind::Memory.reading(&stale_cpu).gap);
+        let stale_memory = Summary {
+            fresh: Needs {
+                system_cpu: true,
+                ..Needs::NONE
+            },
+            ..summary
+        };
+        assert!(!GraphKind::Cpu.reading(&stale_memory).gap);
+        assert!(GraphKind::Memory.reading(&stale_memory).gap);
+    }
+
+    #[test]
+    fn a_missed_cpu_tick_appends_a_gap_and_keeps_all_graphs_aligned() {
+        let mut histories: Vec<(GraphKind, crate::history::History)> = ALL
+            .graphs
+            .iter()
+            .map(|&kind| (kind, crate::history::History::with_capacity(3)))
+            .collect();
+        let fresh_both = Needs {
+            system_cpu: true,
+            system_memory: true,
+            ..Needs::NONE
+        };
+        let base = Summary {
+            cpu_user: 20.0,
+            cpu_system: 5.0,
+            cpu_idle: 75.0,
+            memory: MemoryStats::default(),
+            pressure: crate::sys::MemoryPressure::Normal,
+            pressure_free_percent: Some(60.0),
+            fresh: fresh_both,
+            threads: None,
+        };
+        let missed_cpu = Summary {
+            fresh: Needs {
+                system_memory: true,
+                ..Needs::NONE
+            },
+            ..base
+        };
+        for summary in [base, missed_cpu, base] {
+            for (kind, history) in &mut histories {
+                history.push(kind.reading(&summary));
+            }
+        }
+        assert_eq!(histories.len(), 2);
+        for (_, history) in &histories {
+            assert_eq!(history.len(), 3, "every timer tick adds a slot");
+        }
+        let cpu: Vec<_> = histories[0].1.iter().collect();
+        assert!(!cpu[0].gap);
+        assert!(cpu[1].gap, "the missed CPU tick is a gap in place");
+        assert!(!cpu[2].gap);
+        let memory: Vec<_> = histories[1].1.iter().collect();
+        assert!(memory.iter().all(|sample| !sample.gap));
+        // Columns line up: sample index 1 is the gap for CPU and the value
+        // for memory.
+        assert_eq!(memory[1].values[0], 40.0);
     }
 
     #[test]
@@ -414,6 +636,9 @@ mod tests {
                 cached: 2_983_294 * 1024,
                 swap_used: 2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
             },
+            pressure: crate::sys::MemoryPressure::Normal,
+            pressure_free_percent: Some(50.0),
+            fresh: Needs::NONE,
             threads: Some(4110),
         };
         let counts = Counts {

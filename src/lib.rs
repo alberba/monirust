@@ -11,6 +11,7 @@ pub mod diff;
 pub mod expansion;
 pub mod format;
 pub mod group;
+pub mod history;
 pub mod launch_items;
 pub mod monitor;
 pub mod plist;
