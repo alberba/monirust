@@ -2,7 +2,7 @@
 //! flagging their programs and deciding which ones may be changed.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::signature::Signature;
 use crate::unknown::{self, Reason as UnknownReason};
@@ -162,7 +162,10 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                path.is_file()
+                // Do not follow symlinks: a link in a launch directory pointing
+                // outside it (for example at a `/Library` plist) must not be
+                // classified as an item of the directory that contains the link.
+                std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
                     && path
                         .extension()
                         .is_some_and(|extension| extension == "plist")
@@ -193,6 +196,55 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
 /// Reads every launch item in all known directories.
 pub fn discover(home: &str) -> Vec<LaunchItem> {
     discover_in(home, &Scope::ALL)
+}
+
+/// Roots and directories that must never be treated as the user's own launch
+/// agents: Apple's and machine-wide launch items, and their parent folders.
+const PROTECTED_ROOTS: [&str; 6] = [
+    "/System/Library",
+    "/Library",
+    "/System/Library/LaunchAgents",
+    "/System/Library/LaunchDaemons",
+    "/Library/LaunchAgents",
+    "/Library/LaunchDaemons",
+];
+
+/// The protected root that contains `path` (assumed canonical), if any. A path
+/// equal to a protected root counts as contained.
+pub fn protected_root_containing(path: &Path) -> Option<&'static str> {
+    PROTECTED_ROOTS
+        .into_iter()
+        .find(|root| path.starts_with(Path::new(root)))
+}
+
+/// Canonicalises `path`, resolving symlinks in the longest existing prefix and
+/// keeping any missing trailing components.
+pub fn canonical_path(path: &Path) -> Option<PathBuf> {
+    let mut pending = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(canonical) = current.canonicalize() {
+            let mut result = canonical;
+            for part in pending.iter().rev() {
+                result.push(part);
+            }
+            return Some(result);
+        }
+        pending.push(current.file_name()?.to_os_string());
+        current = current.parent()?;
+    }
+}
+
+/// Whether `reported` and `expected` name the same property list after
+/// canonicalising both paths.
+pub fn same_plist_path(reported: &str, expected: &str) -> bool {
+    match (
+        Path::new(reported).canonicalize(),
+        Path::new(expected).canonicalize(),
+    ) {
+        (Ok(reported), Ok(expected)) => reported == expected,
+        _ => false,
+    }
 }
 
 /// Why a launch item's program is flagged.
@@ -307,17 +359,17 @@ pub enum Resolution<'a> {
 }
 
 /// Finds the item a label refers to. If the same label exists in several
-/// places, a user agent wins; otherwise Apple's item is refused before a
-/// machine-wide one.
+/// places, a protected scope wins: Apple's item is refused before a
+/// machine-wide one, even when a user agent uses the same label, because
+/// `launchctl` acts on whatever job is loaded under the label. A user agent is
+/// allowed only when the label exists nowhere else.
 pub fn resolve<'a>(items: &'a [LaunchItem], label: &str) -> Resolution<'a> {
     let mut apple = None;
     let mut machine_wide = None;
+    let mut user_agent = None;
     for item in items {
         if item.label != label {
             continue;
-        }
-        if item.scope.is_user_agent() {
-            return Resolution::Allowed(item);
         }
         if apple.is_none() && item.scope.is_apple() {
             apple = Some(item);
@@ -325,12 +377,18 @@ pub fn resolve<'a>(items: &'a [LaunchItem], label: &str) -> Resolution<'a> {
         if machine_wide.is_none() && item.scope.is_machine_wide() {
             machine_wide = Some(item);
         }
+        if user_agent.is_none() && item.scope.is_user_agent() {
+            user_agent = Some(item);
+        }
     }
     if let Some(item) = apple {
         return Resolution::Refused(Refusal::Apple, item);
     }
     if let Some(item) = machine_wide {
         return Resolution::Refused(Refusal::MachineWide, item);
+    }
+    if let Some(item) = user_agent {
+        return Resolution::Allowed(item);
     }
     Resolution::NotFound
 }
@@ -620,14 +678,26 @@ mod tests {
             item("same", Scope::UserAgent),
             item("same", Scope::SystemAgent),
             item("same", Scope::LocalAgent),
+            item("user", Scope::UserAgent),
+            item("machine_user", Scope::UserAgent),
+            item("machine_user", Scope::LocalDaemon),
             item("machine", Scope::LocalDaemon),
             item("apple", Scope::SystemDaemon),
             item("mixed", Scope::LocalAgent),
             item("mixed", Scope::SystemAgent),
         ];
+        // A protected scope sharing the label wins over the user's plist.
         assert!(matches!(
             resolve(&items, "same"),
+            Resolution::Refused(Refusal::Apple, item) if item.scope == Scope::SystemAgent
+        ));
+        assert!(matches!(
+            resolve(&items, "user"),
             Resolution::Allowed(item) if item.scope == Scope::UserAgent
+        ));
+        assert!(matches!(
+            resolve(&items, "machine_user"),
+            Resolution::Refused(Refusal::MachineWide, item) if item.scope == Scope::LocalDaemon
         ));
         assert!(matches!(
             resolve(&items, "machine"),
@@ -642,6 +712,112 @@ mod tests {
             Resolution::Refused(Refusal::Apple, _)
         ));
         assert_eq!(resolve(&items, "missing"), Resolution::NotFound);
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "monirust-launch-items-{name}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |duration| duration.as_nanos())
+        ));
+        std::fs::create_dir_all(&root).expect("create temp dir");
+        root
+    }
+
+    #[test]
+    fn ignores_symlinks_pointing_outside_a_launch_directory() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("symlink");
+        let home = root.join("home");
+        let agents = home.join("Library/LaunchAgents");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&agents).expect("create fake home");
+        std::fs::create_dir_all(&outside).expect("create outside dir");
+        std::fs::write(agents.join("test.plist"), XML).expect("write plist");
+        let target = outside.join("elsewhere.plist");
+        std::fs::write(
+            &target,
+            XML.replace("io.github.alberba.test", "io.github.alberba.escape"),
+        )
+        .expect("write outside plist");
+        symlink(&target, agents.join("escape.plist")).expect("create symlink");
+        // A symlink to another file inside the same directory is skipped too;
+        // the real file is already discovered under its own path.
+        symlink(agents.join("test.plist"), agents.join("alias.plist"))
+            .expect("create inner symlink");
+        let items = discover_in(home.to_str().expect("utf-8 path"), &[Scope::UserAgent]);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].label, "io.github.alberba.test");
+        assert_eq!(items[0].plist, agents_display(&home));
+    }
+
+    fn agents_display(home: &std::path::Path) -> String {
+        format!("{}/Library/LaunchAgents/test.plist", home.display())
+    }
+
+    #[test]
+    fn compares_canonical_plist_paths() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("canonical");
+        let real = root.join("real.plist");
+        let other = root.join("other.plist");
+        let alias = root.join("alias.plist");
+        std::fs::write(&real, XML).expect("write real");
+        std::fs::write(&other, XML).expect("write other");
+        symlink(&real, &alias).expect("create symlink");
+        let real_text = real.to_str().expect("utf-8 path");
+        let other_text = other.to_str().expect("utf-8 path");
+        let alias_text = alias.to_str().expect("utf-8 path");
+        assert!(same_plist_path(alias_text, real_text));
+        assert!(same_plist_path(real_text, real_text));
+        assert!(!same_plist_path(real_text, other_text));
+        assert!(!same_plist_path("/nonexistent/x.plist", real_text));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn detects_paths_inside_protected_scopes() {
+        assert_eq!(
+            protected_root_containing(Path::new("/System/Library/LaunchAgents")),
+            Some("/System/Library")
+        );
+        assert_eq!(
+            protected_root_containing(Path::new("/System/Library")),
+            Some("/System/Library")
+        );
+        assert_eq!(
+            protected_root_containing(Path::new("/Library/LaunchDaemons")),
+            Some("/Library")
+        );
+        assert_eq!(
+            protected_root_containing(Path::new("/Library")),
+            Some("/Library")
+        );
+        assert_eq!(
+            protected_root_containing(Path::new("/Users/alice/Library/LaunchAgents")),
+            None
+        );
+        assert_eq!(
+            protected_root_containing(Path::new("/System/Library2/LaunchAgents")),
+            None
+        );
+    }
+
+    #[test]
+    fn canonicalises_missing_trailing_components() {
+        let root = temp_dir("lenient-canonical");
+        let canonical_root = root.canonicalize().expect("canonical temp root");
+        let missing = root.join("Library/LaunchAgents");
+        assert_eq!(
+            canonical_path(&missing),
+            Some(canonical_root.join("Library/LaunchAgents"))
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
