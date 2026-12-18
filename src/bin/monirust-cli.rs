@@ -4,26 +4,31 @@ use std::time::Duration;
 
 use monirust::format::{self, MISSING};
 use monirust::group::Kind;
-use monirust::monitor::{Column, Filter, Monitor, Sort, TrackedGroup};
+use monirust::monitor::{Column, Filter, Hidden, Monitor, Sort, TrackedGroup};
 
 const USAGE: &str = "\
-Usage: monirust-cli [--cpu] [--expand] [--top N] [--filter TEXT]
+Usage: monirust-cli [--cpu] [--expand] [--top N] [--filter TEXT] [--hide-macos] [--hide-apple]
 
   --cpu          sort by CPU instead of memory
   --expand       list the processes inside each group
   --top N        show only the first N groups
-  --filter TEXT  show only groups and processes whose name contains TEXT";
+  --filter TEXT  show only groups and processes whose name contains TEXT
+  --hide-macos   hide the macOS group
+  --hide-apple   hide apps signed by Apple";
 
 fn main() {
     let mut sort = Sort::default();
     let mut expand = false;
     let mut top = usize::MAX;
     let mut filter = Filter::default();
+    let mut hidden = Hidden::default();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--cpu" => sort.column = Column::Cpu,
             "--expand" => expand = true,
+            "--hide-macos" => hidden.macos = true,
+            "--hide-apple" => hidden.apple = true,
             "--top" => match args.next().and_then(|value| value.parse().ok()) {
                 Some(count) => top = count,
                 None => exit_with_usage(),
@@ -43,7 +48,7 @@ fn main() {
     monitor.refresh();
 
     let mut groups = Vec::new();
-    monitor.visible_groups(sort, &filter, &mut groups);
+    monitor.visible_groups(sort, &filter, hidden, &mut groups);
     let mut members = Vec::new();
 
     println!(

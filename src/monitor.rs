@@ -4,12 +4,14 @@
 //! when the process first appears. Each later sample costs one identity check
 //! per process plus one usage read for those the kernel lets us read.
 
+use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use libc::pid_t;
 
 use crate::group::{self, Key, Kind, Process};
+use crate::signature::SignatureCache;
 use crate::sys::{self, CpuTicks, Identity, MemoryStats};
 
 /// Stable for the life of a group; never reused.
@@ -144,6 +146,24 @@ impl Filter {
     }
 }
 
+/// The two visibility options, independent of the search text.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Hidden {
+    /// Hide the macOS group.
+    pub macos: bool,
+    /// Hide apps whose code is signed by Apple.
+    pub apple: bool,
+}
+
+/// Rows the visibility options leave out.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HiddenCounts {
+    /// Processes in hidden groups.
+    pub processes: usize,
+    /// Hidden application groups.
+    pub apps: usize,
+}
+
 /// A newcomer's state, kept apart from the [`Process`] used to group it.
 struct Fresh {
     identity: Identity,
@@ -166,6 +186,8 @@ pub struct Monitor {
     fresh_state: Vec<Fresh>,
     cpu_ticks: Option<CpuTicks>,
     summary: Summary,
+    /// Signatures of app bundles, read at most once per bundle.
+    signatures: RefCell<SignatureCache>,
     /// Set by [`Monitor::resume`]: the next sample is only a baseline.
     resuming: bool,
 }
@@ -431,23 +453,60 @@ impl Monitor {
             .is_some_and(|group| filter.matches(&group.name))
     }
 
-    /// Fills `out` with the groups that pass `filter`, in `sort` order.
-    pub fn visible_groups(&self, sort: Sort, filter: &Filter, out: &mut Vec<GroupId>) {
+    /// Fills `out` with the groups that pass `filter` and the visibility
+    /// options, in `sort` order. Hidden groups stay hidden during a search.
+    pub fn visible_groups(
+        &self,
+        sort: Sort,
+        filter: &Filter,
+        hidden: Hidden,
+        out: &mut Vec<GroupId>,
+    ) {
         out.clear();
         out.extend(
             self.groups
                 .values()
                 .filter(|group| {
-                    filter.matches(&group.name)
-                        || group.members.iter().any(|pid| {
-                            self.processes
-                                .get(pid)
-                                .is_some_and(|p| filter.matches_process(p))
-                        })
+                    !self.is_hidden(group, hidden)
+                        && (filter.matches(&group.name)
+                            || group.members.iter().any(|pid| {
+                                self.processes
+                                    .get(pid)
+                                    .is_some_and(|p| filter.matches_process(p))
+                            }))
                 })
                 .map(|group| group.id),
         );
         out.sort_by(|a, b| compare_groups(&self.groups[a], &self.groups[b], sort));
+    }
+
+    /// How many processes and apps the visibility options hide, whatever the
+    /// search text.
+    pub fn hidden_counts(&self, hidden: Hidden) -> HiddenCounts {
+        let mut counts = HiddenCounts::default();
+        for group in self.groups.values() {
+            if self.is_hidden(group, hidden) {
+                counts.processes += group.members.len();
+                if group.kind() == Kind::App {
+                    counts.apps += 1;
+                }
+            }
+        }
+        counts
+    }
+
+    fn is_hidden(&self, group: &TrackedGroup, hidden: Hidden) -> bool {
+        match group.kind() {
+            Kind::System => hidden.macos,
+            Kind::Other => false,
+            Kind::App => {
+                hidden.apple
+                    && group
+                        .key
+                        .bundle()
+                        .is_some_and(|bundle| self.signatures.borrow_mut().get(bundle).is_apple())
+            }
+        }
     }
 
     /// Fills `out` with the processes of group `id` shown under `filter`:
@@ -612,7 +671,12 @@ mod tests {
         let mut monitor = Monitor::new();
         monitor.refresh();
         let mut groups = Vec::new();
-        monitor.visible_groups(Sort::default(), &Filter::default(), &mut groups);
+        monitor.visible_groups(
+            Sort::default(),
+            &Filter::default(),
+            Hidden::default(),
+            &mut groups,
+        );
         assert_eq!(groups.len(), monitor.group_count());
         let memory = |id: &GroupId| monitor.group(*id).unwrap().readable_memory();
         assert!(groups.windows(2).all(|w| memory(&w[0]) >= memory(&w[1])));
@@ -623,12 +687,156 @@ mod tests {
             .name
             .clone();
         let filter = Filter::new(&name);
-        monitor.visible_groups(Sort::default(), &filter, &mut groups);
+        monitor.visible_groups(Sort::default(), &filter, Hidden::default(), &mut groups);
         assert!(!groups.is_empty());
         let mut members = Vec::new();
         for &id in &groups {
             monitor.visible_members(id, Sort::default(), &filter, &mut members);
             assert!(!members.is_empty());
         }
+    }
+
+    fn fake_monitor() -> Monitor {
+        let mut monitor = Monitor::default();
+        let groups = [
+            (1, Key::System, vec![1, 2, 3]),
+            (2, Key::App("/bin/ls".to_owned()), vec![4]),
+            (
+                3,
+                Key::App("/nonexistent/unsigned.app".to_owned()),
+                vec![5, 6],
+            ),
+            (4, Key::Other("node".to_owned()), vec![7]),
+        ];
+        for (id, key, members) in groups {
+            monitor.groups.insert(
+                id,
+                TrackedGroup {
+                    id,
+                    name: key.name(),
+                    key,
+                    members,
+                    cpu: 0.0,
+                    memory: 0,
+                    unreadable: 0,
+                    measured: 0,
+                    lowest_pid: 0,
+                },
+            );
+        }
+        monitor
+    }
+
+    fn visible_names(monitor: &Monitor, filter: &Filter, hidden: Hidden) -> Vec<String> {
+        let mut ids = Vec::new();
+        monitor.visible_groups(Sort::default(), filter, hidden, &mut ids);
+        ids.into_iter()
+            .map(|id| monitor.group(id).unwrap().name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn hide_options_hide_exactly_their_groups() {
+        let monitor = fake_monitor();
+        let all = visible_names(&monitor, &Filter::default(), Hidden::default());
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            monitor.hidden_counts(Hidden::default()),
+            HiddenCounts::default()
+        );
+
+        let macos = Hidden {
+            macos: true,
+            apple: false,
+        };
+        let names = visible_names(&monitor, &Filter::default(), macos);
+        assert!(!names.contains(&"macOS".to_owned()));
+        assert_eq!(names.len(), 3);
+        assert_eq!(
+            monitor.hidden_counts(macos),
+            HiddenCounts {
+                processes: 3,
+                apps: 0
+            }
+        );
+
+        // Hide Apple Apps hides the Apple-signed app, never the unsigned one
+        // nor a program outside an app bundle.
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        let names = visible_names(&monitor, &Filter::default(), apple);
+        assert!(!names.contains(&"ls".to_owned()));
+        assert!(names.contains(&"unsigned".to_owned()));
+        assert_eq!(names.len(), 3);
+        assert_eq!(
+            monitor.hidden_counts(apple),
+            HiddenCounts {
+                processes: 1,
+                apps: 1
+            }
+        );
+
+        let both = Hidden {
+            macos: true,
+            apple: true,
+        };
+        let names = visible_names(&monitor, &Filter::default(), both);
+        assert_eq!(names.len(), 2);
+        assert!(!names.contains(&"macOS".to_owned()));
+        assert!(!names.contains(&"ls".to_owned()));
+        assert_eq!(
+            monitor.hidden_counts(both),
+            HiddenCounts {
+                processes: 4,
+                apps: 1
+            }
+        );
+    }
+
+    #[test]
+    fn hidden_groups_stay_hidden_during_a_search() {
+        let monitor = fake_monitor();
+        let hidden = Hidden {
+            macos: true,
+            apple: false,
+        };
+        assert!(visible_names(&monitor, &Filter::new("macOS"), hidden).is_empty());
+        assert!(visible_names(&monitor, &Filter::new("macos"), hidden).is_empty());
+        assert_eq!(
+            visible_names(&monitor, &Filter::new("node"), hidden),
+            ["node"]
+        );
+    }
+
+    #[test]
+    fn signatures_are_read_once_across_visibility_queries() {
+        let mut monitor = Monitor::default();
+        monitor.groups.insert(
+            1,
+            TrackedGroup {
+                id: 1,
+                name: "ls".to_owned(),
+                key: Key::App("/bin/ls".to_owned()),
+                members: vec![1],
+                cpu: 0.0,
+                memory: 0,
+                unreadable: 0,
+                measured: 0,
+                lowest_pid: 0,
+            },
+        );
+        let hidden = Hidden {
+            macos: false,
+            apple: true,
+        };
+        let mut groups = Vec::new();
+        monitor.visible_groups(Sort::default(), &Filter::default(), hidden, &mut groups);
+        assert!(groups.is_empty());
+        assert_eq!(monitor.signatures.borrow().len(), 1);
+        monitor.visible_groups(Sort::default(), &Filter::default(), hidden, &mut groups);
+        monitor.hidden_counts(hidden);
+        assert_eq!(monitor.signatures.borrow().len(), 1, "still read only once");
     }
 }

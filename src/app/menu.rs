@@ -3,12 +3,12 @@
 //! the rest.
 
 use objc2::rc::Retained;
-use objc2::runtime::Sel;
+use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
 use objc2_foundation::{MainThreadMarker, NSString};
 
-pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
+pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     let bar = NSMenu::new(mtm);
 
     let app_menu = submenu(&bar, "monirust", mtm);
@@ -49,6 +49,20 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker) {
     add(&edit, "Find", sel!(focusSearch:), "f", mtm);
 
     let view = submenu(&bar, "View", mtm);
+    let hide_macos = add(
+        &view,
+        "Hide macOS Processes",
+        sel!(toggleHideMacOS:),
+        "",
+        mtm,
+    );
+    let hide_apple = add(&view, "Hide Apple Apps", sel!(toggleHideApple:), "", mtm);
+    // SAFETY: the controller outlives the menu bar.
+    unsafe {
+        hide_macos.setTarget(Some(target));
+        hide_apple.setTarget(Some(target));
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
     let quit = add(&view, "Quit Process…", sel!(quitProcess:), "q", mtm);
     quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
 
