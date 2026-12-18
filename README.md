@@ -163,8 +163,6 @@ that terminal. Rule 5 is where an unknown process stands out on its own row.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.
-- The first refresh after the window becomes visible again shows the average
-  CPU use over the time it was hidden.
 
 Open work is tracked in the [issues](https://github.com/alberba/monirust/issues).
 
