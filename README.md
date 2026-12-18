@@ -142,7 +142,15 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
+| Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
+
+**Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
+leaves out every app whose code is signed by Apple (Finder, Safari, Mail,
+Xcode…), wherever it is installed; apps signed by another developer and
+unsigned ones stay. Both options are remembered between launches, the
+toolbar's filter control shows when one is on, and the summary bar says how
+many processes and apps are hidden. Hidden rows stay hidden while searching.
 
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
@@ -158,6 +166,8 @@ cargo run --release --bin monirust-cli -- --cpu            # sorted by CPU
 cargo run --release --bin monirust-cli -- --expand         # list the processes inside each group
 cargo run --release --bin monirust-cli -- --top 15         # only the first 15 groups
 cargo run --release --bin monirust-cli -- --filter brave   # only matching groups and processes
+cargo run --release --bin monirust-cli -- --hide-macos     # drop the macOS group
+cargo run --release --bin monirust-cli -- --hide-apple     # drop apps whose code is signed by Apple
 ```
 
 `cargo install --path .` installs both `monirust` and `monirust-cli`.
