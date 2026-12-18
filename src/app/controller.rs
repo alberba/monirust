@@ -1834,6 +1834,7 @@ fn toolbar_items() -> Retained<NSArray<NSString>> {
         ns_string!("quit"),
         space,
         ns_string!("views"),
+        space,
         ns_string!("filter"),
         ns_string!("search"),
     ])

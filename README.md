@@ -73,7 +73,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 ## Views
 
 The toolbar's All / CPU / Memory selector (also View › All / CPU / Memory,
-⌘1, ⌘2, ⌘3) shows the same processes in three ways:
+⌘1, ⌘2, ⌘3) shows the same processes in three ways. It sits centred in the
+toolbar as in Activity Monitor, collapsing to a compact menu or moving into
+the toolbar's overflow menu when the window is too narrow:
 
 | View | Columns | Bottom panel |
 | --- | --- | --- |
@@ -179,7 +181,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 
 | Action | How |
 | --- | --- |
-| Switch views | All / CPU / Memory in the toolbar, or View › All / CPU / Memory (⌘1, ⌘2, ⌘3) |
+| Switch views | The centred All / CPU / Memory selector in the toolbar, or View › All / CPU / Memory (⌘1, ⌘2, ⌘3) |
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |

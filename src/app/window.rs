@@ -4,9 +4,9 @@ use std::cell::RefCell;
 
 use monirust::monitor::Sort;
 use monirust::views::{Panel, View};
-use objc2::MainThreadOnly;
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox, NSBoxType, NSColor, NSFont,
     NSFontWeightRegular, NSOutlineView, NSScrollView, NSTableViewColumnAutoresizingStyle,
@@ -14,7 +14,8 @@ use objc2_app_kit::{
     NSToolbarDisplayMode, NSView, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSSortDescriptor, NSString, ns_string,
+    MainThreadMarker, NSArray, NSPoint, NSRect, NSSet, NSSize, NSSortDescriptor, NSString,
+    ns_string,
 };
 
 use super::cells::{Col, ROW_HEIGHT};
@@ -65,6 +66,19 @@ pub struct Ui {
     pub summary: RefCell<SummaryBar>,
 }
 
+/// Centers `identifier` in the toolbar. `centeredItemIdentifiers` is macOS
+/// 13+; the app still runs on macOS 11 and 12, where the older single-item
+/// property (macOS 10.14+) does the same.
+fn center_toolbar_item(toolbar: &NSToolbar, identifier: &NSString) {
+    if toolbar.respondsToSelector(sel!(setCenteredItemIdentifiers:)) {
+        let identifiers = NSSet::setWithObject(identifier);
+        toolbar.setCenteredItemIdentifiers(&identifiers);
+    } else {
+        #[allow(deprecated)]
+        toolbar.setCenteredItemIdentifier(Some(identifier));
+    }
+}
+
 pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMarker) -> Ui {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 560.0));
     // SAFETY: released-when-closed is turned off right below.
@@ -94,6 +108,7 @@ pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMa
     toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
     window.setToolbarStyle(NSWindowToolbarStyle::Unified);
     window.setToolbar(Some(&toolbar));
+    center_toolbar_item(&toolbar, ns_string!("views"));
 
     let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
     let width = frame.size.width;

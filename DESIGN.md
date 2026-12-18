@@ -88,7 +88,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ### Window and toolbar
 
-Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; flexible space; the view selector (a system segmented control with All, CPU and Memory); flexible space; the filter control; the search field. Closing the window quits the app, so nothing keeps running in the background.
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; a flexible space; the view selector (a system segmented control with All, CPU and Memory) centred in the window; a flexible space; the filter control and the search field. The selector is registered as the toolbar's centred item (`NSToolbar.centeredItemIdentifiers`, macOS 13+; the app falls back to the older single centred item on macOS 11 and 12), so it stays centred relative to the window instead of to the items beside it. When the toolbar is tight, AppKit collapses the selector to a compact All menu in place, still centred; at narrower widths items move into the overflow menu at the right, whose View entries select and check the current view. Closing the window quits the app, so nothing keeps running in the background.
 
 ### Views
 
@@ -242,7 +242,7 @@ Where each part of this reference lives in the code:
 
 | Part | File |
 | --- | --- |
-| Window, toolbar, view selector, summary bar | `src/app/window.rs` |
+| Window, toolbar layout, centred view selector, summary bar | `src/app/window.rs` |
 | Columns, cell views, row height, fonts | `src/app/cells.rs` |
 | Data source, refresh, search, sort, filters, toolbar items, view switching | `src/app/controller.rs` |
 | Visibility filtering and hidden counts | `src/monitor.rs` |
