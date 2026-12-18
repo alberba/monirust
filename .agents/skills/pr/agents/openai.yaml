@@ -1,0 +1,4 @@
+interface:
+  display_name: "PR"
+  short_description: "Cuerpo de PR con resumen, evidencia y riesgos"
+  default_prompt: "Usa $pr para redactar la descripción de esta PR."

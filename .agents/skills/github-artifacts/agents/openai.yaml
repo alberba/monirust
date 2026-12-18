@@ -1,0 +1,4 @@
+interface:
+  display_name: "Artifacts de GitHub"
+  short_description: "Lee y publica artifacts en issues y PRs"
+  default_prompt: "Usa $github-artifacts para publicar este material como artifact de la issue o de la PR."

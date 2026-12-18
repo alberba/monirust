@@ -1,0 +1,54 @@
+{
+  "skills": {
+    "codebase-design": {
+      "commit": "61703f8f71d668e40369940cc95e0d758d02e67b",
+      "computedHash": "d40f025dc1b0f2020663260f38f2bcb8d6ed3523afb11e5fda624b01238677e8",
+      "skillPath": "skills/engineering/codebase-design/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "create-issue": {
+      "commit": "c986618e207a024689ed67ae853d983078e88ead",
+      "computedHash": "0a8901211d1071aa3144f1682cbf6e406d85204d4979eb28a4033cc225f9bea9",
+      "skillPath": "skills/create-issue/SKILL.md",
+      "source": "alberba/skills",
+      "sourceType": "github"
+    },
+    "github-artifacts": {
+      "commit": "c986618e207a024689ed67ae853d983078e88ead",
+      "computedHash": "69c0d7d8143bdae1f1e533d3bc2ad3a6f5045589b6d211be5f21f42e0c992810",
+      "skillPath": "skills/github-artifacts/SKILL.md",
+      "source": "alberba/skills",
+      "sourceType": "github"
+    },
+    "improve-codebase-architecture": {
+      "commit": "61703f8f71d668e40369940cc95e0d758d02e67b",
+      "computedHash": "ba3c687d1f7e318ce14494332edac52d2ee8acc79ed5026b2772ee2fbc4212d3",
+      "skillPath": "skills/engineering/improve-codebase-architecture/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "pr": {
+      "commit": "c986618e207a024689ed67ae853d983078e88ead",
+      "computedHash": "64e4bd5d3b298c3496d7e3fc3368b28cca01145bc9359a9f30bd2175c666aa9e",
+      "skillPath": "skills/pr/SKILL.md",
+      "source": "alberba/skills",
+      "sourceType": "github"
+    },
+    "retro": {
+      "commit": "61703f8f71d668e40369940cc95e0d758d02e67b",
+      "computedHash": "b8a9784599cae6ee8fcb214ae02ed857a1b36503ea1bc82bbe9fd8c149a87aaf",
+      "skillPath": "skills/engineering/retro/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    },
+    "triage": {
+      "commit": "61703f8f71d668e40369940cc95e0d758d02e67b",
+      "computedHash": "4342a07c9ebe0696713ec93a883c46e56503a587a34d824fabab5ca61e3bdfbb",
+      "skillPath": "skills/engineering/triage/SKILL.md",
+      "source": "mattpocock/skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}
