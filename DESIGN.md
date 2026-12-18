@@ -119,6 +119,10 @@ View › Search the Web for “name” (⇧⌘G) and the row's context menu, abo
 - Body: what Quit does (asks the app or process to close as it normally would), what Force Quit does (stops it at once, unsaved changes are lost), and how many processes belong to another user and will keep running. A group row stands for the whole app: quitting it also quits members that Hide Apple Apps keeps out of the table, and the body says how many.
 - If some processes refuse for lack of rights, a second sheet says how many and why.
 
+### What's New sheet
+
+`NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. Body: the release notes of the running version in plain system text, one block per item with a short title above a sentence. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; the last version that ran is kept in `NSUserDefaults`. Nothing is fetched from the network.
+
 ### Summary bar
 
 Three panels below the table, spread evenly, labels in secondary text on the left and figures aligned right:
@@ -129,7 +133,7 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout.
 
 ## Do and don't
 
@@ -203,6 +207,8 @@ Where each part of this reference lives in the code:
 | Code-signature classification (Apple, Developer ID, App Store, ad hoc, unsigned) | `src/signature.rs` |
 | Confirmation sheet and quitting | `src/app/quit.rs` |
 | Search the Web | `src/app/web.rs` |
+| What's New sheet and launch record | `src/app/whats_new.rs` |
+| Release notes parsing and launch rule | `src/release_notes.rs`, `release-notes/README.md` |
 | Menu bar | `src/app/menu.rs` |
 | Number formats | `src/format.rs` |
 | App icon rendering | `examples/render_icon.rs`, `scripts/bundle.sh` |

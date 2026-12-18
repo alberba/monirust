@@ -6,6 +6,7 @@ mod menu;
 mod quit;
 mod rows;
 mod web;
+mod whats_new;
 mod window;
 
 use objc2::runtime::ProtocolObject;

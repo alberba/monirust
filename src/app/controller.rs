@@ -44,6 +44,7 @@ use super::cells::Col;
 use super::quit;
 use super::rows::Row;
 use super::web;
+use super::whats_new;
 use super::window::{self, Ui};
 
 /// Seconds between samples while the window is visible.
@@ -355,6 +356,11 @@ define_class!(
         fn show_quit_failure(&self, message: &NSString) {
             quit::show_failure(self, message);
         }
+
+        #[unsafe(method(whatsNew:))]
+        fn whats_new(&self, _sender: Option<&AnyObject>) {
+            whats_new::show(self);
+        }
     }
 
     unsafe impl NSObjectProtocol for Controller {}
@@ -371,6 +377,7 @@ define_class!(
             ui.window.makeKeyAndOrderFront(None);
             self.start_timer();
             NSApplication::sharedApplication(mtm).activate();
+            whats_new::show_on_update(self);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
