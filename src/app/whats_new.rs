@@ -146,6 +146,9 @@ pub fn notes_view(mtm: MainThreadMarker, notes: &str, max_height: f64) -> Retain
         NSSize::new(NOTES_WIDTH, height),
     ));
     text.setMaxSize(NSSize::new(NOTES_WIDTH, height));
+    // Replacing the text leaves the selection at its end; the sheet makes the
+    // selectable text first responder and would scroll that end into view.
+    text.setSelectedRange(NSRange::new(0, 0));
 
     if height <= max_height {
         // SAFETY: NSTextView is a kind of NSView.
@@ -161,6 +164,9 @@ pub fn notes_view(mtm: MainThreadMarker, notes: &str, max_height: f64) -> Retain
         scroll.setHasHorizontalScroller(false);
         scroll.setAutohidesScrollers(true);
         scroll.setDocumentView(Some(&text));
+        let clip = scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(0.0, 0.0));
+        scroll.reflectScrolledClipView(&clip);
         // SAFETY: NSScrollView is a kind of NSView.
         unsafe { Retained::cast_unchecked::<NSView>(scroll) }
     }
