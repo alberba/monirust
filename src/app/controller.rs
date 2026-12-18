@@ -17,6 +17,7 @@ use std::fmt::Write;
 
 use libc::pid_t;
 use monirust::diff::{Differ, Op};
+use monirust::expansion::Expansion;
 use monirust::format::{Cpu, MISSING, Memory};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Monitor, Sort};
@@ -78,6 +79,8 @@ pub struct State {
     icons: HashMap<IconKey, Retained<NSImage>>,
     /// Groups the search expanded, to collapse again when it changes.
     auto_expanded: Vec<GroupId>,
+    /// Groups the user had expanded that a search has hidden for now.
+    expansion: Expansion<GroupId>,
     decimal: char,
     summary_text: [String; 3],
     // Buffers reused on every refresh.
@@ -110,6 +113,7 @@ impl State {
             shown: HashMap::new(),
             icons: HashMap::new(),
             auto_expanded: Vec::new(),
+            expansion: Expansion::default(),
             decimal,
             summary_text: Default::default(),
             text: String::new(),
@@ -243,6 +247,7 @@ impl State {
             Row::Group(id) => monitor.group(id).is_some(),
             Row::Process(pid) => monitor.process(pid).is_some(),
         };
+        self.expansion.retain(|&id| monitor.group(id).is_some());
         self.items.retain(|row, _| exists(row));
         self.shown.retain(|row, _| exists(row));
         self.icons.retain(|key, _| match *key {
@@ -657,16 +662,40 @@ impl Controller {
                 .group_differ
                 .diff(&state.root, &state.next_groups, &mut state.group_ops);
         }
+        // Groups that come back and were open when they left.
+        let mut reopen: Vec<GroupId> = Vec::new();
         let count = self.state().group_ops.len();
         for index in 0..count {
+            let op = self.state().group_ops[index];
+            // The outline forgets the expansion of a removed row: note it.
+            let expanded = if let Op::Remove(at) = op {
+                let item = {
+                    let mut state = self.ivars().state.borrow_mut();
+                    let id = state.root[at];
+                    state.item(Row::Group(id))
+                };
+                // SAFETY: the item is a row of this outline.
+                Some(unsafe { outline.isItemExpanded(Some(&item)) })
+            } else {
+                None
+            };
             let op = {
                 let mut guard = self.ivars().state.borrow_mut();
                 let state = &mut *guard;
-                let op = state.group_ops[index];
-                if let Op::Remove(at) = op {
-                    // The outline forgets the children of a removed row.
-                    let id = state.root[at];
-                    state.children.remove(&id);
+                match op {
+                    Op::Remove(at) => {
+                        let id = state.root[at];
+                        // The outline forgets the children of a removed row.
+                        state.children.remove(&id);
+                        let by_search = state.auto_expanded.contains(&id);
+                        state.expansion.hide(id, expanded == Some(true), by_search);
+                    }
+                    Op::Insert(_, id) => {
+                        if state.expansion.show(id) {
+                            reopen.push(id);
+                        }
+                    }
+                    Op::Move { .. } => {}
                 }
                 op.apply(&mut state.root);
                 op
@@ -735,6 +764,11 @@ impl Controller {
 
         if updating {
             outline.endUpdates();
+        }
+        for id in reopen {
+            let item = self.ivars().state.borrow_mut().item(Row::Group(id));
+            // SAFETY: the item is a row of this outline, just inserted.
+            unsafe { outline.expandItem(Some(&item)) };
         }
     }
 
