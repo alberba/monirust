@@ -307,7 +307,18 @@ fn series_points(
             continue;
         }
         let x = x0 + index as f64;
-        if points.is_empty() && x > 0.0 {
+        let (lower, upper) = bounds(sample);
+        if points.is_empty() && x > 0.0 && x < 1.0 {
+            // A full history in a fractional width: the oldest sample sits
+            // less than a column from the edge, so hold it there instead of
+            // ramping up from zero.
+            points.push(SeriesPoint {
+                x: 0.0,
+                lower,
+                upper,
+                ink: sample.ink,
+            });
+        } else if points.is_empty() && x >= 1.0 {
             points.push(SeriesPoint {
                 x: 0.0,
                 lower: 0.0,
@@ -324,7 +335,6 @@ fn series_points(
                 });
             }
         }
-        let (lower, upper) = bounds(sample);
         points.push(SeriesPoint {
             x,
             lower,

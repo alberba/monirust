@@ -130,15 +130,17 @@ pub fn rate(value: f32, decimal: char) -> String {
     }
     let bytes = f64::from(value);
     let mut out = String::new();
-    if bytes < KB {
+    // Each unit is chosen after rounding, so 1023.8 B/s reads 1.0 KB/s and
+    // not 1024 B/s.
+    let kb_tenths = (bytes / KB * 10.0).round() as u64;
+    let mb_tenths = (bytes / MB * 10.0).round() as u64;
+    if (bytes.round() as u64) < 1024 {
         let _ = write!(out, "{} B/s", bytes.round() as u64);
-    } else if bytes < MB {
-        let tenths = (bytes / KB * 10.0).round() as u64;
-        write_fixed(&mut out, tenths / 10, tenths % 10, 1, decimal);
+    } else if kb_tenths < 10_240 {
+        write_fixed(&mut out, kb_tenths / 10, kb_tenths % 10, 1, decimal);
         out.push_str(" KB/s");
-    } else if bytes < GB {
-        let tenths = (bytes / MB * 10.0).round() as u64;
-        write_fixed(&mut out, tenths / 10, tenths % 10, 1, decimal);
+    } else if mb_tenths < 10_240 {
+        write_fixed(&mut out, mb_tenths / 10, mb_tenths % 10, 1, decimal);
         out.push_str(" MB/s");
     } else {
         let hundredths = (bytes / GB * 100.0).round() as u64;
@@ -221,6 +223,8 @@ mod tests {
         assert_eq!(rate(f32::NAN, '.'), "0 B/s");
         assert_eq!(rate(512.4, '.'), "512 B/s");
         assert_eq!(rate(1024.0, '.'), "1.0 KB/s");
+        assert_eq!(rate(1023.8, '.'), "1.0 KB/s");
+        assert_eq!(rate(1024.0 * 1023.96, '.'), "1.0 MB/s");
         assert_eq!(rate(1024.0, ','), "1,0 KB/s");
         assert_eq!(rate(1.2 * 1024.0 * 1024.0, '.'), "1.2 MB/s");
         assert_eq!(rate(1.5 * 1024.0 * 1024.0 * 1024.0, '.'), "1.50 GB/s");

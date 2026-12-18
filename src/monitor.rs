@@ -1009,17 +1009,6 @@ impl Monitor {
         &self.summary
     }
 
-    /// True when the last [`refresh`] computed machine CPU shares over a
-    /// fresh interval. False after [`resume`] or after a view that did not
-    /// sample machine CPU: that sample only set the baseline and kept the
-    /// previous shares.
-    ///
-    /// [`refresh`]: Monitor::refresh
-    /// [`resume`]: Monitor::resume
-    pub fn cpu_shares_fresh(&self) -> bool {
-        self.summary.fresh.system_cpu
-    }
-
     pub fn process_count(&self) -> usize {
         self.processes.len()
     }
@@ -1750,7 +1739,7 @@ mod tests {
         assert_eq!(me.cpu, None, "no average over the pause");
         assert!(me.memory.is_some(), "memory is current");
         assert!(
-            !monitor.cpu_shares_fresh(),
+            !monitor.summary().fresh.system_cpu,
             "machine shares kept from before the pause are not fresh"
         );
         assert!(
@@ -1869,7 +1858,10 @@ mod tests {
             monitor.summary().cpu_idle,
         );
 
-        assert!(monitor.cpu_shares_fresh(), "first sample covers since boot");
+        assert!(
+            monitor.summary().fresh.system_cpu,
+            "first sample covers since boot"
+        );
 
         // Switch to Memory view: machine CPU figures are no longer read.
         let memory_view = Needs {
@@ -1878,7 +1870,7 @@ mod tests {
             ..Needs::NONE
         };
         monitor.refresh(memory_view);
-        assert!(!monitor.cpu_shares_fresh());
+        assert!(!monitor.summary().fresh.system_cpu);
         assert!(monitor.summary().fresh.system_memory);
         assert!(!monitor.summary().fresh.system_cpu);
 
@@ -1893,7 +1885,7 @@ mod tests {
             ),
             shares
         );
-        assert!(!monitor.cpu_shares_fresh());
+        assert!(!monitor.summary().fresh.system_cpu);
         // The next sample measures a fresh interval. Resetting the stored
         // baseline ticks makes the test independent of the clock's tick rate.
         monitor.cpu_ticks = Some(CpuTicks::default());
@@ -1901,7 +1893,7 @@ mod tests {
         let total =
             monitor.summary().cpu_user + monitor.summary().cpu_system + monitor.summary().cpu_idle;
         assert!((total - 100.0).abs() < 0.5);
-        assert!(monitor.cpu_shares_fresh());
+        assert!(monitor.summary().fresh.system_cpu);
     }
 
     #[test]
