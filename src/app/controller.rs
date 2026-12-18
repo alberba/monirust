@@ -18,7 +18,7 @@ use std::fmt::Write;
 use libc::pid_t;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
-use monirust::format::{Cpu, CpuTime, MISSING, Memory};
+use monirust::format::{Cpu, CpuTime, MISSING, Memory, Rate};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
 use monirust::sys::{self, Identity};
@@ -75,6 +75,10 @@ struct Shown {
     threads: Option<u64>,
     memory: Option<Memory>,
     compressed: Option<Memory>,
+    bytes_written: Option<Memory>,
+    bytes_read: Option<Memory>,
+    write_rate: Option<Rate>,
+    read_rate: Option<Rate>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -209,6 +213,10 @@ impl State {
                         threads: figures.readable_threads(),
                         memory: figures.readable_memory().map(Memory::new),
                         compressed: figures.readable_compressed().map(Memory::new),
+                        bytes_written: figures.readable_bytes_written().map(Memory::new),
+                        bytes_read: figures.readable_bytes_read().map(Memory::new),
+                        write_rate: figures.readable_write_rate().map(Rate::new),
+                        read_rate: figures.readable_read_rate().map(Rate::new),
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -224,6 +232,10 @@ impl State {
                     threads: process.threads.map(u64::from),
                     memory: process.memory.map(Memory::new),
                     compressed: process.compressed.map(Memory::new),
+                    bytes_written: process.bytes_written.map(Memory::new),
+                    bytes_read: process.bytes_read.map(Memory::new),
+                    write_rate: process.write_rate.map(Rate::new),
+                    read_rate: process.read_rate.map(Rate::new),
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -290,6 +302,34 @@ impl State {
             },
             Col::CompressedMemory => match shown.compressed {
                 Some(memory) => memory.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::BytesWritten => match shown.bytes_written {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::BytesRead => match shown.bytes_read {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::WriteRate => match shown.write_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReadRate => match shown.read_rate {
+                Some(rate) => rate.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
                     return true;
@@ -555,6 +595,11 @@ define_class!(
             let ui = self.ui();
             ui.window.makeKeyAndOrderFront(None);
             self.start_timer();
+            if views::VIEWS[index].needs().system_disk {
+                // The first machine disk sample only sets the baseline; take
+                // a fresh interval shortly after so rates appear at once.
+                self.refresh_after(RESUME_DELAY);
+            }
             NSApplication::sharedApplication(mtm).activate();
             whats_new::show_on_update(self, previous_install);
             updater::check_at_launch(self);
@@ -1717,9 +1762,11 @@ impl Controller {
         }
         self.refresh_for_switch();
         self.restore_outline(saved);
-        if !old_needs.system_cpu && new_needs.system_cpu {
-            // The first machine CPU sample after another view is only a
-            // baseline; take a fresh interval shortly after.
+        if (!old_needs.system_cpu && new_needs.system_cpu)
+            || (!old_needs.system_disk && new_needs.system_disk)
+        {
+            // The first machine CPU or disk sample after another view is
+            // only a baseline; take a fresh interval shortly after.
             self.refresh_after(RESUME_DELAY);
         }
     }
