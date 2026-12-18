@@ -951,6 +951,46 @@ pub struct MemoryStats {
     pub swap_used: u64,
 }
 
+/// The system's memory pressure level, as `memory_pressure` and Activity
+/// Monitor report it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MemoryPressure {
+    #[default]
+    Normal,
+    Warning,
+    Critical,
+}
+
+impl MemoryPressure {
+    /// Maps `kern.memorystatus_vm_pressure_level` to the three public levels.
+    /// The kernel reports a bit mask: 1 normal, 2 warning, 4 critical.
+    pub fn from_level(level: i32) -> Self {
+        if level & 4 != 0 {
+            MemoryPressure::Critical
+        } else if level & 2 != 0 {
+            MemoryPressure::Warning
+        } else {
+            MemoryPressure::Normal
+        }
+    }
+
+    /// Palette index for graphs: 0 normal, 1 warning, 2 critical.
+    pub fn index(self) -> u8 {
+        match self {
+            MemoryPressure::Normal => 0,
+            MemoryPressure::Warning => 1,
+            MemoryPressure::Critical => 2,
+        }
+    }
+}
+
+/// Current memory pressure level, from the kernel's sysctl. Falls back to
+/// normal if the sysctl is unavailable.
+pub fn memory_pressure() -> MemoryPressure {
+    sysctl_value::<i32>(c"kern.memorystatus_vm_pressure_level")
+        .map_or(MemoryPressure::Normal, MemoryPressure::from_level)
+}
+
 pub fn memory_stats() -> Option<MemoryStats> {
     let mut vm = VmStatistics64::default();
     let mut count = (size_of::<VmStatistics64>() / size_of::<c_int>()) as u32;
@@ -1082,6 +1122,23 @@ mod tests {
         let memory = memory_stats().expect("memory stats");
         assert!(memory.physical > 0 && memory.used > 0 && memory.used <= memory.physical);
         assert!(cpu_ticks().is_some_and(|ticks| ticks.idle > 0));
+        assert!(matches!(
+            memory_pressure(),
+            MemoryPressure::Normal | MemoryPressure::Warning | MemoryPressure::Critical
+        ));
+    }
+
+    #[test]
+    fn pressure_level_maps_the_kernel_bits() {
+        assert_eq!(MemoryPressure::from_level(1), MemoryPressure::Normal);
+        assert_eq!(MemoryPressure::from_level(2), MemoryPressure::Warning);
+        assert_eq!(MemoryPressure::from_level(4), MemoryPressure::Critical);
+        assert_eq!(MemoryPressure::from_level(3), MemoryPressure::Warning);
+        assert_eq!(MemoryPressure::from_level(5), MemoryPressure::Critical);
+        assert_eq!(MemoryPressure::from_level(0), MemoryPressure::Normal);
+        assert_eq!(MemoryPressure::Normal.index(), 0);
+        assert_eq!(MemoryPressure::Warning.index(), 1);
+        assert_eq!(MemoryPressure::Critical.index(), 2);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //! stay as they are.
 
 use crate::format::{MISSING, Memory};
+use crate::history::{GraphSpec, Ink, Mode, Reading};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
 
 /// One panel of the bottom summary bar.
@@ -170,6 +171,68 @@ pub struct Counts {
     pub apps: usize,
 }
 
+/// A history graph of the bottom panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GraphKind {
+    /// CPU load over time: user and system stacked as shares of the machine.
+    Cpu,
+    /// Memory pressure over time: memory used as a share of physical memory,
+    /// coloured by the system's pressure level.
+    Memory,
+}
+
+impl GraphKind {
+    /// How this graph is drawn: series count, stacking and colours.
+    pub fn spec(self) -> GraphSpec {
+        match self {
+            GraphKind::Cpu => GraphSpec {
+                mode: Mode::Stacked,
+                series: 2,
+                inks: &[Ink::Blue, Ink::Red],
+                per_sample_ink: false,
+            },
+            GraphKind::Memory => GraphSpec {
+                mode: Mode::Overlaid,
+                series: 1,
+                inks: &[Ink::Green, Ink::Yellow, Ink::Red],
+                per_sample_ink: true,
+            },
+        }
+    }
+
+    /// One sample of this graph from the current whole-machine summary.
+    pub fn reading(self, summary: &Summary) -> Reading {
+        match self {
+            GraphKind::Cpu => {
+                Reading::new(&[summary.cpu_user / 100.0, summary.cpu_system / 100.0], 0)
+            }
+            GraphKind::Memory => {
+                let physical = summary.memory.physical;
+                let used = if physical == 0 {
+                    0.0
+                } else {
+                    summary.memory.used as f32 / physical as f32
+                };
+                Reading::new(&[used], summary.pressure.index())
+            }
+        }
+    }
+
+    /// Whole-machine figures this graph shows.
+    pub fn needs(self) -> Needs {
+        match self {
+            GraphKind::Cpu => Needs {
+                system_cpu: true,
+                ..Needs::NONE
+            },
+            GraphKind::Memory => Needs {
+                system_memory: true,
+                ..Needs::NONE
+            },
+        }
+    }
+}
+
 /// A selectable view of the same processes, with its own columns, sort and
 /// bottom panels.
 #[derive(Debug, Clone, Copy)]
@@ -186,6 +249,9 @@ pub struct View {
     pub default_sort: Sort,
     /// Panels of the bottom summary bar, left to right.
     pub panels: &'static [Panel],
+    /// History graphs of the bottom panel, in priority order: if the window
+    /// is too narrow for all of them, the later ones are left out.
+    pub graphs: &'static [GraphKind],
 }
 
 impl View {
@@ -195,9 +261,13 @@ impl View {
             .columns
             .iter()
             .fold(Needs::NONE, |needs, &column| needs.union(column.needs()));
-        self.panels
+        let panels = self
+            .panels
             .iter()
-            .fold(columns, |needs, &panel| needs.union(panel.needs()))
+            .fold(columns, |needs, &panel| needs.union(panel.needs()));
+        self.graphs
+            .iter()
+            .fold(panels, |needs, &graph| needs.union(graph.needs()))
     }
 }
 
@@ -247,6 +317,7 @@ pub const ALL: View = View {
         ascending: false,
     },
     panels: &[Panel::Cpu, Panel::Memory, Panel::Counts],
+    graphs: &[GraphKind::Cpu, GraphKind::Memory],
 };
 
 /// Processor-focused view with CPU time, threads and machine thread count.
@@ -267,6 +338,7 @@ pub const CPU: View = View {
         ascending: false,
     },
     panels: &[Panel::Cpu, Panel::Threads, Panel::Processes],
+    graphs: &[GraphKind::Cpu],
 };
 
 /// Memory-focused view with compressed memory and machine memory figures.
@@ -286,6 +358,7 @@ pub const MEMORY: View = View {
         ascending: false,
     },
     panels: &[Panel::Memory],
+    graphs: &[GraphKind::Memory],
 };
 
 /// Every view, in toolbar and View menu order.
@@ -355,6 +428,54 @@ mod tests {
         assert_eq!(ALL.panels, &[Panel::Cpu, Panel::Memory, Panel::Counts]);
         assert_eq!(CPU.panels, &[Panel::Cpu, Panel::Threads, Panel::Processes]);
         assert_eq!(MEMORY.panels, &[Panel::Memory]);
+        assert_eq!(ALL.graphs, &[GraphKind::Cpu, GraphKind::Memory]);
+        assert_eq!(CPU.graphs, &[GraphKind::Cpu]);
+        assert_eq!(MEMORY.graphs, &[GraphKind::Memory]);
+    }
+
+    #[test]
+    fn graphs_are_stacked_or_per_sample_and_use_semantic_inks() {
+        let cpu = GraphKind::Cpu.spec();
+        assert_eq!(cpu.mode, Mode::Stacked);
+        assert_eq!(cpu.series, 2);
+        assert_eq!(cpu.inks, &[Ink::Blue, Ink::Red]);
+        assert!(!cpu.per_sample_ink);
+
+        let memory = GraphKind::Memory.spec();
+        assert_eq!(memory.series, 1);
+        assert_eq!(memory.inks, &[Ink::Green, Ink::Yellow, Ink::Red]);
+        assert!(memory.per_sample_ink);
+    }
+
+    #[test]
+    fn graph_readings_come_from_the_summary() {
+        let summary = Summary {
+            cpu_user: 25.0,
+            cpu_system: 10.0,
+            cpu_idle: 65.0,
+            memory: MemoryStats {
+                physical: 1000,
+                used: 400,
+                cached: 100,
+                swap_used: 50,
+            },
+            pressure: crate::sys::MemoryPressure::Warning,
+            threads: None,
+        };
+        let cpu = GraphKind::Cpu.reading(&summary);
+        assert!((cpu.values[0] - 0.25).abs() < 1e-6);
+        assert!((cpu.values[1] - 0.10).abs() < 1e-6);
+        let memory = GraphKind::Memory.reading(&summary);
+        assert!((memory.values[0] - 0.4).abs() < 1e-6);
+        assert_eq!(memory.ink, 1, "warning is the second palette colour");
+
+        let mut critical = summary;
+        critical.pressure = crate::sys::MemoryPressure::Critical;
+        assert_eq!(GraphKind::Memory.reading(&critical).ink, 2);
+        critical.pressure = crate::sys::MemoryPressure::Normal;
+        assert_eq!(GraphKind::Memory.reading(&critical).ink, 0);
+        critical.memory.physical = 0;
+        assert_eq!(GraphKind::Memory.reading(&critical).values[0], 0.0);
     }
 
     #[test]
@@ -414,6 +535,7 @@ mod tests {
                 cached: 2_983_294 * 1024,
                 swap_used: 2 * 1024 * 1024 * 1024 + 512 * 1024 * 1024,
             },
+            pressure: crate::sys::MemoryPressure::Normal,
             threads: Some(4110),
         };
         let counts = Counts {

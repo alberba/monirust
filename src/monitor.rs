@@ -14,7 +14,7 @@ use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::group::{self, Key, Kind, Process};
 use crate::signature::{Signature, SignatureCache};
-use crate::sys::{self, CpuTicks, Identity, MemoryStats};
+use crate::sys::{self, CpuTicks, Identity, MemoryPressure, MemoryStats};
 
 /// Stable for the life of a group; never reused.
 pub type GroupId = u64;
@@ -158,6 +158,8 @@ pub struct Summary {
     pub cpu_system: f32,
     pub cpu_idle: f32,
     pub memory: MemoryStats,
+    /// Memory pressure level sampled with the memory figures.
+    pub pressure: MemoryPressure,
     /// Threads running on the whole machine, when the view shows them.
     pub threads: Option<u64>,
 }
@@ -896,6 +898,7 @@ impl Monitor {
         if let Some(memory) = sys::memory_stats() {
             self.summary.memory = memory;
         }
+        self.summary.pressure = sys::memory_pressure();
     }
 
     /// Abandoned processes visible under the hide options.
