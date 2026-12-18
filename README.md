@@ -12,7 +12,7 @@
 ### Your Mac runs 600 processes. You only care about 30 apps.
 
 **monirust** is the activity monitor that adds it all up:<br>
-one row per app, with the CPU and memory of every helper it spawns.
+one row per app, with the CPU, memory, disk and network of every helper it spawns.
 
 [**Get it**](#install) · [How it groups](#how-processes-are-grouped) · [Why it is light](#light-by-design)
 
@@ -64,23 +64,27 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   left running after it quit are marked **Abandoned** and can be quit together.
 - **Look at one resource at a time.** All keeps today's table; CPU adds CPU
   Time, Threads and the machine's thread count; Memory adds Compressed Memory
-  and the machine's memory figures; Network adds bytes sent and received and
-  their rates per second, per process and app. The whole machine stays below
-  the table.
+  and the machine's memory figures; Disk adds Bytes Written and Bytes Read per
+  process (since it started), Write/s and Read/s over the last interval, and
+  the machine's disk throughput and totals; Network adds bytes sent and
+  received and their rates per second, per process and app. The whole machine
+  stays below the table.
 - **The whole machine at a glance.** Each view has its own bottom panel: CPU
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
-  Memory; whole-machine network rates and totals in Network. Beside the
-  figures, a history graph scrolls one point per sample: CPU load with system
-  and user stacked, memory pressure (the share the system reports as under
-  pressure) coloured green, orange or red by the system's pressure level, and
-  network rates with bytes sent and received overlaid.
+  Memory; data read and written per second and since boot in Disk;
+  whole-machine network rates and totals in Network. Beside the figures, a
+  history graph scrolls one point per sample: CPU load with system and user
+  stacked, memory pressure (the share the system reports as under pressure)
+  coloured green, orange or red by the system's pressure level, disk
+  throughput with reads and writes stacked, and network rates with bytes sent
+  and received overlaid.
 
 ## Views
 
-The toolbar's All / CPU / Memory / Network selector (also
-View › All / CPU / Memory / Network, ⌘1, ⌘2, ⌘3, ⌘5) shows the same processes
-in four ways. It sits centred in the toolbar as in Activity Monitor,
+The toolbar's All / CPU / Memory / Disk / Network selector (also View › All /
+CPU / Memory / Disk / Network, ⌘1, ⌘2, ⌘3, ⌘4, ⌘5) shows the same processes
+in five ways. It sits centred in the toolbar as in Activity Monitor,
 collapsing to a compact menu or moving into the toolbar's overflow menu when
 the window is too narrow:
 
@@ -89,6 +93,7 @@ the window is too narrow:
 | **All** | Name, % CPU, Memory, Processes, PID | System, User, Idle; Physical Memory, Memory Used, Cached Files, Swap Used; Processes, Apps; CPU load and memory pressure graphs |
 | **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes; CPU load graph |
 | **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure graph |
+| **Disk** | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | Data Read/s, Data Written/s, Data Read, Data Written; disk throughput graph |
 | **Network** | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | Sent/s, Received/s, Data Sent, Data Received; network rate graph |
 
 Group rows still sum their processes. Each view remembers its own sort, column
@@ -100,6 +105,20 @@ your own processes and shows "—" for processes macOS does not disclose it for.
 Network figures are read only while the Network view is shown and the window
 is visible.
 
+Disk figures are read only while the Disk view is shown. Bytes Written and
+Bytes Read per process come from the same `proc_pid_rusage` call as CPU and
+memory and are cumulative since the process started; Write/s and Read/s are
+deltas over the last interval. Whole-machine Data Read and Data Written since
+boot come from IOKit block-storage driver statistics and are the same byte
+totals Activity Monitor's Disk tab reports, though Activity Monitor displays
+them in decimal units (2.76 TB) while monirust uses binary units (2570.90 GB).
+Data Read/s and Data Written/s are their deltas over the last interval. Like
+CPU rates, the first sample after launch, after the window was hidden, or
+after a view that did not read the counters, is only a baseline: rates show
+"—" rather than a spike or an average over the gap, while the cumulative byte
+totals stay current. Processes owned by other users and any figure macOS does
+not disclose show "—".
+
 The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start again from a zero baseline after the window becomes
 visible again or history clears. They are continuous areas rather than a
@@ -107,12 +126,14 @@ cliff at the first sample: the part before the first sample is flat at 0 from
 the left edge and rises to the first value with the normal slope, a gap in the
 history is bridged by linear interpolation, and a gap at the newest end holds
 the last value. All shows both graphs when there is room, or only the CPU
-graph when the window is too narrow for both; no graph is drawn while the
-window is hidden, minimised or covered. Their area stays outlined even with no
-samples or near-zero load. Network rates are drawn against a peak-of-history
-scale with a 1 KB/s floor and a top-left peak label (for example `1.2 MB/s`);
-the first sample after the window was hidden, a view switch or a new process
-is a baseline, so rates show "—" and the graph gap instead of a spike.
+graph when the window is too narrow for both; CPU, Memory, Disk and Network
+each show their own graph. CPU and memory pressure have fixed scales; the disk
+graph scales to the peak of its visible history with a 1 MB/s floor, and the
+network graph with a 1 KB/s floor; both label the top at the top-left in small
+text (for example `1.2 MB/s`). Network rates show "—" and a graph gap on the
+first sample after the window was hidden, a view switch or a new process
+instead of a spike. No graph is drawn while the window is hidden, minimised or
+covered. Their area stays outlined even with no samples or near-zero load.
 
 ## Light by design
 
@@ -232,11 +253,12 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 
 | Action | How |
 | --- | --- |
-| Switch views | The centred All / CPU / Memory / Network selector in the toolbar, or View › All / CPU / Memory / Network (⌘1, ⌘2, ⌘3, ⌘5) |
+| Switch views | The centred All / CPU / Memory / Disk / Network selector in the toolbar, or View › All / CPU / Memory / Disk / Network (⌘1, ⌘2, ⌘3, ⌘4, ⌘5) |
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
+| Get info on a process or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 | Update monirust | Click **Update Available** in the toolbar, or monirust › Check for Updates… |
@@ -260,6 +282,22 @@ hidden. Hidden rows stay hidden while searching.
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
 the processes that keep your session running.
+
+**Get Info** opens a sheet on the main window with four parts: identity and
+origin (name, PID, app, parent and responsible process, user, executable path,
+arguments, when it started and how long it has run), signature and provenance
+(who signed the executable, bundle identifier and version), live usage (% CPU,
+CPU time, memory and threads, updated every sample in every view) and actions:
+Show in Finder, Search the Web (in the default browser, leaving the sheet open;
+not on the macOS group), Copy every field as text, and Quit… (which opens the
+same confirmation as the toolbar and menu). On an app row the sheet describes
+the bundle: path, version, signature, number of processes and summed usage,
+matching the row's visible members and naming any members the hide option
+leaves out. Values are selectable; what macOS does not disclose, such as
+another user's arguments, shows "—". If the process or app exits while the
+sheet is open, it says so and keeps the last values readable. Only one sheet
+is open at a time: Get Info, the Quit commands and Help › What's New are
+disabled while any sheet is attached.
 
 ### Processes left behind by closed apps
 
@@ -428,10 +466,12 @@ carry. Rule 6 is where an unknown process stands out on its own row.
 ## Known limitations
 
 - **System processes show no usage figures.** monirust runs without root, and
-  macOS only exposes per-process CPU, CPU Time, Threads, memory and Compressed
-  Memory for your own processes. Processes owned by root or other users are
-  still listed and grouped, with "—" in those columns; a group that mixes both
-  shows the sum of the readable ones.
+  macOS only exposes per-process CPU, CPU Time, Threads, memory, Compressed
+  Memory and disk bytes read and written for your own processes. Processes
+  owned by root or other users are still listed and grouped, with "—" in the
+  usage columns; a group that mixes both shows the sum of the readable ones.
+  If IOKit exposes no block-storage statistics, the Disk view's machine figures
+  show "—".
 - **Per-process network figures come from a private macOS framework.** macOS
   has no public per-process network counter; the Network view reads one through
   Apple's private `NetworkStatistics.framework` (the one Activity Monitor and
