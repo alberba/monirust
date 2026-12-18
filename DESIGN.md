@@ -125,7 +125,7 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
 
 ## Do and don't
 

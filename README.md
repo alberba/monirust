@@ -143,6 +143,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
+| Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
