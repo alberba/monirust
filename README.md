@@ -102,13 +102,15 @@ Disk figures are read only while the Disk view is shown. Bytes Written and
 Bytes Read per process come from the same `proc_pid_rusage` call as CPU and
 memory and are cumulative since the process started; Write/s and Read/s are
 deltas over the last interval. Whole-machine Data Read and Data Written since
-boot come from IOKit block-storage driver statistics and are the same figures
-Activity Monitor reports; Data Read/s and Data Written/s are their deltas over
-the last interval. Like CPU rates, the first sample after the window was
-hidden, or after a view that did not read the counters, is only a baseline:
-rates show "—" rather than a spike or an average over the gap, while the
-cumulative byte totals stay current. Processes owned by other users and any
-figure macOS does not disclose show "—".
+boot come from IOKit block-storage driver statistics and are the same byte
+totals Activity Monitor's Disk tab reports, though Activity Monitor displays
+them in decimal units (2.76 TB) while monirust uses binary units (2570.90 GB).
+Data Read/s and Data Written/s are their deltas over the last interval. Like
+CPU rates, the first sample after launch, after the window was hidden, or
+after a view that did not read the counters, is only a baseline: rates show
+"—" rather than a spike or an average over the gap, while the cumulative byte
+totals stay current. Processes owned by other users and any figure macOS does
+not disclose show "—".
 
 The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start again from a zero baseline after the window becomes
