@@ -1,0 +1,517 @@
+//! Who signed a piece of code on disk, read with the Security framework.
+//!
+//! [`classify`] reads the static code signature of an app bundle or an
+//! executable without running it. [`SignatureCache`] remembers the answer for
+//! each path, so a caller that keeps seeing the same apps pays for a
+//! signature only once.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr;
+
+/// Who signed the code at a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Signature {
+    /// Apple's own software: platform binaries, Apple apps, and Apple's App
+    /// Store apps.
+    Apple,
+    /// A developer with an Apple-issued signing certificate (Developer ID or
+    /// a development certificate).
+    DeveloperId {
+        /// Signer name from the certificate, without the team suffix.
+        name: String,
+        /// Apple team identifier, for example `KL8N8XSYF4`.
+        team: String,
+    },
+    /// Distributed through the Mac or iOS App Store by another developer.
+    AppStore {
+        /// Developer name when the certificate carries one.
+        name: Option<String>,
+        /// Apple team identifier of the developer.
+        team: String,
+    },
+    /// Signed ad hoc, without a certificate (a local build).
+    AdHoc,
+    /// Not signed, or not signed by an Apple-issued certificate.
+    Unsigned,
+}
+
+impl Signature {
+    /// Whether Apple signed the code.
+    pub fn is_apple(&self) -> bool {
+        matches!(self, Signature::Apple)
+    }
+}
+
+/// Answers [`classify`] once per path.
+#[derive(Default)]
+pub struct SignatureCache {
+    entries: HashMap<String, Signature>,
+}
+
+impl SignatureCache {
+    /// The signature of `path`, reading it only the first time.
+    pub fn get(&mut self, path: &str) -> &Signature {
+        if !self.entries.contains_key(path) {
+            let signature = classify(path);
+            self.entries.insert(path.to_owned(), signature);
+        }
+        self.entries.get(path).expect("inserted above")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Reads the code signature of `path`, an app bundle or an executable.
+pub fn classify(path: &str) -> Signature {
+    if path.is_empty() || path.as_bytes().contains(&0) {
+        return Signature::Unsigned;
+    }
+    let bytes = path.as_bytes();
+    let is_directory = std::fs::metadata(path).is_ok_and(|metadata| metadata.is_dir());
+    // SAFETY: `bytes` is valid for `bytes.len()` bytes, and a null allocator
+    // asks for the default one.
+    let url = unsafe {
+        CFURLCreateFromFileSystemRepresentation(
+            ptr::null(),
+            bytes.as_ptr(),
+            bytes.len() as CFIndex,
+            u8::from(is_directory),
+        )
+    };
+    if url.is_null() {
+        return Signature::Unsigned;
+    }
+    let url = Cf(url);
+    let mut code: SecStaticCodeRef = ptr::null();
+    // SAFETY: `url` is a file URL and `code` is an out-pointer.
+    let status = unsafe { SecStaticCodeCreateWithPath(url.0, 0, &mut code) };
+    if status != ERR_SEC_SUCCESS || code.is_null() {
+        return Signature::Unsigned;
+    }
+    let code = Cf(code);
+    // SAFETY: `code` is a static code object that `Cf` keeps alive.
+    classify_code(code.0)
+}
+
+fn classify_code(code: SecStaticCodeRef) -> Signature {
+    // Apple's own software satisfies "anchor apple". The basic flags skip
+    // hashing the executable and sealed resources: the signer does not
+    // depend on them, and reading an app should stay cheap.
+    if let Some(requirement) = requirement(c"anchor apple") {
+        let requirement = Cf(requirement);
+        // SAFETY: both objects are valid Security framework references.
+        if unsafe { SecStaticCodeCheckValidity(code, BASIC_VALIDATE_ONLY, requirement.0) }
+            == ERR_SEC_SUCCESS
+        {
+            return Signature::Apple;
+        }
+    }
+
+    let mut info: CFDictionaryRef = ptr::null();
+    // SAFETY: `code` is a valid static code object and `info` an out-pointer.
+    let status = unsafe { SecCodeCopySigningInformation(code, SIGNING_INFORMATION, &mut info) };
+    if status != ERR_SEC_SUCCESS || info.is_null() {
+        return Signature::Unsigned;
+    }
+    let info = Cf(info);
+
+    // The signing identifier is always present for signed code and absent for
+    // unsigned code.
+    // SAFETY: `kSecCodeInfoIdentifier` is an exported CFString key.
+    let identifier_key = unsafe { kSecCodeInfoIdentifier };
+    let identifier = dictionary_string(info.0, identifier_key);
+    if identifier.is_none_or(|identifier| identifier.is_empty()) {
+        return Signature::Unsigned;
+    }
+
+    // SAFETY: `info` is a CFDictionary returned by the call above.
+    let flags = unsafe {
+        let value = CFDictionaryGetValue(info.0, kSecCodeInfoFlags);
+        if value.is_null() || CFGetTypeID(value) != CFNumberGetTypeID() {
+            0
+        } else {
+            let mut flags: i64 = 0;
+            let read = CFNumberGetValue(
+                value,
+                K_CF_NUMBER_LONG_LONG_TYPE,
+                (&raw mut flags).cast::<c_void>(),
+            );
+            if read != 0 { flags } else { 0 }
+        }
+    };
+    if flags & K_SEC_CODE_SIGNATURE_ADHOC != 0 {
+        return Signature::AdHoc;
+    }
+
+    // Anything else must chain to an Apple root to be an identified signer;
+    // a locally trusted or self-signed certificate is not.
+    let apple_rooted = requirement(c"anchor apple generic").is_some_and(|requirement| {
+        let requirement = Cf(requirement);
+        // SAFETY: both objects are valid Security framework references.
+        unsafe {
+            SecStaticCodeCheckValidity(code, BASIC_VALIDATE_ONLY, requirement.0) == ERR_SEC_SUCCESS
+        }
+    });
+    if !apple_rooted {
+        return Signature::Unsigned;
+    }
+
+    // SAFETY: `kSecCodeInfoTeamIdentifier` is an exported CFString key.
+    let team_key = unsafe { kSecCodeInfoTeamIdentifier };
+    let leaf = leaf_summary(info.0);
+    let team = dictionary_string(info.0, team_key).unwrap_or_default();
+    classify_certificate(leaf.as_deref(), &team)
+}
+
+/// Classifies code whose signature chains to an Apple root, from its leaf
+/// certificate summary and team identifier.
+fn classify_certificate(leaf: Option<&str>, team: &str) -> Signature {
+    let leaf = leaf.unwrap_or_default();
+    let app_store = leaf == "Apple Mac OS Application Signing"
+        || leaf == "Apple iPhone OS Application Signing"
+        || leaf.starts_with("Apple Distribution: ");
+    if app_store {
+        if is_apple_app_store_team(team) {
+            return Signature::Apple;
+        }
+        let name = leaf
+            .strip_prefix("Apple Distribution: ")
+            .map(|rest| strip_team(rest, team));
+        return Signature::AppStore {
+            name,
+            team: team.to_owned(),
+        };
+    }
+    let name = if leaf.starts_with("Developer ID ")
+        || leaf.starts_with("Apple Development: ")
+        || leaf.starts_with("Mac Developer: ")
+        || leaf.starts_with("3rd Party Mac Developer ")
+    {
+        let rest = leaf.split_once(": ").map_or(leaf, |(_, rest)| rest);
+        strip_team(rest, team)
+    } else if team.is_empty() {
+        return Signature::Unsigned;
+    } else {
+        leaf.to_owned()
+    };
+    Signature::DeveloperId {
+        name,
+        team: team.to_owned(),
+    }
+}
+
+/// Apple's team identifiers for its own App Store apps (Xcode, Pages…).
+fn is_apple_app_store_team(team: &str) -> bool {
+    matches!(
+        team,
+        "K36BKF7T3D" | "74J34U3R6X" | "59GAB85EFG" | "APPLECOMPUTER"
+    )
+}
+
+/// Removes the trailing ` (TEAM)` that Apple puts in certificate names.
+fn strip_team(name: &str, team: &str) -> String {
+    if team.is_empty() {
+        return name.to_owned();
+    }
+    let suffix = format!(" ({team})");
+    name.strip_suffix(&suffix).unwrap_or(name).to_owned()
+}
+
+/// A retained Core Foundation object released on drop.
+struct Cf(*const c_void);
+
+impl Drop for Cf {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: every `Cf` wraps a +1 reference from Create, Copy or
+            // Retain.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+}
+
+/// A security requirement compiled from a requirement string.
+fn requirement(text: &CStr) -> Option<SecRequirementRef> {
+    // SAFETY: `text` is a NUL-terminated C string.
+    let string = unsafe { CFStringCreateWithCString(ptr::null(), text.as_ptr(), UTF8) };
+    if string.is_null() {
+        return None;
+    }
+    let string = Cf(string);
+    let mut requirement: SecRequirementRef = ptr::null();
+    // SAFETY: `string` is a CFString and `requirement` an out-pointer.
+    let status = unsafe { SecRequirementCreateWithString(string.0, 0, &mut requirement) };
+    (status == ERR_SEC_SUCCESS && !requirement.is_null()).then_some(requirement)
+}
+
+/// Reads a CFString value from a signing-information dictionary.
+fn dictionary_string(info: CFDictionaryRef, key: CFStringRef) -> Option<String> {
+    // SAFETY: `info` is a CFDictionary and `key` one of its CFString keys.
+    let value = unsafe { CFDictionaryGetValue(info, key) };
+    // SAFETY: both type IDs are plain Security/CoreFoundation calls.
+    let is_string =
+        !value.is_null() && unsafe { CFGetTypeID(value) } == unsafe { CFStringGetTypeID() };
+    if !is_string {
+        return None;
+    }
+    // SAFETY: the type check above confirmed `value` is a CFString.
+    cf_string(value)
+}
+
+/// The certificate summary of the leaf certificate in a signing-information
+/// dictionary, if the code carries a certificate chain.
+fn leaf_summary(info: CFDictionaryRef) -> Option<String> {
+    // SAFETY: `info` is a CFDictionary and the key is a CFString key.
+    let certificates = unsafe { CFDictionaryGetValue(info, kSecCodeInfoCertificates) };
+    // SAFETY: both type IDs are plain CoreFoundation calls.
+    let is_array = !certificates.is_null()
+        && unsafe { CFGetTypeID(certificates) } == unsafe { CFArrayGetTypeID() };
+    // SAFETY: the type check above confirmed `certificates` is a CFArray.
+    if !is_array || unsafe { CFArrayGetCount(certificates) } <= 0 {
+        return None;
+    }
+    // SAFETY: the type check above confirmed a non-empty CFArray.
+    let certificate = unsafe { CFArrayGetValueAtIndex(certificates, 0) };
+    if certificate.is_null() {
+        return None;
+    }
+    // SAFETY: array elements of `kSecCodeInfoCertificates` are certificates.
+    let summary = unsafe { SecCertificateCopySubjectSummary(certificate) };
+    if summary.is_null() {
+        return None;
+    }
+    let summary = Cf(summary);
+    // SAFETY: `SecCertificateCopySubjectSummary` returns a CFString.
+    cf_string(summary.0)
+}
+
+fn cf_string(string: CFStringRef) -> Option<String> {
+    // SAFETY: `string` is a CFString.
+    let max = unsafe { CFStringGetMaximumSizeForEncoding(CFStringGetLength(string), UTF8) };
+    if max < 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; usize::try_from(max).ok()?.checked_add(1)?];
+    // SAFETY: `buffer` has room for `max + 1` bytes, including the terminator.
+    let ok = unsafe {
+        CFStringGetCString(
+            string,
+            buffer.as_mut_ptr().cast::<c_char>(),
+            buffer.len() as CFIndex,
+            UTF8,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    // SAFETY: `CFStringGetCString` wrote a NUL-terminated C string.
+    let text = unsafe { CStr::from_ptr(buffer.as_ptr().cast::<c_char>()) };
+    Some(text.to_string_lossy().into_owned())
+}
+
+type CFIndex = isize;
+type CFURLRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFNumberRef = *const c_void;
+type CFArrayRef = *const c_void;
+type CFTypeRef = *const c_void;
+type SecStaticCodeRef = *const c_void;
+type SecRequirementRef = *const c_void;
+type SecCertificateRef = *const c_void;
+type SecCSFlags = u32;
+type OSStatus = i32;
+
+const ERR_SEC_SUCCESS: OSStatus = 0;
+const UTF8: u32 = 0x0800_0100;
+const K_CF_NUMBER_LONG_LONG_TYPE: CFIndex = 11;
+/// `kSecCSDoNotValidateExecutable | kSecCSDoNotValidateResources`.
+const BASIC_VALIDATE_ONLY: SecCSFlags = (1 << 1) | (1 << 2);
+/// `kSecCSSigningInformation`.
+const SIGNING_INFORMATION: SecCSFlags = 1 << 1;
+/// `kSecCodeSignatureAdhoc`.
+const K_SEC_CODE_SIGNATURE_ADHOC: i64 = 0x0002;
+
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    fn SecStaticCodeCreateWithPath(
+        path: CFURLRef,
+        flags: SecCSFlags,
+        static_code: *mut SecStaticCodeRef,
+    ) -> OSStatus;
+    fn SecCodeCopySigningInformation(
+        code: SecStaticCodeRef,
+        flags: SecCSFlags,
+        information: *mut CFDictionaryRef,
+    ) -> OSStatus;
+    fn SecStaticCodeCheckValidity(
+        static_code: SecStaticCodeRef,
+        flags: SecCSFlags,
+        requirement: SecRequirementRef,
+    ) -> OSStatus;
+    fn SecRequirementCreateWithString(
+        text: CFStringRef,
+        flags: SecCSFlags,
+        requirement: *mut SecRequirementRef,
+    ) -> OSStatus;
+    fn SecCertificateCopySubjectSummary(certificate: SecCertificateRef) -> CFStringRef;
+
+    static kSecCodeInfoCertificates: CFStringRef;
+    static kSecCodeInfoFlags: CFStringRef;
+    static kSecCodeInfoIdentifier: CFStringRef;
+    static kSecCodeInfoTeamIdentifier: CFStringRef;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: CFTypeRef,
+        buffer: *const u8,
+        buf_len: CFIndex,
+        is_directory: u8,
+    ) -> CFURLRef;
+    fn CFStringCreateWithCString(
+        allocator: CFTypeRef,
+        c_str: *const c_char,
+        encoding: u32,
+    ) -> CFStringRef;
+    fn CFStringGetMaximumSizeForEncoding(length: CFIndex, encoding: u32) -> CFIndex;
+    fn CFStringGetLength(the_string: CFStringRef) -> CFIndex;
+    fn CFStringGetCString(
+        the_string: CFStringRef,
+        buffer: *mut c_char,
+        buffer_size: CFIndex,
+        encoding: u32,
+    ) -> u8;
+    fn CFDictionaryGetValue(the_dict: CFDictionaryRef, key: *const c_void) -> *const c_void;
+    fn CFArrayGetCount(the_array: CFArrayRef) -> CFIndex;
+    fn CFArrayGetValueAtIndex(the_array: CFArrayRef, idx: CFIndex) -> *const c_void;
+    fn CFNumberGetValue(number: CFNumberRef, the_type: CFIndex, value_ptr: *mut c_void) -> u8;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFRelease(cf: CFTypeRef);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_binaries_are_apple() {
+        assert_eq!(classify("/bin/ls"), Signature::Apple);
+    }
+
+    #[test]
+    fn missing_and_plain_files_are_unsigned() {
+        assert_eq!(classify("/nonexistent/monirust-test"), Signature::Unsigned);
+        assert_eq!(classify(""), Signature::Unsigned);
+        let path =
+            std::env::temp_dir().join(format!("monirust-unsigned-{}.txt", std::process::id()));
+        std::fs::write(&path, b"not code").expect("write temp file");
+        let signature = classify(path.to_str().expect("utf-8 path"));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(signature, Signature::Unsigned);
+    }
+
+    #[test]
+    fn local_test_binary_is_not_signed_by_apple() {
+        let path = std::env::current_exe().expect("test executable");
+        let signature = classify(path.to_str().expect("utf-8 path"));
+        assert!(!signature.is_apple());
+        assert!(!matches!(
+            signature,
+            Signature::DeveloperId { .. } | Signature::AppStore { .. }
+        ));
+        if cfg!(target_arch = "aarch64") {
+            // The linker signs arm64 builds ad hoc.
+            assert_eq!(signature, Signature::AdHoc);
+        }
+    }
+
+    #[test]
+    fn cache_reads_each_path_once() {
+        let mut cache = SignatureCache::default();
+        assert!(cache.get("/bin/ls").is_apple());
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get("/bin/ls").is_apple());
+        assert_eq!(cache.len(), 1);
+        assert_eq!(
+            cache.get("/nonexistent/monirust-test"),
+            &Signature::Unsigned
+        );
+        assert_eq!(cache.len(), 2);
+    }
+
+    #[test]
+    fn classifies_developer_id_names_and_teams() {
+        assert_eq!(
+            classify_certificate(
+                Some("Developer ID Application: Brave Software, Inc. (KL8N8XSYF4)"),
+                "KL8N8XSYF4"
+            ),
+            Signature::DeveloperId {
+                name: "Brave Software, Inc.".to_owned(),
+                team: "KL8N8XSYF4".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_certificate(
+                Some("Developer ID Application: Orbital Labs, LLC (U.S.) (HUAQ24HBR6)"),
+                "HUAQ24HBR6"
+            ),
+            Signature::DeveloperId {
+                name: "Orbital Labs, LLC (U.S.)".to_owned(),
+                team: "HUAQ24HBR6".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_certificate(Some("Apple Development: Albert (ABCDE12345)"), "ABCDE12345"),
+            Signature::DeveloperId {
+                name: "Albert".to_owned(),
+                team: "ABCDE12345".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn classifies_app_store_apps_and_apple_teams() {
+        assert_eq!(
+            classify_certificate(Some("Apple Mac OS Application Signing"), "UBF8T346G9"),
+            Signature::AppStore {
+                name: None,
+                team: "UBF8T346G9".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_certificate(Some("Apple Mac OS Application Signing"), "59GAB85EFG"),
+            Signature::Apple
+        );
+        assert_eq!(
+            classify_certificate(Some("Apple Mac OS Application Signing"), "APPLECOMPUTER"),
+            Signature::Apple
+        );
+        assert_eq!(
+            classify_certificate(
+                Some("Apple Distribution: FABRICA NACIONAL DE MONEDA Y TIMBRE (S4KN4A57KH)"),
+                "S4KN4A57KH"
+            ),
+            Signature::AppStore {
+                name: Some("FABRICA NACIONAL DE MONEDA Y TIMBRE".to_owned()),
+                team: "S4KN4A57KH".to_owned(),
+            }
+        );
+        assert_eq!(
+            classify_certificate(
+                Some("Apple Distribution: Apple Inc. (K36BKF7T3D)"),
+                "K36BKF7T3D"
+            ),
+            Signature::Apple
+        );
+    }
+}
