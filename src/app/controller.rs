@@ -1162,11 +1162,15 @@ impl Controller {
         self.refresh_sample(true, false);
     }
 
-    /// Samples for a view switch. When the last sample is younger than half
+    /// Samples at once for a change in what is shown: a view switch or an
+    /// opened information sheet. When the last sample is younger than half
     /// the refresh interval, measuring new rates over a few milliseconds would
     /// make % CPU and the machine CPU shares jump, so they keep their previous
-    /// values and the next timer sample measures a full interval.
-    fn refresh_for_switch(&self) {
+    /// values and the next timer sample measures a full interval. A full
+    /// sample restarts the timer so the next tick measures a whole interval
+    /// instead of what is left of it. It only samples and refreshes the UI;
+    /// it does not append history.
+    pub(super) fn refresh_for_display_change(&self) {
         let keep_rates = self
             .state()
             .monitor
@@ -1174,22 +1178,22 @@ impl Controller {
             .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
         self.refresh_sample(false, keep_rates);
         if !keep_rates {
-            // That was a full sample: restart the timer so the next one
-            // measures a whole interval instead of what is left of it.
             self.stop_timer();
             self.start_timer();
         }
     }
 
     /// Figures to sample: the current view's, plus what an open information
-    /// sheet shows live so its figures stay current in every view.
+    /// sheet still shows live (none after it shows an exit).
     fn refresh_needs(&self) -> Needs {
         let needs = self.state().view().needs();
-        if self.ivars().info.borrow().is_some() {
-            needs.union(info::needs())
-        } else {
-            needs
-        }
+        let sheet = self
+            .ivars()
+            .info
+            .borrow()
+            .as_ref()
+            .and_then(info::Sheet::live_needs);
+        sheet.map_or(needs, |sheet_needs| needs.union(sheet_needs))
     }
 
     fn refresh_sample(&self, record_history: bool, keep_rates: bool) {
@@ -1378,6 +1382,7 @@ impl Controller {
             self.update_summary(false);
             self.update_filter_item();
             self.update_abandoned_toolbar();
+            info::update(self);
         });
     }
 
@@ -1798,7 +1803,7 @@ impl Controller {
         if !sampling {
             return;
         }
-        self.refresh_for_switch();
+        self.refresh_for_display_change();
         self.restore_outline(saved);
         if !old_needs.system_cpu && new_needs.system_cpu {
             // The first machine CPU sample after another view is only a

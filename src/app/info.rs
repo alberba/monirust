@@ -11,7 +11,7 @@ use std::cell::Cell;
 
 use block2::RcBlock;
 use libc::pid_t;
-use monirust::format::{Cpu, MISSING, Memory};
+use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Needs};
 use monirust::sys::{self, Identity};
@@ -52,6 +52,12 @@ const BUTTON_TOP_GAP: f64 = 14.0;
 /// Taller content (long arguments, for example) scrolls inside the sheet.
 const MAX_HEIGHT: f64 = 560.0;
 const FIELDS_BOTTOM_PADDING: f64 = 4.0;
+/// Fixed space above the scrollable fields: button row, gap and bottom margin.
+const BUTTON_AREA: f64 = BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN;
+/// Top of the optional status line, directly under the subtitle.
+const STATUS_TOP: f64 = TOP_MARGIN + TITLE_HEIGHT + 2.0 + SUBTITLE_HEIGHT + 4.0;
+/// Height added to the fields when the exit status line is shown.
+const STATUS_BAND: f64 = STATUS_HEIGHT + 8.0;
 
 /// The sheet state kept in the controller while it is attached.
 pub struct Sheet {
@@ -61,6 +67,12 @@ pub struct Sheet {
     target: Target,
     live: Vec<(LiveField, Retained<NSTextField>)>,
     status: Retained<NSTextField>,
+    document: Retained<NSView>,
+    scroll: Retained<NSScrollView>,
+    content_view: Retained<NSView>,
+    title_view: Retained<NSView>,
+    subtitle_view: Retained<NSView>,
+    fields_height: f64,
     quit_button: Retained<NSButton>,
     sections: Vec<SectionRefs>,
     finder_path: Option<String>,
@@ -133,17 +145,28 @@ fn next_id() -> u64 {
     })
 }
 
+impl Sheet {
+    /// Figures the sheet still shows live, or `None` once it shows an exit.
+    pub(super) fn live_needs(&self) -> Option<Needs> {
+        sheet_needs(self.exited)
+    }
+}
+
 /// Figures the sheet shows live that the current view might not read.
 /// These come from the usage read every view already takes. Thread counts are
 /// not requested here: `sys::threads` is read only for the sheet's process
 /// when the current view does not already read them.
-pub fn needs() -> Needs {
+fn needs() -> Needs {
     Needs {
         cpu: true,
         cpu_time: true,
         memory: true,
         ..Needs::NONE
     }
+}
+
+fn sheet_needs(exited: bool) -> Option<Needs> {
+    (!exited).then(needs)
 }
 
 /// Opens the sheet for the selected row, if there is one.
@@ -253,8 +276,9 @@ fn open(controller: &Controller, row: Row) {
     let sheet_window = sheet.window.clone();
     controller.info_mut(|slot| *slot = Some(sheet));
     // The current view may not read every figure the sheet shows; sample
-    // them now with the sheet's needs before showing its first values.
-    controller.refresh();
+    // them now through the same keep-rates/timer logic as a view switch
+    // before showing the sheet's first values.
+    controller.refresh_for_display_change();
 
     let this = controller.retain();
     let handler = RcBlock::new(move |_response: NSModalResponse| {
@@ -357,10 +381,8 @@ pub fn update(controller: &Controller) {
         };
         if !alive {
             sheet.exited = true;
-            sheet
-                .status
-                .setStringValue(&NSString::from_str(sheet.exit_message));
-            sheet.status.setHidden(false);
+            let message = sheet.exit_message;
+            sheet.show_exit_status(message);
             sheet.quit_button.setEnabled(false);
             return;
         }
@@ -755,19 +777,62 @@ fn format_duration(seconds: u64) -> String {
     }
 }
 
-/// CPU time in the `h:mm:ss.cc` or `m:ss.cc` form, with the locale separator.
+/// CPU time in the `h:mm:ss.cc` or `m:ss.cc` form, with the locale separator,
+/// using the table's rounding and formatter.
 fn format_cpu_time(ns: u64, decimal: char) -> String {
-    let centis = ns / 10_000_000;
-    let fraction = centis % 100;
-    let total_seconds = centis / 100;
-    let secs = total_seconds % 60;
-    let total_minutes = total_seconds / 60;
-    let minutes = total_minutes % 60;
-    let hours = total_minutes / 60;
-    if hours > 0 {
-        format!("{hours}:{minutes:02}:{secs:02}{decimal}{fraction:02}")
-    } else {
-        format!("{minutes}:{secs:02}{decimal}{fraction:02}")
+    let mut out = String::new();
+    CpuTime::new(ns).write(&mut out, decimal);
+    out
+}
+
+impl Sheet {
+    /// Shows the exit status line under the subtitle and grows the sheet for
+    /// it, scrolling if the sheet reaches its maximum height. If the sheet is
+    /// already attached the resize is applied to the attached window.
+    fn show_exit_status(&mut self, message: &str) {
+        self.status.setStringValue(&NSString::from_str(message));
+        let new_fields_height = self.fields_height + STATUS_BAND;
+        self.fields_height = new_fields_height;
+        let max_fields_height = MAX_HEIGHT - BUTTON_AREA;
+        let scrolls = new_fields_height > max_fields_height;
+        let visible_fields_height = if scrolls {
+            max_fields_height
+        } else {
+            new_fields_height
+        };
+        let total_height = visible_fields_height + BUTTON_AREA;
+
+        self.document
+            .setFrameSize(NSSize::new(WIDTH, new_fields_height));
+        self.scroll.setFrame(NSRect::new(
+            NSPoint::new(0.0, BUTTON_AREA),
+            NSSize::new(WIDTH, visible_fields_height),
+        ));
+        self.scroll.setHasVerticalScroller(scrolls);
+        if scrolls {
+            let clip = self.scroll.contentView();
+            clip.scrollToPoint(NSPoint::new(
+                0.0,
+                (new_fields_height - max_fields_height).max(0.0),
+            ));
+            self.scroll.reflectScrolledClipView(&clip);
+        }
+        self.title_view.setFrameOrigin(NSPoint::new(
+            MARGIN,
+            new_fields_height - TOP_MARGIN - TITLE_HEIGHT,
+        ));
+        self.subtitle_view.setFrameOrigin(NSPoint::new(
+            MARGIN,
+            new_fields_height - (STATUS_TOP - SUBTITLE_HEIGHT - 4.0) - SUBTITLE_HEIGHT,
+        ));
+        self.status.setFrame(NSRect::new(
+            NSPoint::new(MARGIN, new_fields_height - STATUS_TOP - STATUS_HEIGHT),
+            NSSize::new(WIDTH - 2.0 * MARGIN, STATUS_HEIGHT),
+        ));
+        self.status.setHidden(false);
+        self.content_view
+            .setFrameSize(NSSize::new(WIDTH, total_height));
+        self.window.setContentSize(NSSize::new(WIDTH, total_height));
     }
 }
 
@@ -790,8 +855,9 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     title.setFont(Some(&system_font(15.0, unsafe { NSFontWeightSemibold })));
     title.setTextColor(Some(&NSColor::labelColor()));
     title.setSelectable(true);
+    let title_view = as_view(title);
     placed.push(Placed {
-        view: as_view(title),
+        view: title_view.clone(),
         x: MARGIN,
         top,
         width: WIDTH - 2.0 * MARGIN,
@@ -802,8 +868,9 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     let subtitle = label_field(&content.subtitle, mtm);
     subtitle.setFont(Some(&system_font(12.0, unsafe { NSFontWeightRegular })));
     subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    let subtitle_view = as_view(subtitle);
     placed.push(Placed {
-        view: as_view(subtitle),
+        view: subtitle_view.clone(),
         x: MARGIN,
         top,
         width: WIDTH - 2.0 * MARGIN,
@@ -816,14 +883,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     status.setTextColor(Some(&NSColor::labelColor()));
     status.setSelectable(true);
     status.setHidden(true);
-    placed.push(Placed {
-        view: as_view(status.clone()),
-        x: MARGIN,
-        top,
-        width: WIDTH - 2.0 * MARGIN,
-        height: STATUS_HEIGHT,
-    });
-    top += STATUS_HEIGHT + 8.0;
+    status.setFrame(NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(0.0, 0.0)));
 
     let mut sections_refs = Vec::with_capacity(content.sections.len());
     let mut live_fields = Vec::new();
@@ -883,16 +943,14 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
 
     top += FIELDS_BOTTOM_PADDING;
     let fields_height = top;
-    let button_area = BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN;
-    let max_fields_height = MAX_HEIGHT - button_area;
+    let max_fields_height = MAX_HEIGHT - BUTTON_AREA;
     let scrolls = fields_height > max_fields_height;
     let visible_fields_height = if scrolls {
         max_fields_height
     } else {
         fields_height
     };
-    let button_top = visible_fields_height + BUTTON_TOP_GAP;
-    let total_height = button_top + BUTTON_HEIGHT + BOTTOM_MARGIN;
+    let total_height = visible_fields_height + BUTTON_AREA;
 
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -923,33 +981,28 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         ));
         document.addSubview(&item.view);
     }
+    document.addSubview(&as_view(status.clone()));
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(
+            NSPoint::new(0.0, BUTTON_AREA),
+            NSSize::new(WIDTH, visible_fields_height),
+        ),
+    );
+    scroll.setBorderType(NSBorderType::NoBorder);
+    scroll.setHasVerticalScroller(scrolls);
+    scroll.setAutohidesScrollers(true);
+    scroll.setDrawsBackground(false);
+    scroll.setDocumentView(Some(&document));
     if scrolls {
-        let scroll = NSScrollView::initWithFrame(
-            NSScrollView::alloc(mtm),
-            NSRect::new(
-                NSPoint::new(0.0, BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN),
-                NSSize::new(WIDTH, max_fields_height),
-            ),
-        );
-        scroll.setBorderType(NSBorderType::NoBorder);
-        scroll.setHasVerticalScroller(true);
-        scroll.setAutohidesScrollers(true);
-        scroll.setDrawsBackground(false);
-        scroll.setDocumentView(Some(&document));
         let clip = scroll.contentView();
         clip.scrollToPoint(NSPoint::new(
             0.0,
             (fields_height - max_fields_height).max(0.0),
         ));
         scroll.reflectScrolledClipView(&clip);
-        content_view.addSubview(&scroll);
-    } else {
-        document.setFrameOrigin(NSPoint::new(
-            0.0,
-            BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN,
-        ));
-        content_view.addSubview(&document);
     }
+    content_view.addSubview(&scroll);
 
     let search_name = web::row_name(controller, row);
     let show_button = unsafe {
@@ -1008,9 +1061,8 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     for button in buttons {
         button.sizeToFit();
         let width = button.frame().size.width.max(60.0);
-        let y = total_height - button_top - BUTTON_HEIGHT;
         button.setFrame(NSRect::new(
-            NSPoint::new(button_x, y),
+            NSPoint::new(button_x, BOTTOM_MARGIN),
             NSSize::new(width, BUTTON_HEIGHT),
         ));
         content_view.addSubview(button);
@@ -1018,9 +1070,8 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     }
     close_button.sizeToFit();
     let close_width = close_button.frame().size.width.max(80.0);
-    let close_y = total_height - button_top - BUTTON_HEIGHT;
     close_button.setFrame(NSRect::new(
-        NSPoint::new(WIDTH - MARGIN - close_width, close_y),
+        NSPoint::new(WIDTH - MARGIN - close_width, BOTTOM_MARGIN),
         NSSize::new(close_width, BUTTON_HEIGHT),
     ));
     content_view.addSubview(&close_button);
@@ -1035,6 +1086,12 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         target: content.target,
         live: live_fields,
         status,
+        document,
+        scroll,
+        content_view,
+        title_view,
+        subtitle_view,
+        fields_height,
         quit_button,
         sections: sections_refs,
         finder_path: content.finder_path,
@@ -1117,6 +1174,8 @@ mod tests {
         assert!(needs.cpu && needs.cpu_time && needs.memory);
         assert!(!needs.threads && !needs.compressed);
         assert!(!needs.system_cpu && !needs.system_memory && !needs.system_threads);
+        assert!(sheet_needs(false).is_some());
+        assert_eq!(sheet_needs(true), None);
     }
 
     #[test]
@@ -1129,9 +1188,11 @@ mod tests {
     }
 
     #[test]
-    fn cpu_time_uses_locale_separator() {
+    fn cpu_time_uses_locale_separator_and_table_rounding() {
         assert_eq!(format_cpu_time(0, '.'), "0:00.00");
         assert_eq!(format_cpu_time(1_234_000_000, '.'), "0:01.23");
+        assert_eq!(format_cpu_time(1_235_000_000, '.'), "0:01.24");
+        assert_eq!(format_cpu_time(1_234_999_999, '.'), "0:01.23");
         assert_eq!(format_cpu_time(61_500_000_000, ','), "1:01,50");
         assert_eq!(format_cpu_time(3_661_000_000_000, '.'), "1:01:01.00");
     }
