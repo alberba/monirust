@@ -45,6 +45,8 @@ No hex values appear in the code. If a future element needs a colour that has no
 | Row figure | `monospacedDigitSystemFont` | Regular | 13 pt | % CPU, Memory, Processes, PID |
 | Summary label | `systemFont` | Regular | `smallSystemFontSize` (11 pt) | "System:", "Memory Used:"… |
 | Summary value | `monospacedDigitSystemFont` | Regular | 11 pt | The figures next to them |
+| Notes heading and item title | `systemFontOfSize_weight` | Semibold | 13 pt (`systemFontSize`) | Section labels and titles in sheets' notes lists |
+| Notes sentence | `systemFont` | Regular | 13 pt | Sentences below each notes title, `secondaryLabelColor` |
 
 Bold is not used inside the table. Groups and processes are told apart by the disclosure triangle, the indentation and the icon.
 
@@ -62,6 +64,9 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Summary padding | 12 vertical, 24 horizontal | Around the three panels |
 | Label to value | 12 | Inside each summary panel |
 | Search field | 180 preferred | Toolbar search item |
+| Notes list width | 400 fixed | Accessory view of What's New and update sheets |
+| Notes bullet indent | 16 | From bullet to title and wrapped lines; sentence aligns with title |
+| Notes item gap | 8 | Between list entries |
 
 Window: 760 × 560 at first launch, minimum 480 × 300; size and position are remembered (`frameAutosaveName`). Column widths and order are remembered too (`autosaveTableColumns`).
 
@@ -121,7 +126,7 @@ View › Search the Web for “name” (⇧⌘G) and the row's context menu, abo
 
 ### What's New sheet
 
-`NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. Body: the release notes of the running version in plain system text, one block per item with a short title above a sentence. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
+`NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. The informative text is empty; the body is a non-editable, selectable `NSTextView` accessory view 400 pt wide, its height fitting the content and scrolling only when taller than 60% of the window height. Each note is one list entry: a typographic `•` in `secondaryLabelColor`, the short title in semibold system font, and its sentence in regular system font in `secondaryLabelColor` on the line below, aligned with the title at a 16 pt hanging indent and wrapped the same way, with 8 pt between entries. Generic Markdown release bodies use the same list: `#`/`##` headings become semibold section labels, `*`/`-` bullets keep `**bold**` and clickable `[text](url)` or bare links, and auto-generated GitHub `by @user in <url>` fragments are dropped cleanly; `**Full Changelog**: <url>` becomes a "Full Changelog" link. All colours are semantic, so light, dark and Increase Contrast follow the system. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
 
 ### Summary bar
 
@@ -164,6 +169,7 @@ From back to front: window background (summary bar) → table rows (alternating)
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Process rows:** no icon; indentation marks them.
 - **Toolbar:** SF Symbols only (`xmark.octagon`, `line.horizontal.3.decrease.circle` / `.fill` for the filter control), rendered by the toolbar in the system style.
+- **Notes lists:** a typographic `•` in `secondaryLabelColor` for each entry; no SF Symbol.
 - **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
 
 ## Layout
