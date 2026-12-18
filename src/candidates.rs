@@ -5,10 +5,12 @@
 //!
 //! Candidates are:
 //! - zombies;
-//! - standalone processes whose parent app or terminal exited (reparented to
-//!   launchd);
-//! - groups of two or more identical standalone processes of this user;
-//! - processes holding much memory with no CPU over the sample.
+//! - standalone processes whose parent app or terminal exited and whose
+//!   responsible process is gone (reparented to launchd);
+//! - groups of two or more identical standalone processes of this user that
+//!   also meet another reason, keyed by executable path and arguments;
+//! - standalone processes (never app processes) holding much memory with no
+//!   CPU over the sample.
 
 use std::collections::HashMap;
 
@@ -58,9 +60,13 @@ impl Reason {
     pub fn description(self) -> &'static str {
         match self {
             Reason::Zombie => "zombie process waiting to be reaped",
-            Reason::ParentExited => "parent app or terminal exited",
+            Reason::ParentExited => {
+                "parent app or terminal exited and its responsible process is gone"
+            }
             Reason::IdenticalGroup => "group of identical leftover processes",
-            Reason::HighMemoryIdle => "holds much memory with no CPU over the sample",
+            Reason::HighMemoryIdle => {
+                "standalone process holding much memory with no CPU over the sample"
+            }
         }
     }
 }
@@ -73,10 +79,18 @@ pub struct ProcessFacts {
     pub start_ns: u64,
     pub ppid: pid_t,
     pub name: String,
+    /// Absolute path of the executable, when readable.
+    pub path: Option<String>,
+    /// Command-line arguments, when the kernel discloses them.
+    pub arguments: Option<Vec<String>>,
     pub group_name: String,
     pub group_kind: Kind,
     pub uid: u32,
     pub zombie: bool,
+    /// Whether the process macOS holds responsible for this one still
+    /// exists. A launchd job, `ssh-agent` or app main process responsible
+    /// for itself counts as alive.
+    pub responsible_alive: bool,
     /// CPU usage over the sample, where 100 is one full core.
     pub cpu_percent: Option<f32>,
     /// Physical footprint in bytes.
@@ -104,7 +118,8 @@ pub struct Candidate {
     pub target: Target,
     pub reasons: Vec<Reason>,
     /// Bytes of memory that quitting the target would release, where readable.
-    pub memory_bytes: u64,
+    /// `None` when macOS does not disclose the figure.
+    pub memory_bytes: Option<u64>,
 }
 
 /// Finds clean-up candidates among `processes` for the current user.
@@ -121,53 +136,62 @@ pub fn detect(
         .collect();
 
     let mut candidates = Vec::new();
+    // Standalone processes that already qualify for a reason other than
+    // identical_group; only those may join an identical group.
+    let mut qualifying: Vec<&ProcessFacts> = Vec::new();
     for process in &eligible {
         if process.zombie {
             candidates.push(Candidate {
                 target: process_target(process),
                 reasons: vec![Reason::Zombie],
-                memory_bytes: process.memory_bytes.unwrap_or(0),
+                memory_bytes: process.memory_bytes,
             });
             continue;
         }
         let mut reasons = Vec::new();
-        if process.ppid == 1 && process.group_kind == Kind::Other {
+        if process.group_kind == Kind::Other && process.ppid == 1 && !process.responsible_alive {
             reasons.push(Reason::ParentExited);
         }
-        if is_heavy_and_idle(process, thresholds) {
+        if process.group_kind == Kind::Other && is_heavy_and_idle(process, thresholds) {
             reasons.push(Reason::HighMemoryIdle);
         }
         if !reasons.is_empty() {
+            qualifying.push(process);
             candidates.push(Candidate {
                 target: process_target(process),
                 reasons,
-                memory_bytes: process.memory_bytes.unwrap_or(0),
+                memory_bytes: process.memory_bytes,
             });
         }
     }
 
-    // Groups of identical standalone processes of the current user.
-    let mut groups: HashMap<&str, Vec<&ProcessFacts>> = HashMap::new();
-    for process in &eligible {
-        if process.group_kind == Kind::Other && !process.zombie {
-            groups
-                .entry(process.group_name.as_str())
-                .or_default()
-                .push(process);
+    // Groups of identical standalone processes of the current user: same
+    // executable path and arguments, and each member already qualifies for
+    // another reason.
+    let mut groups: HashMap<(String, Vec<String>), Vec<&ProcessFacts>> = HashMap::new();
+    for process in &qualifying {
+        if process.group_kind != Kind::Other {
+            continue;
         }
+        let (Some(path), Some(arguments)) = (process.path.as_deref(), process.arguments.as_deref())
+        else {
+            continue;
+        };
+        groups
+            .entry((path.to_owned(), arguments.to_vec()))
+            .or_default()
+            .push(process);
     }
-    for (name, mut members) in groups {
+    for (_, mut members) in groups {
         if members.len() < 2 {
             continue;
         }
         members.sort_by_key(|process| process.pid);
-        let memory_bytes = members
-            .iter()
-            .map(|process| process.memory_bytes.unwrap_or(0))
-            .sum();
+        let name = members[0].name.clone();
+        let memory_bytes = sum_memory(members.iter().map(|process| process.memory_bytes));
         candidates.push(Candidate {
             target: Target::Group {
-                name: name.to_owned(),
+                name,
                 members: members
                     .iter()
                     .map(|process| (process.pid, process.start_ns, process.name.clone()))
@@ -180,10 +204,21 @@ pub fn detect(
 
     candidates.sort_by(|a, b| {
         b.memory_bytes
-            .cmp(&a.memory_bytes)
+            .unwrap_or(0)
+            .cmp(&a.memory_bytes.unwrap_or(0))
             .then_with(|| target_key(&a.target).cmp(&target_key(&b.target)))
     });
     candidates
+}
+
+fn sum_memory(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    let mut readable = false;
+    let mut total = 0u64;
+    for bytes in values.flatten() {
+        readable = true;
+        total = total.saturating_add(bytes);
+    }
+    readable.then_some(total)
 }
 
 fn is_heavy_and_idle(process: &ProcessFacts, thresholds: Thresholds) -> bool {
@@ -233,10 +268,13 @@ mod tests {
             start_ns: pid as u64 * 1_000,
             ppid: 100,
             name: group_name.to_owned(),
+            path: Some(format!("/opt/homebrew/bin/{group_name}")),
+            arguments: Some(vec![group_name.to_owned()]),
             group_name: group_name.to_owned(),
             group_kind,
             uid: ME,
             zombie: false,
+            responsible_alive: true,
             cpu_percent: Some(10.0),
             memory_bytes: Some(10 * 1024 * 1024),
         }
@@ -264,36 +302,51 @@ mod tests {
         assert_eq!(found[0].reasons, [Reason::Zombie]);
         assert!(matches!(found[0].target, Target::Process { pid: 10, .. }));
 
+        zombie.memory_bytes = None;
+        let found = detect(&[zombie.clone()], ME, thresholds());
+        assert_eq!(found[0].memory_bytes, None);
+
         zombie.uid = 0;
         assert!(detect(&[zombie], ME, thresholds()).is_empty());
     }
 
     #[test]
-    fn orphaned_standalone_processes_are_candidates() {
+    fn orphaned_standalone_processes_need_a_gone_responsible_process() {
         let mut orphan = process(20, "node", Kind::Other);
         orphan.ppid = 1;
+        orphan.responsible_alive = false;
         let found = reasons_for(&orphan);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].reasons, [Reason::ParentExited]);
 
+        // A launchd job, agent or service is responsible for itself and is
+        // still alive: never an orphan.
+        orphan.responsible_alive = true;
+        assert!(reasons_for(&orphan).is_empty());
+
         orphan.ppid = 99;
+        orphan.responsible_alive = false;
         assert!(reasons_for(&orphan).is_empty());
 
         // System processes and app processes are not orphans in this sense.
         let mut system = process(21, "macOS", Kind::System);
         system.ppid = 1;
+        system.responsible_alive = false;
         assert!(reasons_for(&system).is_empty());
         let mut app = process(22, "Brave Browser", Kind::App);
         app.ppid = 1;
+        app.responsible_alive = false;
         assert!(reasons_for(&app).is_empty());
     }
 
     #[test]
-    fn identical_leftover_groups_need_two_live_members() {
+    fn identical_leftover_groups_key_on_path_and_arguments_and_need_another_reason() {
         let mut first = process(30, "node", Kind::Other);
         first.ppid = 1;
+        first.responsible_alive = false;
         let mut second = process(31, "node", Kind::Other);
         second.ppid = 1;
+        second.responsible_alive = false;
         let found = detect(&[first.clone(), second.clone()], ME, thresholds());
         let group = found
             .iter()
@@ -309,10 +362,40 @@ mod tests {
                 ],
             }
         );
-        assert_eq!(group.memory_bytes, 20 * 1024 * 1024);
+        assert_eq!(group.memory_bytes, Some(20 * 1024 * 1024));
 
+        // One member alone is not a group.
         assert!(
             detect(std::slice::from_ref(&first), ME, thresholds())
+                .iter()
+                .all(|candidate| candidate.reasons != [Reason::IdenticalGroup])
+        );
+
+        // Same executable name but different arguments or paths: separate.
+        let mut different_arguments = second.clone();
+        different_arguments.arguments = Some(vec!["server.js".to_owned()]);
+        let mut different_path = second.clone();
+        different_path.path = Some("/usr/local/bin/node".to_owned());
+        let found = detect(
+            &[first.clone(), different_arguments, different_path],
+            ME,
+            thresholds(),
+        );
+        assert!(
+            found
+                .iter()
+                .all(|candidate| candidate.reasons != [Reason::IdenticalGroup])
+        );
+
+        // A member that meets no other candidate reason does not join the
+        // group, even with identical path and arguments.
+        let mut not_abandoned = second.clone();
+        not_abandoned.responsible_alive = true;
+        not_abandoned.ppid = 100;
+        not_abandoned.cpu_percent = Some(10.0);
+        let found = detect(&[first.clone(), not_abandoned], ME, thresholds());
+        assert!(
+            found
                 .iter()
                 .all(|candidate| candidate.reasons != [Reason::IdenticalGroup])
         );
@@ -320,13 +403,10 @@ mod tests {
         // Another user's copy, a zombie or an app member does not form the group.
         let mut other_user = second.clone();
         other_user.uid = 0;
-        other_user.ppid = 99;
         let mut zombie = second.clone();
         zombie.zombie = true;
-        zombie.ppid = 99;
         let mut app = second;
         app.group_kind = Kind::App;
-        app.ppid = 99;
         let found = detect(&[first, other_user, zombie, app], ME, thresholds());
         assert!(
             found
@@ -336,16 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn heavy_idle_processes_are_candidates() {
+    fn heavy_idle_processes_are_candidates_only_outside_apps() {
         let mut heavy = process(40, "server", Kind::Other);
         heavy.memory_bytes = Some(600 * 1024 * 1024);
         heavy.cpu_percent = Some(0.05);
         let found = reasons_for(&heavy);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].reasons, [Reason::HighMemoryIdle]);
-        assert_eq!(found[0].memory_bytes, 600 * 1024 * 1024);
+        assert_eq!(found[0].memory_bytes, Some(600 * 1024 * 1024));
 
-        // Busy, small, unreadable or system processes are not.
+        // Busy, small, unreadable, app or system processes are not.
         heavy.cpu_percent = Some(1.0);
         assert!(reasons_for(&heavy).is_empty());
         heavy.cpu_percent = Some(0.05);
@@ -358,14 +438,17 @@ mod tests {
         heavy.memory_bytes = None;
         assert!(reasons_for(&heavy).is_empty());
         heavy.memory_bytes = Some(600 * 1024 * 1024);
+        heavy.group_kind = Kind::App;
+        assert!(reasons_for(&heavy).is_empty());
         heavy.group_kind = Kind::System;
         assert!(reasons_for(&heavy).is_empty());
     }
 
     #[test]
-    fn reasons_combine_and_thresholds_are_configurable() {
+    fn reasons_combine_and_missing_memory_stays_null() {
         let mut high = process(50, "server", Kind::Other);
         high.ppid = 1;
+        high.responsible_alive = false;
         high.memory_bytes = Some(1000);
         high.cpu_percent = Some(0.0);
         let tiny = Thresholds {
@@ -378,6 +461,15 @@ mod tests {
             found[0].reasons,
             [Reason::ParentExited, Reason::HighMemoryIdle]
         );
+
+        // An orphan's unreadable memory is reported as null, not zero.
+        let mut orphan = process(52, "server", Kind::Other);
+        orphan.ppid = 1;
+        orphan.responsible_alive = false;
+        orphan.memory_bytes = None;
+        let found = detect(&[orphan], ME, thresholds());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].memory_bytes, None);
     }
 
     #[test]

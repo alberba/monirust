@@ -28,7 +28,7 @@ Usage:
   monirust-cli inspect <process> [--json]
   monirust-cli unknown [--json]
   monirust-cli candidates [--json]
-  monirust-cli quit [--force] [--dry-run] [--json] <process>... | --group <name>
+  monirust-cli quit [--force] [--dry-run] [--json] <process>... | --group <name|bundle>
 
 Commands:
   list        Same table as monirust, printed once (the default command).
@@ -73,8 +73,14 @@ fn run(args: &[String]) -> i32 {
         }
         Some(arg) if arg.starts_with('-') => ("list", args),
         Some(other) => {
-            eprintln!("monirust-cli: unknown command '{other}'\n");
-            eprint!("{HELP}");
+            let json = args.iter().any(|arg| arg == "--json");
+            let message = format!("unknown command '{other}'");
+            if json {
+                error_json("usage", &message);
+            } else {
+                eprintln!("monirust-cli: {message}\n");
+                eprint!("{HELP}");
+            }
             return 2;
         }
     };
@@ -252,6 +258,26 @@ pub fn signature_text(signature: &Signature) -> String {
 
 pub fn print_json(value: &Json) {
     println!("{}", value.render());
+}
+
+/// Prints a usage error in the format chosen by `--json`, with exit code 2.
+pub fn usage_error(command: &str, json: bool, message: &str, help: &str) -> i32 {
+    if json {
+        error_json("usage", message);
+    } else {
+        eprintln!("monirust-cli {command}: {message}\n\n{help}");
+    }
+    2
+}
+
+/// Prints the shared `--json` error object: schema_version, error, message.
+pub fn error_json(code: &str, message: &str) {
+    let output = Json::object([
+        ("schema_version", Json::UInt(SCHEMA_VERSION)),
+        ("error", Json::string(code)),
+        ("message", Json::string(message)),
+    ]);
+    print_json(&output);
 }
 
 #[cfg(test)]

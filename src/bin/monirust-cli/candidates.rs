@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use monirust::candidates as rules;
 use monirust::format;
+use monirust::group::Kind;
 use monirust::monitor::Monitor;
 use monirust::sys;
 
@@ -16,25 +17,38 @@ Usage: monirust-cli candidates [--json]
 Samples the machine for one second and finds:
   zombie            exited process still waiting to be reaped
   parent_exited     standalone process whose parent app or terminal exited
-                    (now adopted by launchd)
-  identical_group   group of two or more identical standalone processes
-  high_memory_idle  process holding at least 512 MB with at most 0.1 % CPU
-                    over the sample
+                    (now adopted by launchd) and whose responsible process is
+                    no longer alive; launchd jobs and services, which are
+                    responsible for themselves, are not included
+  identical_group   two or more standalone processes of this user with the
+                    same executable path and arguments that also meet another
+                    reason (for example parent_exited)
+  high_memory_idle  standalone process (not part of an app or macOS) holding
+                    at least 512 MB with at most 0.1 % CPU over the sample
 
-Only this user's processes outside the macOS group are considered. Each
-candidate says how many bytes quitting it would release.
+Only this user's processes outside the macOS group are considered. App
+processes are never high_memory_idle candidates.
+
+Memory: each process candidate has memory_bytes, null when macOS does not
+disclose it. A group candidate repeats the same processes as process
+candidates (its members must meet another reason), so its memory_bytes is
+their sum and summing every entry would double count; to total memory freed,
+sum only kind \"process\" entries (group entries are for grouping members).
 
 JSON (--json), schema_version 1:
   thresholds   heavy_memory_bytes, idle_cpu_percent
   candidates[] kind \"process\": token, pid, name, group, reasons[],
-                              memory_bytes
+                              memory_bytes (null when unreadable)
                kind \"group\":   name, members[{token,pid,name}], reasons[],
-                              memory_bytes
+                              memory_bytes (sum of readable members, null when
+                              none is readable)
   reasons      IDs listed above.
+  On error: schema_version, error (usage), message.
 
 Use `inspect <process> --json`, then `quit --dry-run <token> --json`, then
-`quit <token> --json`. A group candidate can be quit with
-`quit --group <name> --dry-run --json` first.
+`quit <token> --json`. For a group candidate, act on each member token this
+way; `quit --group <name>` targets the whole monirust group of that name, not
+just the candidate's members.
 
 Exit codes:
   0  success (including when nothing was found)
@@ -49,13 +63,17 @@ pub fn run(args: &[String]) -> i32 {
         print!("{HELP}");
         return 0;
     }
-    let mut json = false;
+    let json = args.iter().any(|arg| arg == "--json");
     for arg in args {
         match arg.as_str() {
-            "--json" => json = true,
+            "--json" => {}
             other => {
-                eprintln!("monirust-cli candidates: unknown option '{other}'\n\n{HELP}");
-                return 2;
+                return crate::usage_error(
+                    "candidates",
+                    json,
+                    &format!("unknown option '{other}'"),
+                    HELP,
+                );
             }
         }
     }
@@ -65,6 +83,7 @@ pub fn run(args: &[String]) -> i32 {
     std::thread::sleep(Duration::from_secs(1));
     monitor.refresh();
 
+    let uid = sys::current_uid();
     let mut facts = Vec::new();
     for process in monitor.processes() {
         let Some(group) = monitor.group(process.group) else {
@@ -76,22 +95,36 @@ pub fn run(args: &[String]) -> i32 {
         let Some(start_ns) = info.start_ns else {
             continue;
         };
+        let standalone = process.uid == uid && group.kind() == Kind::Other && process.pid > 1;
+        let (path, arguments) = if standalone && !info.zombie {
+            (process.path.clone(), sys::arguments(process.pid))
+        } else {
+            (None, None)
+        };
+        let responsible_alive = if standalone && info.ppid == 1 {
+            sys::responsible_alive(process.pid)
+        } else {
+            true
+        };
         facts.push(rules::ProcessFacts {
             pid: process.pid,
             start_ns,
             ppid: info.ppid,
             name: process.name.clone(),
+            path,
+            arguments,
             group_name: group.name.clone(),
             group_kind: group.kind(),
             uid: process.uid,
             zombie: info.zombie,
+            responsible_alive,
             cpu_percent: process.cpu,
             memory_bytes: process.memory,
         });
     }
 
     let thresholds = rules::Thresholds::default();
-    let candidates = rules::detect(&facts, sys::current_uid(), thresholds);
+    let candidates = rules::detect(&facts, uid, thresholds);
 
     if json {
         let items = candidates
@@ -117,7 +150,7 @@ pub fn run(args: &[String]) -> i32 {
                                 .map(|reason| Json::string(reason.id())),
                         ),
                     ),
-                    ("memory_bytes", Json::UInt(candidate.memory_bytes)),
+                    ("memory_bytes", Json::opt_u64(candidate.memory_bytes)),
                 ]),
                 rules::Target::Group { name, members } => Json::object([
                     ("kind", Json::string("group")),
@@ -141,7 +174,7 @@ pub fn run(args: &[String]) -> i32 {
                                 .map(|reason| Json::string(reason.id())),
                         ),
                     ),
-                    ("memory_bytes", Json::UInt(candidate.memory_bytes)),
+                    ("memory_bytes", Json::opt_u64(candidate.memory_bytes)),
                 ]),
             })
             .collect::<Vec<_>>();
@@ -198,10 +231,11 @@ pub fn run(args: &[String]) -> i32 {
                 println!("group    {name}  ({pids})");
             }
         }
-        println!(
-            "         reasons: {reasons}; frees {}",
-            format::memory(candidate.memory_bytes)
+        let memory = candidate.memory_bytes.map_or_else(
+            || "memory unknown".to_owned(),
+            |bytes| format!("frees {}", format::memory(bytes)),
         );
+        println!("         reasons: {reasons}; {memory}");
     }
     0
 }

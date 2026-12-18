@@ -4,22 +4,32 @@ use std::collections::HashSet;
 
 use libc::pid_t;
 use monirust::group::Kind;
-use monirust::monitor::{Monitor, TrackedGroup};
+use monirust::monitor::{GroupId, Monitor};
 use monirust::sys::{self, SignalError};
+use monirust::terminate;
 
 use crate::json::Json;
 use crate::{ProcessRef, SCHEMA_VERSION, token};
 
 pub const HELP: &str = "\
-Usage: monirust-cli quit [--force] [--dry-run] [--json] <process>... 
-       monirust-cli quit [--force] [--dry-run] [--json] --group <name>
+Usage: monirust-cli quit [--force] [--dry-run] [--json] <process>...
+       monirust-cli quit [--force] [--dry-run] [--json] --group <name|bundle>
 
-Quits processes politely (SIGTERM) or, with --force, immediately (SIGKILL).
+Without --force, a regular app is asked to quit the way its Quit menu item
+does (an app request through AppKit, so it can save documents and its helpers
+follow), reported as asked_to_quit; other processes receive SIGTERM. With
+--force every target receives SIGKILL. With --group, if the group contains a
+regular app the app is asked first and its helpers are left to follow;
+otherwise every member is signalled.
+
 A <process> must be the token printed by --json (PID:START_NS), so a reused
 PID is never hit. A bare PID is accepted only with --dry-run.
---group <name> targets every current process in the named group
-(monirust-cli list --json shows group names); the macOS group is always
-refused as a whole.
+--group <name|bundle> targets the one group with that name or, when app
+groups share a name, the group with that bundle path (monirust-cli list --json
+shows group names and bundles). If more than one group matches, the command
+exits 2 with error ambiguous_group listing the matches. The macOS group is
+always refused as a whole, and a group containing monirust-cli or one of its
+ancestors (the shell, terminal or agent that launched it) is refused whole.
 
 Safety:
   - refuses processes of another user;
@@ -27,26 +37,30 @@ Safety:
   - refuses monirust-cli itself;
   - refuses its ancestors (the shell, terminal and agent that launched it).
 --dry-run checks every rule and prints what would happen without sending any
-signal. Every result is reported per process: quit, already_gone (including
-zombies and stale tokens) or refused.
+signal or asking any app to quit. Every result is reported per process:
+quit, would_quit (only with --dry-run), asked_to_quit, already_gone
+(including zombies and stale tokens) or refused.
 
 JSON (--json), schema_version 1:
   dry_run, force, exit_code
-  results[]  token, pid, name, status (quit|already_gone|refused), reason,
-             message, exit_code
+  results[]  token, pid, name, status (quit|would_quit|asked_to_quit|
+             already_gone|refused), reason, message, exit_code
   reason     null, bare_pid_requires_dry_run, other_user, macos_group,
              self_process, ancestor, zombie, token_mismatch, exited,
-             changed, signal_failed.
+             changed, denied, signal_failed.
+  On error: schema_version, error (usage|unknown_group|ambiguous_group),
+             message.
 
 Exit codes:
-  0  every target quit or was already gone
-  1  unexpected failure (technical error while signalling)
-  2  usage error (bad flags, missing target, unknown group)
+  0  every target quit, was asked to quit, or was already gone
+  1  unexpected failure (technical error while signalling, or the system
+     denied permission to signal an own process: reason denied / signal_failed)
+  2  usage error (bad flags, missing target, unknown or ambiguous group)
   3  refused: bare PID without --dry-run
   4  refused: another user's process
   5  refused: process in the macOS group
-  6  refused: monirust-cli itself
-  7  refused: ancestor of monirust-cli
+  6  refused: monirust-cli itself, or a group containing monirust-cli
+  7  refused: ancestor of monirust-cli, or a group containing an ancestor
 When several processes are refused, the exit code is that of the first
 refusal in the result order (processes in command-line order, then groups).
 
@@ -58,6 +72,7 @@ Recommended order for agents:
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Refusal {
     OtherUser,
+    Denied,
     MacOsGroup,
     SelfProcess,
     Ancestor,
@@ -68,6 +83,7 @@ impl Refusal {
     fn id(self) -> &'static str {
         match self {
             Refusal::OtherUser => "other_user",
+            Refusal::Denied => "denied",
             Refusal::MacOsGroup => "macos_group",
             Refusal::SelfProcess => "self_process",
             Refusal::Ancestor => "ancestor",
@@ -78,6 +94,7 @@ impl Refusal {
     fn exit_code(self) -> i32 {
         match self {
             Refusal::OtherUser => 4,
+            Refusal::Denied => 1,
             Refusal::MacOsGroup => 5,
             Refusal::SelfProcess => 6,
             Refusal::Ancestor => 7,
@@ -89,6 +106,9 @@ impl Refusal {
         match self {
             Refusal::OtherUser => {
                 format!("PID {pid} belongs to another user")
+            }
+            Refusal::Denied => {
+                format!("the system denied permission to signal PID {pid}")
             }
             Refusal::MacOsGroup => {
                 format!("PID {pid} belongs to the macOS group")
@@ -158,6 +178,8 @@ fn bare_pid_refusal(target: &ProcessRef, dry_run: bool) -> Option<Refusal> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Status {
     Quit,
+    WouldQuit,
+    AskedToQuit,
     AlreadyGone,
     Refused,
 }
@@ -166,6 +188,8 @@ impl Status {
     fn id(self) -> &'static str {
         match self {
             Status::Quit => "quit",
+            Status::WouldQuit => "would_quit",
+            Status::AskedToQuit => "asked_to_quit",
             Status::AlreadyGone => "already_gone",
             Status::Refused => "refused",
         }
@@ -185,8 +209,27 @@ struct ResultEntry {
 
 #[derive(Debug, Clone)]
 struct GroupTarget {
+    name: String,
     kind: Kind,
     members: Vec<pid_t>,
+}
+
+/// Plain facts about a group for matching and testing without a live monitor.
+#[derive(Debug, Clone)]
+struct GroupInfo {
+    id: GroupId,
+    name: String,
+    kind: Kind,
+    bundle: Option<String>,
+    members: Vec<pid_t>,
+}
+
+#[derive(Debug, Clone)]
+struct Ready {
+    pid: pid_t,
+    token: Option<String>,
+    name: Option<String>,
+    identity: sys::Identity,
 }
 
 pub fn run(args: &[String]) -> i32 {
@@ -194,9 +237,9 @@ pub fn run(args: &[String]) -> i32 {
         print!("{HELP}");
         return 0;
     }
+    let json = args.iter().any(|arg| arg == "--json");
     let mut force = false;
     let mut dry_run = false;
-    let mut json = false;
     let mut group_names = Vec::new();
     let mut targets = Vec::new();
     let mut args = args.iter();
@@ -204,36 +247,47 @@ pub fn run(args: &[String]) -> i32 {
         match arg.as_str() {
             "--force" => force = true,
             "--dry-run" => dry_run = true,
-            "--json" => json = true,
+            "--json" => {}
             "--group" => match args.next() {
                 Some(name) if !name.is_empty() => group_names.push(name.clone()),
-                _ => return usage(json, "--group needs a name"),
+                _ => return crate::usage_error("quit", json, "--group needs a name", HELP),
             },
             other if other.starts_with("--group=") => {
                 let name = &other["--group=".len()..];
                 if name.is_empty() {
-                    return usage(json, "--group needs a name");
+                    return crate::usage_error("quit", json, "--group needs a name", HELP);
                 }
                 group_names.push(name.to_owned());
             }
             other if other.starts_with('-') => {
-                return usage(json, &format!("unknown option '{other}'"));
+                return crate::usage_error(
+                    "quit",
+                    json,
+                    &format!("unknown option '{other}'"),
+                    HELP,
+                );
             }
             other => match ProcessRef::parse(other) {
                 Ok(target) => targets.push(target),
-                Err(message) => return usage(json, &message),
+                Err(message) => return crate::usage_error("quit", json, &message, HELP),
             },
         }
     }
     if targets.is_empty() && group_names.is_empty() {
-        return usage(json, "expected at least one <process> or --group <name>");
+        return crate::usage_error(
+            "quit",
+            json,
+            "expected at least one <process> or --group <name>",
+            HELP,
+        );
     }
 
     let mut monitor = Monitor::new();
     monitor.refresh();
-    let group_targets = match resolve_groups(&monitor, &group_names) {
+    let groups = collect_groups(&monitor);
+    let group_targets = match resolve_groups(&groups, &group_names) {
         Ok(groups) => groups,
-        Err(message) => return error(json, "unknown_group", &message),
+        Err((code, message)) => return error(json, code, &message),
     };
     let safety = Safety::current();
     let mut results = Vec::new();
@@ -242,17 +296,11 @@ pub fn run(args: &[String]) -> i32 {
         resolve_process(*target, dry_run, force, &safety, &monitor, &mut results);
     }
     for group in &group_targets {
-        for &pid in &group.members {
-            resolve_group_member(
-                pid,
-                group.kind,
-                dry_run,
-                force,
-                &safety,
-                &monitor,
-                &mut results,
-            );
+        if let Some(refusal) = group_refusal(group, &safety) {
+            results.push(refused_group(group, refusal));
+            continue;
         }
+        process_group(group, dry_run, force, &safety, &monitor, &mut results);
     }
 
     let exit_code = results
@@ -294,7 +342,7 @@ pub fn run(args: &[String]) -> i32 {
                 .token
                 .clone()
                 .or_else(|| result.pid.map(|pid| pid.to_string()))
-                .unwrap_or_else(|| "?".to_owned());
+                .unwrap_or_else(|| "group".to_owned());
             let name = result.name.as_deref().unwrap_or("");
             println!("{label} {name}: {}", result.message);
         }
@@ -302,34 +350,97 @@ pub fn run(args: &[String]) -> i32 {
     exit_code
 }
 
-fn resolve_groups(monitor: &Monitor, names: &[String]) -> Result<Vec<GroupTarget>, String> {
-    let mut groups = Vec::new();
-    let mut seen = HashSet::new();
-    for name in names {
-        let mut matched: Vec<&TrackedGroup> = monitor
-            .groups()
-            .filter(|group| &group.name == name)
-            .collect();
-        if matched.is_empty() {
-            return Err(format!("no group named \"{name}\""));
-        }
-        matched.sort_by_key(|group| group.id);
-        for group in matched {
-            if !seen.insert(group.id) {
-                continue;
-            }
-            let mut members = group.members.clone();
-            members.sort_unstable();
-            groups.push(GroupTarget {
-                kind: group.kind(),
-                members,
-            });
-        }
-    }
-    Ok(groups)
+fn collect_groups(monitor: &Monitor) -> Vec<GroupInfo> {
+    let mut groups: Vec<GroupInfo> = monitor
+        .groups()
+        .map(|group| GroupInfo {
+            id: group.id,
+            name: group.name.clone(),
+            kind: group.kind(),
+            bundle: group.key.bundle().map(str::to_owned),
+            members: group.members.clone(),
+        })
+        .collect();
+    groups.sort_by_key(|group| group.id);
+    groups
 }
 
-#[allow(clippy::too_many_arguments)]
+fn resolve_groups(
+    groups: &[GroupInfo],
+    names: &[String],
+) -> Result<Vec<GroupTarget>, (&'static str, String)> {
+    let mut targets = Vec::new();
+    let mut seen = HashSet::new();
+    for name in names {
+        let matched: Vec<&GroupInfo> = groups
+            .iter()
+            .filter(|group| &group.name == name || group.bundle.as_deref() == Some(name.as_str()))
+            .collect();
+        if matched.is_empty() {
+            return Err(("unknown_group", format!("no group named \"{name}\"")));
+        }
+        if matched.len() > 1 {
+            let list = matched
+                .iter()
+                .map(|group| match &group.bundle {
+                    Some(bundle) => format!("{} {bundle}", crate::kind_id(group.kind)),
+                    None => format!("{} (group \"{}\")", crate::kind_id(group.kind), group.name),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err((
+                "ambiguous_group",
+                format!(
+                    "more than one group matches \"{name}\": {list}; pass a bundle path to choose one"
+                ),
+            ));
+        }
+        let group = matched[0];
+        if !seen.insert(group.id) {
+            continue;
+        }
+        let mut members = group.members.clone();
+        members.sort_unstable();
+        targets.push(GroupTarget {
+            name: group.name.clone(),
+            kind: group.kind,
+            members,
+        });
+    }
+    Ok(targets)
+}
+
+fn group_refusal(group: &GroupTarget, safety: &Safety) -> Option<Refusal> {
+    if group.members.contains(&safety.pid) {
+        Some(Refusal::SelfProcess)
+    } else if group
+        .members
+        .iter()
+        .any(|pid| safety.ancestors.contains(pid))
+    {
+        Some(Refusal::Ancestor)
+    } else {
+        None
+    }
+}
+
+fn refused_group(group: &GroupTarget, refusal: Refusal) -> ResultEntry {
+    let what = match refusal {
+        Refusal::SelfProcess => "monirust-cli itself",
+        Refusal::Ancestor => "an ancestor of monirust-cli",
+        _ => "a protected process",
+    };
+    ResultEntry {
+        token: None,
+        pid: None,
+        name: Some(group.name.clone()),
+        status: Status::Refused,
+        reason: Some(refusal.id().to_owned()),
+        message: format!("refused: group \"{}\" contains {what}", group.name),
+        exit_code: refusal.exit_code(),
+    }
+}
+
 fn resolve_process(
     target: ProcessRef,
     dry_run: bool,
@@ -376,6 +487,34 @@ fn resolve_process(
         ));
         return;
     };
+    let Some(ready) = check_ready(
+        pid,
+        token,
+        name,
+        tracked,
+        &info,
+        Kind::Other,
+        safety,
+        monitor,
+        results,
+    ) else {
+        return;
+    };
+    act_ready(ready, dry_run, force, results);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_ready(
+    pid: pid_t,
+    token: Option<String>,
+    name: Option<String>,
+    tracked: &monirust::monitor::TrackedProcess,
+    info: &sys::ShortInfo,
+    fallback_kind: Kind,
+    safety: &Safety,
+    monitor: &Monitor,
+    results: &mut Vec<ResultEntry>,
+) -> Option<Ready> {
     if sys::identity(pid) != Some(tracked.identity) {
         results.push(already_gone(
             pid,
@@ -384,11 +523,11 @@ fn resolve_process(
             "changed",
             "process changed state before it could be quit",
         ));
-        return;
+        return None;
     }
     let group_kind = monitor
         .group(tracked.group)
-        .map_or(Kind::Other, |group| group.kind());
+        .map_or(fallback_kind, |group| group.kind());
     let subject = Subject {
         pid,
         uid: info.uid,
@@ -396,7 +535,7 @@ fn resolve_process(
     };
     if let Some(refusal) = refusal(&subject, safety) {
         results.push(refused(pid, token, name, refusal));
-        return;
+        return None;
     }
     if info.zombie {
         results.push(already_gone(
@@ -406,72 +545,194 @@ fn resolve_process(
             "zombie",
             "zombie process already exited",
         ));
-        return;
+        return None;
     }
-    if dry_run {
-        results.push(would_quit(pid, token, name, force));
-        return;
-    }
-    signal_process(pid, token, name, tracked.identity, force, results);
+    Some(Ready {
+        pid,
+        token,
+        name,
+        identity: tracked.identity,
+    })
 }
 
-#[allow(clippy::too_many_arguments)]
-fn resolve_group_member(
-    pid: pid_t,
-    target_kind: Kind,
+fn act_ready(ready: Ready, dry_run: bool, force: bool, results: &mut Vec<ResultEntry>) {
+    if dry_run {
+        let message = if force {
+            "would quit (SIGKILL)"
+        } else if terminate::is_regular_app(ready.pid, ready.identity) {
+            "would ask to quit (app)"
+        } else {
+            "would quit (SIGTERM)"
+        };
+        results.push(would_quit(ready.pid, ready.token, ready.name, message));
+        return;
+    }
+    signal_or_ask(ready, force, results);
+}
+
+fn signal_or_ask(ready: Ready, force: bool, results: &mut Vec<ResultEntry>) {
+    if !force && terminate::ask_app_to_quit(ready.pid, ready.identity) {
+        results.push(asked_to_quit(
+            ready.pid,
+            ready.token,
+            ready.name,
+            "asked to quit (app)",
+        ));
+        return;
+    }
+    signal_process(
+        ready.pid,
+        ready.token,
+        ready.name,
+        ready.identity,
+        force,
+        results,
+    );
+}
+
+fn process_group(
+    group: &GroupTarget,
     dry_run: bool,
     force: bool,
     safety: &Safety,
     monitor: &Monitor,
     results: &mut Vec<ResultEntry>,
 ) {
-    let Some(info) = sys::short_info(pid) else {
-        results.push(already_gone(pid, None, None, "exited", "process exited"));
-        return;
-    };
-    let Some(tracked) = monitor.process(pid) else {
-        results.push(already_gone(pid, None, None, "exited", "process exited"));
-        return;
-    };
-    let token = info.start_ns.map(|start| token(pid, start));
-    let name = Some(tracked.name.clone());
-    if sys::identity(pid) != Some(tracked.identity) {
-        results.push(already_gone(
+    enum Member {
+        Done(ResultEntry),
+        Ready(Ready),
+    }
+
+    let mut outcomes = Vec::new();
+    for &pid in &group.members {
+        let Some(info) = sys::short_info(pid) else {
+            outcomes.push(Member::Done(already_gone(
+                pid,
+                None,
+                None,
+                "exited",
+                "process exited",
+            )));
+            continue;
+        };
+        let Some(tracked) = monitor.process(pid) else {
+            outcomes.push(Member::Done(already_gone(
+                pid,
+                None,
+                None,
+                "exited",
+                "process exited",
+            )));
+            continue;
+        };
+        let token = info.start_ns.map(|start| token(pid, start));
+        let name = Some(tracked.name.clone());
+        if sys::identity(pid) != Some(tracked.identity) {
+            outcomes.push(Member::Done(already_gone(
+                pid,
+                token,
+                name,
+                "changed",
+                "process changed state before it could be quit",
+            )));
+            continue;
+        }
+        let group_kind = monitor
+            .group(tracked.group)
+            .map_or(group.kind, |tracked_group| tracked_group.kind());
+        let subject = Subject {
+            pid,
+            uid: info.uid,
+            group_kind,
+        };
+        if let Some(refusal) = refusal(&subject, safety) {
+            outcomes.push(Member::Done(refused(pid, token, name, refusal)));
+            continue;
+        }
+        if info.zombie {
+            outcomes.push(Member::Done(already_gone(
+                pid,
+                token,
+                name,
+                "zombie",
+                "zombie process already exited",
+            )));
+            continue;
+        }
+        outcomes.push(Member::Ready(Ready {
             pid,
             token,
             name,
-            "changed",
-            "process changed state before it could be quit",
-        ));
-        return;
+            identity: tracked.identity,
+        }));
     }
-    let group_kind = monitor
-        .group(tracked.group)
-        .map_or(target_kind, |group| group.kind());
-    let subject = Subject {
-        pid,
-        uid: info.uid,
-        group_kind,
-    };
-    if let Some(refusal) = refusal(&subject, safety) {
-        results.push(refused(pid, token, name, refusal));
-        return;
-    }
-    if info.zombie {
-        results.push(already_gone(
-            pid,
-            token,
-            name,
-            "zombie",
-            "zombie process already exited",
-        ));
-        return;
-    }
+
     if dry_run {
-        results.push(would_quit(pid, token, name, force));
+        let any_app_to_ask = !force
+            && outcomes.iter().any(|outcome| {
+                matches!(
+                    outcome,
+                    Member::Ready(ready) if terminate::is_regular_app(ready.pid, ready.identity)
+                )
+            });
+        for outcome in outcomes {
+            match outcome {
+                Member::Done(entry) => results.push(entry),
+                Member::Ready(ready) => {
+                    let message = if force {
+                        "would quit (SIGKILL)"
+                    } else if terminate::is_regular_app(ready.pid, ready.identity) {
+                        "would ask to quit (app)"
+                    } else if any_app_to_ask {
+                        "would leave to follow the app"
+                    } else {
+                        "would quit (SIGTERM)"
+                    };
+                    results.push(would_quit(ready.pid, ready.token, ready.name, message));
+                }
+            }
+        }
         return;
     }
-    signal_process(pid, token, name, tracked.identity, force, results);
+
+    let mut asked = vec![false; outcomes.len()];
+    let mut any_asked = false;
+    if !force {
+        // Ask regular apps first; if one is asked, helpers follow it and no
+        // member gets a raw signal.
+        for (index, outcome) in outcomes.iter().enumerate() {
+            if let Member::Ready(ready) = outcome
+                && terminate::ask_app_to_quit(ready.pid, ready.identity)
+            {
+                asked[index] = true;
+                any_asked = true;
+            }
+        }
+    }
+    for (index, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Member::Done(entry) => results.push(entry),
+            Member::Ready(ready) => {
+                if any_asked {
+                    let message = if asked[index] {
+                        "asked to quit (app)"
+                    } else {
+                        "left to follow the app"
+                    };
+                    results.push(asked_to_quit(ready.pid, ready.token, ready.name, message));
+                } else {
+                    signal_process(
+                        ready.pid,
+                        ready.token,
+                        ready.name,
+                        ready.identity,
+                        force,
+                        results,
+                    );
+                }
+            }
+        }
+    }
 }
 
 fn signal_process(
@@ -489,7 +750,7 @@ fn signal_process(
             results.push(already_gone(pid, token, name, "exited", "process exited"));
         }
         Err(SignalError::Denied) => {
-            results.push(refused(pid, token, name, Refusal::OtherUser));
+            results.push(refused(pid, token, name, Refusal::Denied));
         }
         Err(SignalError::Other(code)) => results.push(ResultEntry {
             token,
@@ -524,14 +785,36 @@ fn quit(pid: pid_t, token: Option<String>, name: Option<String>, force: bool) ->
     }
 }
 
-fn would_quit(pid: pid_t, token: Option<String>, name: Option<String>, force: bool) -> ResultEntry {
+fn would_quit(
+    pid: pid_t,
+    token: Option<String>,
+    name: Option<String>,
+    message: &str,
+) -> ResultEntry {
     ResultEntry {
         token,
         pid: Some(pid),
         name,
-        status: Status::Quit,
+        status: Status::WouldQuit,
         reason: None,
-        message: format!("would quit ({})", signal_name(force)),
+        message: message.to_owned(),
+        exit_code: 0,
+    }
+}
+
+fn asked_to_quit(
+    pid: pid_t,
+    token: Option<String>,
+    name: Option<String>,
+    message: &str,
+) -> ResultEntry {
+    ResultEntry {
+        token,
+        pid: Some(pid),
+        name,
+        status: Status::AskedToQuit,
+        reason: None,
+        message: message.to_owned(),
         exit_code: 0,
     }
 }
@@ -571,28 +854,9 @@ fn refused(
     }
 }
 
-fn usage(json: bool, message: &str) -> i32 {
-    if json {
-        let output = Json::object([
-            ("schema_version", Json::UInt(SCHEMA_VERSION)),
-            ("error", Json::string("usage")),
-            ("message", Json::string(message)),
-        ]);
-        crate::print_json(&output);
-    } else {
-        eprintln!("monirust-cli quit: {message}\n\n{HELP}");
-    }
-    2
-}
-
 fn error(json: bool, code: &'static str, message: &str) -> i32 {
     if json {
-        let output = Json::object([
-            ("schema_version", Json::UInt(SCHEMA_VERSION)),
-            ("error", Json::string(code)),
-            ("message", Json::string(message)),
-        ]);
-        crate::print_json(&output);
+        crate::error_json(code, message);
     } else {
         eprintln!("monirust-cli quit: {message}");
     }
@@ -664,8 +928,9 @@ mod tests {
             Refusal::MacOsGroup.exit_code(),
             Refusal::SelfProcess.exit_code(),
             Refusal::Ancestor.exit_code(),
+            Refusal::Denied.exit_code(),
         ];
-        assert_eq!(codes, [3, 4, 5, 6, 7]);
+        assert_eq!(codes, [3, 4, 5, 6, 7, 1]);
         let unique: HashSet<_> = codes.into_iter().collect();
         assert_eq!(unique.len(), codes.len());
         for refusal in [
@@ -674,6 +939,7 @@ mod tests {
             Refusal::MacOsGroup,
             Refusal::SelfProcess,
             Refusal::Ancestor,
+            Refusal::Denied,
         ] {
             assert!(!refusal.id().is_empty());
             assert!(refusal.message(42).contains("42"));
@@ -709,19 +975,104 @@ mod tests {
         let forced = quit(42, None, None, true);
         assert!(forced.message.contains("SIGKILL"));
 
-        let dry = would_quit(42, None, None, false);
-        assert_eq!(dry.status.id(), "quit");
+        let dry = would_quit(42, None, None, "would quit (SIGTERM)");
+        assert_eq!(dry.status.id(), "would_quit");
         assert!(dry.message.starts_with("would quit"));
+
+        let asked = asked_to_quit(42, None, None, "asked to quit (app)");
+        assert_eq!(asked.status.id(), "asked_to_quit");
+        assert_eq!(asked.exit_code, 0);
 
         let gone = already_gone(42, None, None, "zombie", "zombie process already exited");
         assert_eq!(gone.status.id(), "already_gone");
         assert_eq!(gone.reason.as_deref(), Some("zombie"));
         assert_eq!(gone.exit_code, 0);
 
-        let refused = refused(42, None, None, Refusal::OtherUser);
+        let refused_entry = refused(42, None, None, Refusal::OtherUser);
+        assert_eq!(refused_entry.status.id(), "refused");
+        assert_eq!(refused_entry.reason.as_deref(), Some("other_user"));
+        assert_eq!(refused_entry.exit_code, 4);
+        assert!(refused_entry.message.starts_with("refused:"));
+
+        let denied = refused(42, None, None, Refusal::Denied);
+        assert_eq!(denied.reason.as_deref(), Some("denied"));
+        assert_eq!(denied.exit_code, 1);
+    }
+
+    #[test]
+    fn groups_resolve_by_name_or_bundle_and_refuse_ambiguity() {
+        let groups = vec![
+            GroupInfo {
+                id: 1,
+                name: "X".to_owned(),
+                kind: Kind::App,
+                bundle: Some("/Applications/X.app".to_owned()),
+                members: vec![10],
+            },
+            GroupInfo {
+                id: 2,
+                name: "X".to_owned(),
+                kind: Kind::App,
+                bundle: Some("/Users/me/Downloads/X.app".to_owned()),
+                members: vec![11],
+            },
+            GroupInfo {
+                id: 3,
+                name: "node".to_owned(),
+                kind: Kind::Other,
+                bundle: None,
+                members: vec![12, 13],
+            },
+        ];
+
+        let (code, message) = resolve_groups(&groups, &["X".to_owned()]).unwrap_err();
+        assert_eq!(code, "ambiguous_group");
+        assert!(message.contains("/Applications/X.app"), "{message}");
+        assert!(message.contains("/Users/me/Downloads/X.app"), "{message}");
+        assert!(message.contains("bundle path"), "{message}");
+
+        let selected = resolve_groups(&groups, &["/Users/me/Downloads/X.app".to_owned()]).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].name, "X");
+        assert_eq!(selected[0].members, [11]);
+
+        let standalone = resolve_groups(&groups, &["node".to_owned()]).unwrap();
+        assert_eq!(standalone.len(), 1);
+        assert_eq!(standalone[0].members, [12, 13]);
+
+        let deduped = resolve_groups(&groups, &["node".to_owned(), "node".to_owned()]).unwrap();
+        assert_eq!(deduped.len(), 1);
+
+        let (code, _) = resolve_groups(&groups, &["missing".to_owned()]).unwrap_err();
+        assert_eq!(code, "unknown_group");
+    }
+
+    #[test]
+    fn groups_containing_self_or_ancestors_are_refused() {
+        let safety = safety();
+        let group = |members: &[pid_t]| GroupTarget {
+            name: "Terminal".to_owned(),
+            kind: Kind::App,
+            members: members.to_vec(),
+        };
+        assert_eq!(
+            group_refusal(&group(&[10, 100]), &safety),
+            Some(Refusal::SelfProcess)
+        );
+        assert_eq!(
+            group_refusal(&group(&[10, 200]), &safety),
+            Some(Refusal::Ancestor)
+        );
+        assert_eq!(
+            group_refusal(&group(&[200, 100]), &safety),
+            Some(Refusal::SelfProcess)
+        );
+        assert_eq!(group_refusal(&group(&[10, 11]), &safety), None);
+
+        let refused = refused_group(&group(&[10, 200]), Refusal::Ancestor);
         assert_eq!(refused.status.id(), "refused");
-        assert_eq!(refused.reason.as_deref(), Some("other_user"));
-        assert_eq!(refused.exit_code, 4);
-        assert!(refused.message.starts_with("refused:"));
+        assert_eq!(refused.reason.as_deref(), Some("ancestor"));
+        assert_eq!(refused.exit_code, 7);
+        assert!(refused.message.contains("Terminal"));
     }
 }

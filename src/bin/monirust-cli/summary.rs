@@ -19,6 +19,8 @@ JSON (--json), schema_version 1:
   memory  physical_bytes, used_bytes, cached_bytes
   swap    used_bytes
 
+  On error: schema_version, error (usage), message.
+
 Exit codes:
   0  success
   2  usage error
@@ -32,14 +34,10 @@ pub fn run(args: &[String]) -> i32 {
         print!("{HELP}");
         return 0;
     }
-    let mut json = false;
+    let json = args.iter().any(|arg| arg == "--json");
     for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            other => {
-                eprintln!("monirust-cli summary: unknown option '{other}'\n\n{HELP}");
-                return 2;
-            }
+        if arg != "--json" {
+            return crate::usage_error("summary", json, &format!("unknown option '{arg}'"), HELP);
         }
     }
 

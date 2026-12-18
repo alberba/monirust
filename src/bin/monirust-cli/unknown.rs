@@ -35,6 +35,7 @@ JSON (--json), schema_version 1:
 
 Use `inspect <process> --json` for details and `quit --dry-run <token> --json`
 before quitting anything.
+On error: schema_version, error (usage), message.
 
 Exit codes:
   0  success (including when nothing was found)
@@ -82,14 +83,10 @@ pub fn run(args: &[String]) -> i32 {
         print!("{HELP}");
         return 0;
     }
-    let mut json = false;
+    let json = args.iter().any(|arg| arg == "--json");
     for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            other => {
-                eprintln!("monirust-cli unknown: unknown option '{other}'\n\n{HELP}");
-                return 2;
-            }
+        if arg != "--json" {
+            return crate::usage_error("unknown", json, &format!("unknown option '{arg}'"), HELP);
         }
     }
 

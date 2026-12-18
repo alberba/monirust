@@ -250,6 +250,27 @@ pub fn responsible_pid(pid: pid_t) -> Option<pid_t> {
     (responsible > 0 && responsible != pid).then_some(responsible)
 }
 
+/// Whether the process macOS holds responsible for `pid` still exists. A
+/// process responsible for itself (an app main process, a launchd job, an
+/// `ssh-agent`) counts as alive; an unreadable answer does too, so nothing is
+/// mistaken for an orphan.
+pub fn responsible_alive(pid: pid_t) -> bool {
+    // SAFETY: takes a pid by value and returns a pid or a negative error.
+    let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+    if responsible <= 0 || responsible == pid {
+        return true;
+    }
+    process_exists(responsible)
+}
+
+fn process_exists(pid: pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 pub fn current_uid() -> u32 {
     // SAFETY: getuid cannot fail.
     unsafe { libc::getuid() }
@@ -521,6 +542,10 @@ mod tests {
         assert!(super::identity(1).is_some());
         assert!(short_info(1).is_some_and(|info| info.start_ns.is_some_and(|s| s > 0)));
         assert!(user_name(current_uid()).is_some());
+        // Launchd jobs responsible for themselves, and live processes whose
+        // responsible process still exists, count as having a living one.
+        assert!(responsible_alive(pid));
+        assert!(responsible_alive(1));
     }
 
     #[test]

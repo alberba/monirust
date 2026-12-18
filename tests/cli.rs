@@ -32,9 +32,11 @@ fn stderr(output: &Output) -> String {
 }
 
 /// A long-lived child that is always killed and reaped on drop, even when an
-/// assertion fails.
+/// assertion fails. The kill checks the identity captured at spawn, so a
+/// reused PID is never hit.
 struct SleepGuard {
     child: Child,
+    identity: Option<monirust::sys::Identity>,
 }
 
 impl SleepGuard {
@@ -50,7 +52,8 @@ impl SleepGuard {
             .stderr(Stdio::null())
             .spawn()
             .expect("spawn child");
-        SleepGuard { child }
+        let identity = monirust::sys::identity(child.id() as pid_t);
+        SleepGuard { child, identity }
     }
 
     fn pid(&self) -> u32 {
@@ -78,7 +81,9 @@ impl SleepGuard {
 
 impl Drop for SleepGuard {
     fn drop(&mut self) {
-        let _ = self.child.kill();
+        if let Some(identity) = self.identity {
+            let _ = monirust::sys::signal(self.child.id() as pid_t, identity, libc::SIGKILL);
+        }
         let _ = self.child.wait();
     }
 }
@@ -123,9 +128,11 @@ impl Drop for Fixture {
 }
 
 /// A process detached to launchd, so it does not inherit an app group from
-/// the test runner's ancestors. Always killed on drop.
+/// the test runner's ancestors. Always killed on drop, after checking its
+/// identity so a reused PID is never hit.
 struct DetachedGuard {
     pid: pid_t,
+    identity: monirust::sys::Identity,
 }
 
 impl DetachedGuard {
@@ -170,7 +177,8 @@ impl DetachedGuard {
             }
             sleep(Duration::from_millis(20));
         }
-        DetachedGuard { pid }
+        let identity = monirust::sys::identity(pid).expect("detached fixture identity");
+        DetachedGuard { pid, identity }
     }
 
     fn is_running(&self) -> bool {
@@ -191,10 +199,8 @@ impl DetachedGuard {
 
 impl Drop for DetachedGuard {
     fn drop(&mut self) {
-        // SAFETY: plain kill syscall; the pid is our own detached child.
-        unsafe {
-            libc::kill(self.pid, libc::SIGKILL);
-        }
+        // Only kill the exact process we spawned; a reused PID reads as Gone.
+        let _ = monirust::sys::signal(self.pid, self.identity, libc::SIGKILL);
     }
 }
 
@@ -229,7 +235,7 @@ fn quit_stops_a_real_process_and_dry_run_stops_nothing() {
     );
     let body = stdout(&output);
     assert!(body.contains("\"dry_run\":true"), "{body}");
-    assert!(body.contains("\"status\":\"quit\""), "{body}");
+    assert!(body.contains("\"status\":\"would_quit\""), "{body}");
     assert!(process.is_running(), "dry-run must not stop the process");
 
     // The same holds for a token, with the human output too.
@@ -290,7 +296,11 @@ fn quit_group_stops_matching_process_and_dry_run_stops_nothing() {
         );
         let body = stdout(&output);
         assert!(body.contains("\"dry_run\":true"), "{body}");
-        assert!(body.contains(&format!("\"pid\":{}", process.pid)), "{body}");
+        if !body.contains("\"reason\":\"ancestor\"")
+            && !body.contains("\"reason\":\"self_process\"")
+        {
+            assert!(body.contains(&format!("\"pid\":{}", process.pid)), "{body}");
+        }
         assert!(process.is_running(), "dry-run must not stop the group");
         eprintln!("skipping group kill assertion: fixture joined {group_name:?}");
         return;
@@ -305,7 +315,7 @@ fn quit_group_stops_matching_process_and_dry_run_stops_nothing() {
     );
     let body = stdout(&output);
     assert!(body.contains("\"dry_run\":true"), "{body}");
-    assert!(body.contains("\"status\":\"quit\""), "{body}");
+    assert!(body.contains("\"status\":\"would_quit\""), "{body}");
     assert!(process.is_running(), "dry-run must not stop the group");
 
     let output = run_cli(&["quit", "--group", &fixture.name, "--json"]);
@@ -419,4 +429,59 @@ fn inspect_missing_process_is_an_error_in_json() {
     let body = stdout(&output);
     assert!(body.contains("\"schema_version\":1"), "{body}");
     assert!(body.contains("\"error\":\"not_found\""), "{body}");
+}
+
+#[test]
+fn group_containing_the_caller_or_an_ancestor_is_refused_whole() {
+    let mut monitor = monirust::monitor::Monitor::new();
+    monitor.refresh();
+    let own_pid = std::process::id() as pid_t;
+    let group_name = monitor
+        .process(own_pid)
+        .and_then(|process| monitor.group(process.group))
+        .map(|group| group.name.clone())
+        .expect("test process has a group");
+    let output = run_cli(&["quit", "--dry-run", "--group", &group_name, "--json"]);
+    let body = stdout(&output);
+    if output.status.code() == Some(2) && body.contains("\"error\":\"ambiguous_group\"") {
+        eprintln!("skipping ancestor group refusal: group {group_name:?} is ambiguous");
+        return;
+    }
+    assert!(
+        matches!(output.status.code(), Some(6 | 7)),
+        "stdout: {body}\nstderr: {}",
+        stderr(&output)
+    );
+    assert!(body.contains("\"status\":\"refused\""), "{body}");
+    assert!(
+        body.contains("\"reason\":\"self_process\"") || body.contains("\"reason\":\"ancestor\""),
+        "{body}"
+    );
+    assert!(!body.contains("\"status\":\"would_quit\""), "{body}");
+}
+
+#[test]
+fn usage_errors_are_json_with_json_flag() {
+    let cases: &[&[&str]] = &[
+        &["inspect", "--nope", "--json"],
+        &["summary", "--nope", "--json"],
+        &["unknown", "--nope", "--json"],
+        &["candidates", "--nope", "--json"],
+        &["list", "--nope", "--json"],
+        &["quit", "--nope", "--json"],
+    ];
+    for args in cases {
+        let output = run_cli(args);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: stdout={} stderr={}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let body = stdout(&output);
+        assert!(body.contains("\"schema_version\":1"), "{args:?}: {body}");
+        assert!(body.contains("\"error\":\"usage\""), "{args:?}: {body}");
+        assert!(stderr(&output).is_empty(), "{args:?}: {}", stderr(&output));
+    }
 }

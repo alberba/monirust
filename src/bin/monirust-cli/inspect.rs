@@ -37,6 +37,7 @@ JSON (--json), schema_version 1:
     ancestors[] token, pid, ppid, name, path, uid, user, start_time, zombie
                 (parent first, up to and including launchd)
   On a missing or stale process: error \"not_found\", pid, message.
+  On a usage error: schema_version, error \"usage\", message.
 
 Exit codes:
   0  found
@@ -63,34 +64,38 @@ pub fn run(args: &[String]) -> i32 {
         print!("{HELP}");
         return 0;
     }
-    let mut json = false;
+    let json = args.iter().any(|arg| arg == "--json");
     let mut target_text: Option<&str> = None;
     for arg in args {
         match arg.as_str() {
-            "--json" => json = true,
+            "--json" => {}
             other if other.starts_with('-') => {
-                eprintln!("monirust-cli inspect: unknown option '{other}'\n\n{HELP}");
-                return 2;
+                return crate::usage_error(
+                    "inspect",
+                    json,
+                    &format!("unknown option '{other}'"),
+                    HELP,
+                );
             }
             other => {
                 if target_text.is_some() {
-                    eprintln!("monirust-cli inspect: exactly one <process> is expected\n\n{HELP}");
-                    return 2;
+                    return crate::usage_error(
+                        "inspect",
+                        json,
+                        "exactly one <process> is expected",
+                        HELP,
+                    );
                 }
                 target_text = Some(other);
             }
         }
     }
     let Some(target_text) = target_text else {
-        eprintln!("monirust-cli inspect: missing <process>\n\n{HELP}");
-        return 2;
+        return crate::usage_error("inspect", json, "missing <process>", HELP);
     };
     let target = match ProcessRef::parse(target_text) {
         Ok(target) => target,
-        Err(message) => {
-            eprintln!("monirust-cli inspect: {message}\n\n{HELP}");
-            return 2;
-        }
+        Err(message) => return crate::usage_error("inspect", json, &message, HELP),
     };
     let pid = target.pid;
 

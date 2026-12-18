@@ -31,6 +31,7 @@ JSON (--json), schema_version 1:
   processes[]     token, pid, name, start_time, cpu_percent, memory_bytes
   totals          processes, groups (whole machine, matching the footer)
   token           \"PID:START_NS\"; pass it to inspect or quit.
+  On error: schema_version, error (usage), message.
 
 Exit codes:
   0  success
@@ -59,6 +60,7 @@ pub fn run(args: &[String]) -> i32 {
         top: usize::MAX,
         ..Options::default()
     };
+    let json = args.iter().any(|arg| arg == "--json");
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -69,13 +71,20 @@ pub fn run(args: &[String]) -> i32 {
             "--json" => options.json = true,
             "--top" => match args.next().and_then(|value| value.parse().ok()) {
                 Some(count) => options.top = count,
-                None => return usage("--top needs a number"),
+                None => return crate::usage_error("list", json, "--top needs a number", HELP),
             },
             "--filter" => match args.next() {
                 Some(text) => options.filter = Filter::new(text),
-                None => return usage("--filter needs TEXT"),
+                None => return crate::usage_error("list", json, "--filter needs TEXT", HELP),
             },
-            other => return usage(&format!("unknown option '{other}'")),
+            other => {
+                return crate::usage_error(
+                    "list",
+                    json,
+                    &format!("unknown option '{other}'"),
+                    HELP,
+                );
+            }
         }
     }
 
@@ -220,9 +229,4 @@ fn truncate(text: &str, width: usize) -> String {
         short.push('…');
         short
     }
-}
-
-fn usage(message: &str) -> i32 {
-    eprintln!("monirust-cli list: {message}\n\n{HELP}");
-    2
 }

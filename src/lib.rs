@@ -13,4 +13,5 @@ pub mod monitor;
 pub mod release_notes;
 pub mod signature;
 pub mod sys;
+pub mod terminate;
 pub mod unknown;

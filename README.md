@@ -102,8 +102,16 @@ curl -fsSL https://raw.githubusercontent.com/alberba/monirust/main/install.sh | 
 
 It needs no Rust toolchain. Run it again to update. To install a specific
 version, set `MONIRUST_VERSION`, for example `MONIRUST_VERSION=v0.1.0`. The
-installer also links `monirust-cli` from a writable directory already on your
-`PATH`, or prints how to link it when there is none.
+installer also links `monirust-cli` into the first writable one of
+`/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` (creating
+`~/.local/bin` if needed). It replaces an existing `monirust-cli` only when it
+is a symlink that already points into a `monirust.app`; otherwise it leaves it
+alone and prints how to link it manually. If the chosen directory is not on
+your `PATH`, it prints how to add it.
+
+To uninstall the installer copy, remove `/Applications/monirust.app` (or
+`~/Applications/monirust.app`) and delete the `monirust-cli` symlink from
+whichever of those bin directories it is in.
 
 With [Homebrew](https://brew.sh) instead:
 
@@ -197,16 +205,22 @@ cargo run --release --bin monirust-cli -- quit <token>
 | `summary` | Whole-machine CPU, memory and swap. |
 | `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage. |
 | `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed or running from temporary folders, Downloads or hidden directories, each with its reasons. |
-| `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, processes whose parent app or terminal exited, groups of identical leftover processes, processes holding much memory with no CPU over the sample. |
-| `quit <process>…` / `quit --group <name>` | Polite quit, or `--force`; `--dry-run` prints what would happen. |
+| `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, standalone processes whose parent app or terminal exited and whose responsible process is gone, groups of identical leftover standalone processes (same executable path and arguments, also meeting another reason), and heavy idle standalone processes (never app processes). |
+| `quit <process>…` / `quit --group <name\|bundle>` | Polite quit (regular apps are asked to quit as from their Quit menu; other processes get `SIGTERM`), or `--force` with `SIGKILL`; `--dry-run` prints `would_quit` and signals nothing. |
 
 Every command accepts `--json`; each object carries `"schema_version": 1` and
-`--help` on the command lists its fields and exit codes. `quit` names
-processes by the token the JSON gives them (`PID:START_NS`, so a reused PID is
-never hit); a bare PID is accepted only with `--dry-run`. It refuses other
-users' processes, the macOS group, itself and its own ancestors with distinct
-exit codes and messages, and reports every process as quit, already gone or
-refused. The CLI never needs root and never deletes files.
+`--help` on the command lists its fields and exit codes. Usage errors under
+`--json` also print JSON with a non-zero exit. `quit` names processes by the
+token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
+bare PID is accepted only with `--dry-run`. It asks regular apps to quit
+through AppKit (`asked_to_quit`, so they can save documents and their helpers
+follow), sends `SIGTERM` to other processes, and refuses other users'
+processes, the macOS group, itself and its own ancestors with distinct exit
+codes and messages. `--group` accepts a name or bundle path; a name matching
+more than one group exits 2 with `ambiguous_group`, and a group containing
+`monirust-cli` or one of its ancestors is refused whole. Every process is
+reported as quit, would quit, asked to quit, already gone or refused. The CLI
+never needs root and never deletes files.
 
 `cargo install --path .` installs both `monirust` and `monirust-cli`.
 
@@ -222,7 +236,9 @@ A typical cleanup loop:
    `monirust-cli candidates --json` (possible leftovers, with memory freed).
 2. Check what it is: `monirust-cli inspect <process> --json`.
 3. Preview: `monirust-cli quit --dry-run <token> --json`.
-4. Act: `monirust-cli quit <token> --json` (or `quit --group <name>`).
+4. Act: `monirust-cli quit <token> --json` (or `quit --group <name|bundle>` for
+   a whole monirust group; for a `candidates` group entry, quit each member
+   token instead).
 
 `unknown` and `candidates` include tokens in their JSON, so an agent can go
 from finding to quitting without parsing the human tables. `quit` refuses
