@@ -550,9 +550,14 @@ pub fn thread_count() -> Option<u64> {
 
 /// The process macOS holds responsible for `pid`, when it is another process.
 pub fn responsible_pid(pid: pid_t) -> Option<pid_t> {
+    responsibility(pid).filter(|&responsible| responsible != pid)
+}
+
+/// The process macOS holds responsible for `pid`, which can be `pid` itself.
+pub fn responsibility(pid: pid_t) -> Option<pid_t> {
     // SAFETY: takes a pid by value and returns a pid or a negative error.
     let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
-    (responsible > 0 && responsible != pid).then_some(responsible)
+    (responsible > 0).then_some(responsible)
 }
 
 /// Whether the process macOS holds responsible for `pid` still exists. A
@@ -1070,6 +1075,7 @@ mod tests {
         assert!(
             home_dir(current_uid()).is_some_and(|home| home.starts_with('/') && !home.is_empty())
         );
+        assert!(responsibility(pid).is_some());
         // Launchd jobs responsible for themselves, and live processes whose
         // responsible process still exists, count as having a living one.
         assert!(responsible_alive(pid));

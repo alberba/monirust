@@ -41,6 +41,27 @@ impl Signature {
     pub fn is_apple(&self) -> bool {
         matches!(self, Signature::Apple)
     }
+
+    /// Human-readable signer shown in the information sheet.
+    pub fn describe(&self) -> String {
+        match self {
+            Signature::Apple => "Apple".to_owned(),
+            Signature::DeveloperId { name, team } if name.is_empty() => {
+                format!("Developer ID (Team {team})")
+            }
+            Signature::DeveloperId { name, team } => {
+                format!("Developer ID: {name} (Team {team})")
+            }
+            Signature::AppStore { name, team } => match name {
+                Some(name) if !name.is_empty() => {
+                    format!("App Store: {name} (Team {team})")
+                }
+                _ => format!("App Store (Team {team})"),
+            },
+            Signature::AdHoc => "Ad hoc".to_owned(),
+            Signature::Unsigned => "Unsigned".to_owned(),
+        }
+    }
 }
 
 /// Answers [`classify`] once per path.
@@ -502,6 +523,37 @@ mod tests {
                 team: "ABCDE12345".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn describes_signers_for_the_info_sheet() {
+        assert_eq!(Signature::Apple.describe(), "Apple");
+        assert_eq!(
+            Signature::DeveloperId {
+                name: "Brave Software, Inc.".to_owned(),
+                team: "KL8N8XSYF4".to_owned(),
+            }
+            .describe(),
+            "Developer ID: Brave Software, Inc. (Team KL8N8XSYF4)"
+        );
+        assert_eq!(
+            Signature::AppStore {
+                name: Some("FABRICA NACIONAL".to_owned()),
+                team: "S4KN4A57KH".to_owned(),
+            }
+            .describe(),
+            "App Store: FABRICA NACIONAL (Team S4KN4A57KH)"
+        );
+        assert_eq!(
+            Signature::AppStore {
+                name: None,
+                team: "UBF8T346G9".to_owned(),
+            }
+            .describe(),
+            "App Store (Team UBF8T346G9)"
+        );
+        assert_eq!(Signature::AdHoc.describe(), "Ad hoc");
+        assert_eq!(Signature::Unsigned.describe(), "Unsigned");
     }
 
     #[test]
