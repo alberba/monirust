@@ -2,6 +2,7 @@
 //! current user's launch agents without touching any file.
 
 use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use libc::pid_t;
@@ -49,25 +50,41 @@ Both accept --dry-run, which prints the exact launchctl commands and runs
 none of them. Nothing on disk is edited or deleted. Only the current user's
 agents in ~/Library/LaunchAgents can be changed; machine-wide items in
 /Library and Apple's items in /System/Library are refused with distinct exit
-codes. Disabling uses launchd's override database, so `enable` restores the
-item.
+codes, and so is a label that also exists in either protected scope even when
+a user plist uses it. The home directory comes from the user database
+(getpwuid(getuid())), not $HOME; if the user's LaunchAgents folder resolves
+inside /System/Library or /Library, the command refuses. Symlinks in a launch
+directory are ignored. Before changing a loaded job, `launchctl print
+gui/<uid>/<label>` must report the user's plist as its path (canonicalised);
+otherwise the change is refused with reason plist_mismatch. Disabling uses
+launchd's override database, so `enable` restores the item.
 
 JSON (--json), schema_version 1:
   launch-items: uid, items[] (fields above)
   disable|enable: dry_run, action, exit_code,
                   results[] label, plist, scope, status, reason, message,
-                            commands[], exit_code
+                            commands[], applied_commands[], exit_code
                   status: disabled | enabled | refused | not_found | failed
-                  reason: null | machine_wide | apple | not_found |
-                          launchctl_failed
+                  reason: null | machine_wide | apple | plist_mismatch |
+                          not_found | launchctl_failed |
+                          disable_override_set | enable_override_set
+                  commands[] are the planned commands; applied_commands[]
+                  lists those that actually succeeded (empty with --dry-run).
+                  If `disable` succeeds and `bootout` fails, status is failed,
+                  reason is disable_override_set, the message says the disable
+                  override is already in place and how to roll it back, and
+                  applied_commands lists the commands that took effect.
   On a usage error: schema_version, error \"usage\", message.
+  On an unsafe home directory: schema_version, error \"refused\", reason,
+  message.
 
 Exit codes:
   0  list succeeded, or every change was done (or previewed with --dry-run)
-  1  label not found, or launchctl failed
+  1  label not found, launchctl failed, or loaded plist mismatch
   2  usage error
-  3  refused: machine-wide item (in /Library)
-  4  refused: Apple's item (in /System/Library)
+  3  refused: machine-wide item (in /Library), or home inside /Library
+  4  refused: Apple's item (in /System/Library), or home inside
+     /System/Library
 When several labels are given, the exit code is that of the first failure in
 command-line order.
 
@@ -128,18 +145,69 @@ fn launchctl_output(args: &[&str]) -> Option<String> {
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-pub fn home_dir() -> String {
-    std::env::var_os("HOME")
-        .map(|home| home.to_string_lossy().into_owned())
-        .filter(|home| !home.is_empty())
-        .unwrap_or_else(|| {
-            let name = sys::user_name(sys::current_uid()).unwrap_or_default();
-            if name.is_empty() {
-                String::new()
-            } else {
-                format!("/Users/{name}")
-            }
-        })
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HomeError {
+    exit_code: i32,
+    message: String,
+}
+
+fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
+    if home.is_empty() || !home.starts_with('/') {
+        return Err(HomeError {
+            exit_code: 1,
+            message: "cannot determine the current user's home directory".to_owned(),
+        });
+    }
+    let trimmed = home.trim_end_matches('/');
+    let dir = if trimmed.is_empty() {
+        "/Library/LaunchAgents".to_owned()
+    } else {
+        format!("{trimmed}/Library/LaunchAgents")
+    };
+    let canonical = rules::canonical_path(Path::new(&dir)).ok_or_else(|| HomeError {
+        exit_code: 1,
+        message: format!("cannot resolve user LaunchAgents directory {dir}"),
+    })?;
+    if let Some(root) = rules::protected_root_containing(&canonical) {
+        let exit_code = if root.starts_with("/System/Library") {
+            4
+        } else {
+            3
+        };
+        return Err(HomeError {
+            exit_code,
+            message: format!(
+                "refused: user LaunchAgents directory {} resolves inside protected scope {root}",
+                canonical.display()
+            ),
+        });
+    }
+    Ok(canonical)
+}
+
+fn current_home() -> Result<String, HomeError> {
+    let home = sys::home_dir(sys::current_uid()).ok_or_else(|| HomeError {
+        exit_code: 1,
+        message: "cannot determine the current user's home directory from the user database"
+            .to_owned(),
+    })?;
+    verify_user_agents_dir(&home)?;
+    Ok(home)
+}
+
+fn home_refusal(json: bool, error: &HomeError) -> i32 {
+    if json {
+        let output = Json::object([
+            ("schema_version", Json::UInt(SCHEMA_VERSION)),
+            ("error", Json::string("refused")),
+            ("reason", Json::string("untrusted_home")),
+            ("message", Json::string(&error.message)),
+        ]);
+        crate::print_json(&output);
+    } else {
+        eprintln!("monirust-cli launch-items: {}", error.message);
+    }
+    error.exit_code
 }
 
 struct ListedItem {
@@ -279,8 +347,12 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 fn list(json: bool, all: bool) -> i32 {
+    let home = match current_home() {
+        Ok(home) => home,
+        Err(error) => return home_refusal(json, &error),
+    };
     let uid = sys::current_uid();
-    let listed = collect_items(&home_dir(), uid, all);
+    let listed = collect_items(&home, uid, all);
     if json {
         let items = listed
             .iter()
@@ -429,22 +501,19 @@ struct ActionResult {
     reason: Option<&'static str>,
     message: String,
     commands: Vec<String>,
+    applied_commands: Vec<String>,
     exit_code: i32,
 }
 
 fn mutate(action: Action, labels: &[String], dry_run: bool, json: bool) -> i32 {
+    let home = match current_home() {
+        Ok(home) => home,
+        Err(error) => return home_refusal(json, &error),
+    };
     let uid = sys::current_uid();
-    let items = rules::discover(&home_dir());
+    let items = rules::discover(&home);
     let mut state = load_state(uid);
-    let mut results = Vec::new();
-    for label in labels {
-        let result = match rules::resolve(&items, label) {
-            Resolution::Allowed(item) => change_item(action, item, uid, &mut state, dry_run),
-            Resolution::Refused(refusal, item) => refused_result(item, refusal),
-            Resolution::NotFound => not_found_result(label),
-        };
-        results.push(result);
-    }
+    let results = evaluate_mutations(action, labels, dry_run, &items, uid, &mut state, &home);
     let exit_code = results
         .iter()
         .find(|result| result.exit_code != 0)
@@ -469,6 +538,10 @@ fn mutate(action: Action, labels: &[String], dry_run: bool, json: bool) -> i32 {
                     (
                         "commands",
                         Json::array(result.commands.iter().map(Json::string)),
+                    ),
+                    (
+                        "applied_commands",
+                        Json::array(result.applied_commands.iter().map(Json::string)),
                     ),
                     ("exit_code", Json::Int(i64::from(result.exit_code))),
                 ])
@@ -497,16 +570,47 @@ fn mutate(action: Action, labels: &[String], dry_run: bool, json: bool) -> i32 {
     exit_code
 }
 
+fn evaluate_mutations(
+    action: Action,
+    labels: &[String],
+    dry_run: bool,
+    items: &[LaunchItem],
+    uid: u32,
+    state: &mut LaunchctlState,
+    home: &str,
+) -> Vec<ActionResult> {
+    let mut results = Vec::new();
+    for label in labels {
+        let result = match rules::resolve(items, label) {
+            Resolution::Allowed(item) => change_item(action, item, uid, state, dry_run, home),
+            Resolution::Refused(refusal, item) => refused_result(item, refusal),
+            Resolution::NotFound => not_found_result(label),
+        };
+        results.push(result);
+    }
+    results
+}
+
 fn change_item(
     action: Action,
     item: &LaunchItem,
     uid: u32,
     state: &mut LaunchctlState,
     dry_run: bool,
+    home: &str,
 ) -> ActionResult {
-    let loaded = state.gui_services.contains_key(&item.label);
-    let domain = format!("gui/{uid}");
     let target = format!("gui/{uid}/{}", item.label);
+    let print_output = launchctl_output(&["print", &target]);
+    let reported = print_output.as_deref().and_then(rules::parse_item_path);
+    let loaded = state.gui_services.contains_key(&item.label) || print_output.is_some();
+    if loaded
+        && !reported
+            .as_deref()
+            .is_some_and(|path| rules::same_plist_path(path, &item.plist))
+    {
+        return loaded_mismatch_result(item, reported.as_deref(), home);
+    }
+    let domain = format!("gui/{uid}");
     let mut specs = Vec::new();
     match action {
         Action::Disable => {
@@ -541,20 +645,24 @@ fn change_item(
         reason: None,
         message,
         commands,
+        applied_commands: Vec::new(),
         exit_code: 0,
     };
     if dry_run {
         return result;
     }
-    for spec in &specs {
-        if let Err(error) = run_command(spec) {
+    let applied = match run_specs(&specs, run_command) {
+        Ok(applied) => applied,
+        Err(failure) => {
+            let (reason, message) = failure_outcome(action, &item.label, &failure);
             result.status = "failed";
-            result.reason = Some("launchctl_failed");
-            result.message = error;
+            result.reason = reason;
+            result.message = message;
+            result.applied_commands = failure.applied;
             result.exit_code = 1;
             return result;
         }
-    }
+    };
     match action {
         Action::Disable => {
             state.gui_services.remove(&item.label);
@@ -564,7 +672,98 @@ fn change_item(
         }
         Action::List => {}
     }
+    result.applied_commands = applied;
     result
+}
+
+#[derive(Debug)]
+struct SpecFailure {
+    error: String,
+    applied: Vec<String>,
+}
+
+fn run_specs(
+    specs: &[CommandSpec],
+    mut run: impl FnMut(&CommandSpec) -> Result<(), String>,
+) -> Result<Vec<String>, SpecFailure> {
+    let mut applied = Vec::new();
+    for spec in specs {
+        match run(spec) {
+            Ok(()) => applied.push(spec.display.clone()),
+            Err(error) => {
+                return Err(SpecFailure { error, applied });
+            }
+        }
+    }
+    Ok(applied)
+}
+
+fn failure_outcome(
+    action: Action,
+    label: &str,
+    failure: &SpecFailure,
+) -> (Option<&'static str>, String) {
+    if failure.applied.is_empty() {
+        return (Some("launchctl_failed"), failure.error.clone());
+    }
+    let (reason, override_name, rollback) = match action {
+        Action::Disable => (
+            "disable_override_set",
+            "disable override",
+            format!("run `monirust-cli launch-items enable {label}` to roll it back"),
+        ),
+        Action::Enable => (
+            "enable_override_set",
+            "enable override",
+            format!("run `monirust-cli launch-items disable {label}` to undo it"),
+        ),
+        Action::List => return (Some("launchctl_failed"), failure.error.clone()),
+    };
+    (
+        Some(reason),
+        format!(
+            "{}; the {override_name} for '{label}' is already in place ({} succeeded), so {rollback}",
+            failure.error,
+            failure.applied.join("; ")
+        ),
+    )
+}
+
+fn loaded_mismatch_result(item: &LaunchItem, reported: Option<&str>, home: &str) -> ActionResult {
+    let mut reason = "plist_mismatch";
+    let mut exit_code = 1;
+    if let Some(path) = reported {
+        let protected = rules::scope_for_plist(path, home)
+            .and_then(rules::refusal)
+            .or_else(|| {
+                rules::canonical_path(Path::new(path)).and_then(|canonical| {
+                    match rules::protected_root_containing(&canonical) {
+                        Some(root) if root.starts_with("/System/Library") => Some(Refusal::Apple),
+                        Some(_) => Some(Refusal::MachineWide),
+                        None => None,
+                    }
+                })
+            });
+        if let Some(refusal) = protected {
+            reason = refusal.id();
+            exit_code = refusal.exit_code();
+        }
+    }
+    let reported_text = reported.unwrap_or("an unknown source");
+    ActionResult {
+        label: item.label.clone(),
+        plist: Some(item.plist.clone()),
+        scope: Some(item.scope),
+        status: "refused",
+        reason: Some(reason),
+        message: format!(
+            "refused: launchctl reports '{}' loaded from {reported_text}, not from {}; nothing was changed",
+            item.label, item.plist
+        ),
+        commands: Vec::new(),
+        applied_commands: Vec::new(),
+        exit_code,
+    }
 }
 
 fn refused_result(item: &LaunchItem, refusal: Refusal) -> ActionResult {
@@ -582,6 +781,7 @@ fn refused_result(item: &LaunchItem, refusal: Refusal) -> ActionResult {
             "refused: {reason}; only the current user's agents in ~/Library/LaunchAgents can be changed"
         ),
         commands: Vec::new(),
+        applied_commands: Vec::new(),
         exit_code: refusal.exit_code(),
     }
 }
@@ -595,6 +795,7 @@ fn not_found_result(label: &str) -> ActionResult {
         reason: Some("not_found"),
         message: format!("no launch item with label '{label}'"),
         commands: Vec::new(),
+        applied_commands: Vec::new(),
         exit_code: 1,
     }
 }
@@ -628,7 +829,9 @@ pub fn find_for_process(pid: pid_t, ancestors: &[pid_t]) -> Option<FoundLaunchIt
                 .or_insert_with(|| ("system".to_owned(), label));
         }
     }
-    let home = home_dir();
+    let Ok(home) = current_home() else {
+        return None;
+    };
     for candidate in std::iter::once(pid).chain(ancestors.iter().copied()) {
         if candidate <= 1 {
             continue;
@@ -655,6 +858,64 @@ pub fn find_for_process(pid: pid_t, ancestors: &[pid_t]) -> Option<FoundLaunchIt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TempHome {
+        root: PathBuf,
+    }
+
+    impl TempHome {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "monirust-cli-launch-items-{}-{id}",
+                std::process::id()
+            ));
+            fs::create_dir_all(root.join("Library/LaunchAgents")).expect("create fake home");
+            TempHome { root }
+        }
+
+        fn agents(&self) -> PathBuf {
+            self.root.join("Library/LaunchAgents")
+        }
+
+        fn text(&self) -> &str {
+            self.root.to_str().expect("utf-8 temp home")
+        }
+    }
+
+    impl Drop for TempHome {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn write_agent(home: &TempHome, filename: &str, label: &str) -> PathBuf {
+        let path = home.agents().join(filename);
+        let xml = format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+    <key>Label</key><string>{label}</string>
+    <key>Program</key><string>/bin/sleep</string>
+    <key>ProgramArguments</key><array><string>/bin/sleep</string><string>300</string></array>
+    <key>RunAtLoad</key><true/>
+</dict></plist>
+"#
+        );
+        fs::write(&path, xml).expect("write fake launch agent");
+        path
+    }
+
+    fn empty_state() -> LaunchctlState {
+        LaunchctlState {
+            gui_services: BTreeMap::new(),
+            gui_disabled: BTreeMap::new(),
+            system_services: BTreeMap::new(),
+            system_disabled: BTreeMap::new(),
+        }
+    }
 
     #[test]
     fn quotes_shell_arguments_only_when_needed() {
@@ -683,5 +944,212 @@ mod tests {
             "launchctl bootstrap gui/501 /Users/alice/Library/LaunchAgents/a.plist"
         );
         assert_eq!(spec.argv.len(), 3);
+    }
+
+    #[test]
+    fn home_validation_rejects_protected_scopes_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        assert_eq!(verify_user_agents_dir("/System").unwrap_err().exit_code, 4);
+        assert_eq!(verify_user_agents_dir("/.").unwrap_err().exit_code, 3);
+        assert_eq!(verify_user_agents_dir("/Library").unwrap_err().exit_code, 3);
+        assert_eq!(verify_user_agents_dir("/").unwrap_err().exit_code, 3);
+        assert_eq!(verify_user_agents_dir("").unwrap_err().exit_code, 1);
+        assert_eq!(
+            verify_user_agents_dir("relative/home")
+                .unwrap_err()
+                .exit_code,
+            1
+        );
+        let temp = TempHome::new();
+        let canonical = verify_user_agents_dir(temp.text()).expect("temp home is valid");
+        assert_eq!(canonical, temp.agents().canonicalize().expect("canonical"));
+
+        let linked_library = TempHome::new();
+        fs::remove_dir(linked_library.agents()).expect("remove empty agents dir");
+        symlink("/Library/LaunchAgents", linked_library.agents()).expect("link to /Library");
+        let error = verify_user_agents_dir(linked_library.text()).unwrap_err();
+        assert_eq!(error.exit_code, 3);
+        assert!(error.message.contains("/Library"), "{}", error.message);
+
+        let linked_system = TempHome::new();
+        fs::remove_dir(linked_system.agents()).expect("remove empty agents dir");
+        symlink("/System/Library/LaunchAgents", linked_system.agents())
+            .expect("link to /System/Library");
+        let error = verify_user_agents_dir(linked_system.text()).unwrap_err();
+        assert_eq!(error.exit_code, 4);
+        assert!(
+            error.message.contains("/System/Library"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn lists_and_previews_a_user_agent_from_a_home() {
+        let home = TempHome::new();
+        let label = format!("com.monirust.test.{}", std::process::id());
+        write_agent(&home, "test.plist", &label);
+        let uid = sys::current_uid();
+        let listed = collect_items(home.text(), uid, false);
+        let item = listed
+            .iter()
+            .find(|listed| listed.item.label == label)
+            .expect("fake user agent is listed");
+        assert_eq!(item.item.scope, Scope::UserAgent);
+        assert_eq!(item.item.program.as_deref(), Some("/bin/sleep"));
+        assert!(item.can_disable);
+        let mut state = empty_state();
+        let result = change_item(
+            Action::Disable,
+            &item.item,
+            uid,
+            &mut state,
+            true,
+            home.text(),
+        );
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.status, "disabled");
+        assert_eq!(
+            result.commands,
+            [format!("launchctl disable gui/{uid}/{label}")]
+        );
+        assert!(result.applied_commands.is_empty());
+    }
+
+    #[test]
+    fn shadowed_labels_are_refused_without_commands() {
+        let home = TempHome::new();
+        let system_items = rules::discover_in("", &[Scope::SystemAgent, Scope::SystemDaemon]);
+        if let Some(apple) = system_items.first() {
+            write_agent(&home, "shadow-apple.plist", &apple.label);
+            let items = rules::discover(home.text());
+            let mut state = empty_state();
+            let results = evaluate_mutations(
+                Action::Disable,
+                std::slice::from_ref(&apple.label),
+                true,
+                &items,
+                sys::current_uid(),
+                &mut state,
+                home.text(),
+            );
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].status, "refused");
+            assert_eq!(results[0].reason, Some("apple"));
+            assert_eq!(results[0].exit_code, 4);
+            assert!(results[0].commands.is_empty());
+            assert!(results[0].applied_commands.is_empty());
+        }
+
+        let local_items = rules::discover_in("", &[Scope::LocalAgent, Scope::LocalDaemon]);
+        if let Some(local) = local_items
+            .iter()
+            .find(|item| !system_items.iter().any(|other| other.label == item.label))
+        {
+            let local_home = TempHome::new();
+            write_agent(&local_home, "shadow-local.plist", &local.label);
+            let items = rules::discover(local_home.text());
+            let mut state = empty_state();
+            let results = evaluate_mutations(
+                Action::Disable,
+                std::slice::from_ref(&local.label),
+                true,
+                &items,
+                sys::current_uid(),
+                &mut state,
+                local_home.text(),
+            );
+            assert_eq!(results[0].status, "refused");
+            assert_eq!(results[0].reason, Some("machine_wide"));
+            assert_eq!(results[0].exit_code, 3);
+            assert!(results[0].commands.is_empty());
+        }
+    }
+
+    #[test]
+    fn partial_failure_reports_the_disable_override_is_in_place() {
+        let label = "com.monirust.test.partial";
+        let specs = vec![
+            CommandSpec::new(vec!["disable".to_owned(), format!("gui/501/{label}")]),
+            CommandSpec::new(vec!["bootout".to_owned(), format!("gui/501/{label}")]),
+        ];
+        let mut calls = 0;
+        let failure = run_specs(&specs, |spec| {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err(format!("`{}` failed: boom", spec.display))
+            }
+        })
+        .expect_err("second command fails");
+        assert_eq!(
+            failure.applied,
+            [format!("launchctl disable gui/501/{label}")]
+        );
+        let (reason, message) = failure_outcome(Action::Disable, label, &failure);
+        assert_eq!(reason, Some("disable_override_set"));
+        assert!(message.contains("disable override"), "{message}");
+        assert!(message.contains("already in place"), "{message}");
+        assert!(message.contains("launch-items enable"), "{message}");
+        assert!(message.contains("bootout"), "{message}");
+
+        let first_failure = run_specs(&specs, |spec| Err(format!("`{}` failed: no", spec.display)))
+            .expect_err("first command fails");
+        assert!(first_failure.applied.is_empty());
+        let (reason, message) = failure_outcome(Action::Disable, label, &first_failure);
+        assert_eq!(reason, Some("launchctl_failed"));
+        assert!(!message.contains("already in place"), "{message}");
+
+        let ok = run_specs(&specs, |_| Ok(())).expect("all commands succeed");
+        assert_eq!(ok.len(), 2);
+
+        let enable_specs = vec![
+            CommandSpec::new(vec!["enable".to_owned(), format!("gui/501/{label}")]),
+            CommandSpec::new(vec![
+                "bootstrap".to_owned(),
+                "gui/501".to_owned(),
+                "/tmp/x".to_owned(),
+            ]),
+        ];
+        let mut calls = 0;
+        let failure = run_specs(&enable_specs, |_| {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err("boom".to_owned())
+            }
+        })
+        .expect_err("bootstrap fails");
+        let (reason, message) = failure_outcome(Action::Enable, label, &failure);
+        assert_eq!(reason, Some("enable_override_set"));
+        assert!(message.contains("enable override"), "{message}");
+        assert!(message.contains("already in place"), "{message}");
+    }
+
+    #[test]
+    fn loaded_plist_mismatch_is_refused_without_changes() {
+        let home = TempHome::new();
+        let label = "com.monirust.test.mismatch";
+        write_agent(&home, "mismatch.plist", label);
+        let items = rules::discover(home.text());
+        let item = items.iter().find(|item| item.label == label).expect("item");
+        let result =
+            loaded_mismatch_result(item, Some("/Library/LaunchAgents/other.plist"), home.text());
+        assert_eq!(result.status, "refused");
+        assert_eq!(result.reason, Some("machine_wide"));
+        assert_eq!(result.exit_code, 3);
+        assert!(result.commands.is_empty());
+        let result = loaded_mismatch_result(item, Some("/tmp/other.plist"), home.text());
+        assert_eq!(result.status, "refused");
+        assert_eq!(result.reason, Some("plist_mismatch"));
+        assert_eq!(result.exit_code, 1);
+        assert!(
+            result.message.contains("nothing was changed"),
+            "{}",
+            result.message
+        );
     }
 }

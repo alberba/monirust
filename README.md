@@ -232,15 +232,27 @@ never needs root and never deletes files.
 `/Library/LaunchAgents` and `/Library/LaunchDaemons` (XML or binary, through
 CoreFoundation) and combines them with `launchctl` for loaded/running state and
 PID; `--all` adds Apple's items in `/System/Library/LaunchAgents` and
-`/System/Library/LaunchDaemons`. It flags a program that is missing, unsigned,
-signed ad hoc, or in a temporary, Downloads or hidden directory, using the same
-reason IDs as `unknown`. `disable` and `enable` touch only the current user's
-agents in `~/Library/LaunchAgents`, with `launchctl disable`/`enable` and
+`/System/Library/LaunchDaemons`. Symlinks in a launch directory are ignored, so
+a link pointing outside it does not become an item of that scope. It flags a
+program that is missing, unsigned, signed ad hoc, or in a temporary, Downloads
+or hidden directory, using the same reason IDs as `unknown`. The user's home
+directory comes from the user database (`getpwuid(getuid())`), not `$HOME`; if
+the canonicalised `~/Library/LaunchAgents` equals or lies inside
+`/System/Library`, `/Library` or another protected launch directory, the
+command refuses. `disable` and `enable` touch only the current user's agents in
+`~/Library/LaunchAgents`, with `launchctl disable`/`enable` and
 `bootout`/`bootstrap`; no file is edited or deleted, and `enable` reverses
 `disable`. Machine-wide items in `/Library` and Apple's items in
 `/System/Library` are listed (Apple's with `--all`) but refused for changes
-with distinct exit codes (3 and 4; see `launch-items --help`). `inspect` names
-the launch item that started a process when it can find one.
+with distinct exit codes (3 and 4; see `launch-items --help`), and a label that
+also exists in either protected scope is refused even when a user plist uses
+it. Before changing a loaded job, `launch-items` checks that `launchctl print
+gui/<uid>/<label>` reports the user's plist (canonicalised); otherwise it
+refuses with reason `plist_mismatch` and changes nothing. If `disable` succeeds
+but `bootout` fails, the result is `failed` with reason `disable_override_set`,
+`applied_commands` lists the commands that took effect, and the message says
+the disable override is already in place and how to roll it back. `inspect`
+names the launch item that started a process when it can find one.
 
 `cargo install --path .` installs both `monirust` and `monirust-cli`.
 

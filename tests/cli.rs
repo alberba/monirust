@@ -497,97 +497,109 @@ fn usage_errors_are_json_with_json_flag() {
     }
 }
 
-/// A throwaway HOME with an empty Library/LaunchAgents, removed on drop.
-struct TempHome {
-    root: PathBuf,
-}
-
-impl TempHome {
-    fn new() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let root =
-            std::env::temp_dir().join(format!("monirust-cli-home-{}-{id}", std::process::id()));
-        fs::create_dir_all(root.join("Library/LaunchAgents")).expect("create fake home");
-        TempHome { root }
-    }
-
-    fn launch_agents(&self) -> PathBuf {
-        self.root.join("Library/LaunchAgents")
-    }
-}
-
-impl Drop for TempHome {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-    }
-}
-
 #[test]
-fn launch_items_lists_a_user_agent_and_previews_changes() {
-    let home = TempHome::new();
-    let label = format!("io.github.alberba.monirust.cli-test.{}", std::process::id());
-    let plist = home.launch_agents().join(format!("{label}.plist"));
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<plist version="1.0"><dict>
-    <key>Label</key><string>{label}</string>
-    <key>Program</key><string>/bin/sleep</string>
-    <key>ProgramArguments</key><array><string>/bin/sleep</string><string>300</string></array>
-    <key>RunAtLoad</key><true/>
-</dict></plist>
-"#
-    );
-    fs::write(&plist, &xml).expect("write fake launch agent");
-
-    let output = run_cli_with_home(&["launch-items", "--json"], &home.root);
+fn launch_items_ignores_home_for_the_user_scope() {
+    // Even an ordinary fake HOME is ignored: the user scope comes from the
+    // user database, not $HOME.
+    let fake_home = std::env::temp_dir().join(format!(
+        "monirust-cli-untrusted-home-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(fake_home.join("Library/LaunchAgents")).expect("create fake home");
+    let fake_label = format!("com.monirust.test.fakehome.{}", std::process::id());
+    fs::write(
+        fake_home
+            .join("Library/LaunchAgents")
+            .join(format!("{fake_label}.plist")),
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>{fake_label}</string>
+<key>Program</key><string>/bin/sleep</string></dict></plist>"#
+        ),
+    )
+    .expect("write fake plist");
+    let output = run_cli_with_home(&["launch-items", "--json"], &fake_home);
+    let body = stdout(&output);
+    let _ = fs::remove_dir_all(&fake_home);
+    assert!(output.status.success(), "{}", stderr(&output));
     assert!(
-        output.status.success(),
-        "launch-items failed: {}\nstdout: {}",
-        stderr(&output),
-        stdout(&output)
+        !body.contains(&fake_label),
+        "HOME was used for the user scope: {body}"
     );
+
+    // A hostile HOME must not turn Apple's or machine-wide plists into the
+    // current user's agents.
+    let output = run_cli_with_home(&["launch-items", "--json"], Path::new("/System"));
+    assert!(output.status.success(), "{}", stderr(&output));
     let body = stdout(&output);
     assert!(body.contains("\"schema_version\":1"), "{body}");
-    assert!(body.contains(&format!("\"label\":\"{label}\"")), "{body}");
-    assert!(body.contains("\"scope\":\"user_agent\""), "{body}");
-    assert!(body.contains("\"program\":\"/bin/sleep\""), "{body}");
-    assert!(body.contains("\"signature\":{\"kind\":\"apple\""), "{body}");
-    assert!(body.contains("\"loaded\":false"), "{body}");
-    assert!(body.contains("\"can_disable\":true"), "{body}");
-
-    // Dry-run prints the exact command and leaves the plist untouched.
-    let output = run_cli_with_home(
-        &["launch-items", "disable", "--dry-run", &label, "--json"],
-        &home.root,
-    );
     assert!(
-        output.status.success(),
-        "dry-run failed: {}\nstdout: {}",
-        stderr(&output),
-        stdout(&output)
+        !body.contains("/System/Library/LaunchAgents/"),
+        "HOME=/System leaked Apple agents as user agents: {body}"
     );
-    let uid = unsafe { libc::getuid() };
-    let body = stdout(&output);
-    assert!(body.contains("\"dry_run\":true"), "{body}");
-    assert!(
-        body.contains(&format!(
-            "\"commands\":[\"launchctl disable gui/{uid}/{label}\"]"
-        )),
-        "{body}"
-    );
-    assert_eq!(fs::read_to_string(&plist).expect("plist still exists"), xml);
 
-    let output = run_cli_with_home(
-        &["launch-items", "disable", "--dry-run", &label],
-        &home.root,
-    );
+    let output = run_cli_with_home(&["launch-items", "--json"], Path::new("/."));
     assert!(output.status.success(), "{}", stderr(&output));
     let body = stdout(&output);
     assert!(
-        body.contains(&format!("launchctl disable gui/{uid}/{label}")),
-        "{body}"
+        !body.contains("/./Library/LaunchAgents/"),
+        "HOME=/. leaked machine-wide agents as user agents: {body}"
     );
+
+    if Path::new("/System/Library/LaunchAgents/com.apple.Finder.plist").exists() {
+        let output = run_cli_with_home(
+            &[
+                "launch-items",
+                "disable",
+                "--dry-run",
+                "--json",
+                "com.apple.Finder",
+            ],
+            Path::new("/System"),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(4),
+            "stdout: {}\nstderr: {}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let body = stdout(&output);
+        assert!(body.contains("\"status\":\"refused\""), "{body}");
+        assert!(body.contains("\"reason\":\"apple\""), "{body}");
+        assert!(body.contains("\"commands\":[]"), "{body}");
+    }
+
+    let local = monirust::launch_items::discover_in(
+        "",
+        &[
+            monirust::launch_items::Scope::LocalAgent,
+            monirust::launch_items::Scope::LocalDaemon,
+        ],
+    );
+    if let Some(item) = local.first() {
+        let output = run_cli_with_home(
+            &[
+                "launch-items",
+                "disable",
+                "--dry-run",
+                "--json",
+                &item.label,
+            ],
+            Path::new("/."),
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(3),
+            "stdout: {}\nstderr: {}",
+            stdout(&output),
+            stderr(&output)
+        );
+        let body = stdout(&output);
+        assert!(body.contains("\"status\":\"refused\""), "{body}");
+        assert!(body.contains("\"reason\":\"machine_wide\""), "{body}");
+        assert!(body.contains("\"commands\":[]"), "{body}");
+    }
 }
 
 #[test]
@@ -601,6 +613,10 @@ fn launch_items_help_and_missing_label() {
         "--all",
         "--dry-run",
         "Nothing on disk is edited or deleted",
+        "getpwuid(getuid())",
+        "plist_mismatch",
+        "disable_override_set",
+        "applied_commands",
         "Exit codes:",
         "3  refused",
         "4  refused",
@@ -624,5 +640,6 @@ fn launch_items_help_and_missing_label() {
     );
     let body = stdout(&output);
     assert!(body.contains("\"status\":\"not_found\""), "{body}");
+    assert!(body.contains("\"applied_commands\":[]"), "{body}");
     assert!(!body.contains("launchctl disable"), "{body}");
 }
