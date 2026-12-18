@@ -22,7 +22,23 @@ unsafe extern "C" {
     fn mach_host_self() -> u32;
     fn host_statistics(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
     fn host_statistics64(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+    fn processor_set_default(host: u32, default_set: *mut u32) -> c_int;
+    fn processor_set_statistics(
+        processor_set: u32,
+        flavor: c_int,
+        info: *mut c_int,
+        count: *mut u32,
+    ) -> c_int;
+    fn task_name_for_pid(target_task: u32, pid: c_int, task: *mut u32) -> c_int;
+    fn task_info(target_task: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
+    fn mach_port_deallocate(task: u32, name: u32) -> c_int;
+    static mach_task_self_: u32;
 }
+
+/// `PROCESSOR_SET_LOAD_INFO` from `<mach/processor_info.h>`.
+const PROCESSOR_SET_LOAD_INFO: c_int = 4;
+/// `TASK_VM_INFO` from `<mach/task_info.h>`.
+const TASK_VM_INFO: c_int = 22;
 
 #[repr(C)]
 struct Timebase {
@@ -73,6 +89,43 @@ struct VmStatistics64 {
     external_page_count: u32,
     internal_page_count: u32,
     total_uncompressed_pages_in_compressor: u64,
+}
+
+/// `struct processor_set_load_info` from `<mach/processor_info.h>`; the
+/// whole-machine thread count comes from `processor_set_statistics`.
+#[repr(C)]
+#[derive(Default)]
+struct ProcessorSetLoadInfo {
+    task_count: c_int,
+    thread_count: c_int,
+    load_average: c_int,
+    mach_factor: c_int,
+}
+
+/// The leading fields of `struct task_vm_info`, through `compressed_lifetime`
+/// (`TASK_VM_INFO_REV0_COUNT`). Only `compressed` is read.
+#[repr(C)]
+#[derive(Default)]
+struct TaskVmInfo {
+    virtual_size: u64,
+    region_count: i32,
+    page_size: i32,
+    resident_size: u64,
+    resident_size_peak: u64,
+    device: u64,
+    device_peak: u64,
+    internal: u64,
+    internal_peak: u64,
+    external: u64,
+    external_peak: u64,
+    reusable: u64,
+    reusable_peak: u64,
+    purgeable_volatile_pmap: u64,
+    purgeable_volatile_resident: u64,
+    purgeable_volatile_virtual: u64,
+    compressed: u64,
+    compressed_peak: u64,
+    compressed_lifetime: u64,
 }
 
 const HOST_CPU_LOAD_INFO: c_int = 3;
@@ -424,6 +477,75 @@ pub fn usage(pid: pid_t) -> Option<Usage> {
         footprint: info.ri_phys_footprint,
         start_ns: ticks_to_ns(info.ri_proc_start_abstime),
     })
+}
+
+/// Number of threads in `pid`, when the kernel lets monirust read its usage.
+pub fn threads(pid: pid_t) -> Option<u32> {
+    // SAFETY: `proc_taskinfo` is the layout of `PROC_PIDTASKINFO`.
+    let info = unsafe { pid_info::<libc::proc_taskinfo>(pid, libc::PROC_PIDTASKINFO)? };
+    u32::try_from(info.pti_threadnum)
+        .ok()
+        .filter(|&count| count > 0)
+}
+
+/// Compressed memory of `pid` in bytes. macOS lets a process read this for
+/// other processes of the same user through a task name port; root's
+/// processes and anything that refuses the port stay `None`.
+pub fn compressed(pid: pid_t) -> Option<u64> {
+    let mut task = 0u32;
+    // SAFETY: `task` is a valid out-pointer and `pid` is a process id.
+    if unsafe { task_name_for_pid(task_self(), pid, &mut task) } != 0 {
+        return None;
+    }
+    let mut info = TaskVmInfo::default();
+    let mut count = (size_of::<TaskVmInfo>() / size_of::<u32>()) as u32;
+    // SAFETY: `info` is `count` writable 32-bit integers, matching the
+    // leading fields of `task_vm_info` the kernel writes for this flavor.
+    let status = unsafe {
+        task_info(
+            task,
+            TASK_VM_INFO,
+            (&raw mut info).cast::<c_int>(),
+            &mut count,
+        )
+    };
+    // SAFETY: the name came from `task_name_for_pid` and is no longer used.
+    unsafe { mach_port_deallocate(task_self(), task) };
+    (status == 0).then_some(info.compressed)
+}
+
+/// The current process's task port name.
+fn task_self() -> u32 {
+    use std::sync::OnceLock;
+    // The kernel initialises it once; reading the static is all `mach_task_self`
+    // does in C.
+    static TASK: OnceLock<u32> = OnceLock::new();
+    // SAFETY: the symbol is provided by libSystem and never changes.
+    *TASK.get_or_init(|| unsafe { mach_task_self_ })
+}
+
+/// Threads running on the whole machine, from the default processor set.
+pub fn thread_count() -> Option<u64> {
+    use std::sync::OnceLock;
+    static SET: OnceLock<Option<u32>> = OnceLock::new();
+    let set = (*SET.get_or_init(|| {
+        let mut set = 0u32;
+        // SAFETY: `set` is writable and `host()` is the host port.
+        (unsafe { processor_set_default(host(), &mut set) } == 0).then_some(set)
+    }))?;
+    let mut info = ProcessorSetLoadInfo::default();
+    let mut count = (size_of::<ProcessorSetLoadInfo>() / size_of::<u32>()) as u32;
+    // SAFETY: `info` is `count` 32-bit integers, the layout of
+    // `processor_set_load_info`.
+    let status = unsafe {
+        processor_set_statistics(
+            set,
+            PROCESSOR_SET_LOAD_INFO,
+            (&raw mut info).cast::<c_int>(),
+            &mut count,
+        )
+    };
+    (status == 0 && info.thread_count > 0).then_some(info.thread_count as u64)
 }
 
 /// The process macOS holds responsible for `pid`, when it is another process.
@@ -960,6 +1082,17 @@ mod tests {
         let memory = memory_stats().expect("memory stats");
         assert!(memory.physical > 0 && memory.used > 0 && memory.used <= memory.physical);
         assert!(cpu_ticks().is_some_and(|ticks| ticks.idle > 0));
+    }
+
+    #[test]
+    fn reads_threads_and_compressed_memory_of_own_process() {
+        let pid = std::process::id() as pid_t;
+        assert!(threads(pid).is_some_and(|count| count >= 1));
+        assert!(compressed(pid).is_some());
+        assert!(thread_count().is_some_and(|count| count > 0));
+        // launchd belongs to root: its task figures are not disclosed.
+        assert_eq!(threads(1), None);
+        assert_eq!(compressed(1), None);
     }
 
     #[test]

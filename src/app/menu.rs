@@ -2,11 +2,12 @@
 //! AppKit handles the standard ones and [`Controller`](super::controller)
 //! the rest.
 
+use monirust::views;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_foundation::{MainThreadMarker, NSInteger, NSString};
 
 pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     let bar = NSMenu::new(mtm);
@@ -49,6 +50,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     add(&edit, "Find", sel!(focusSearch:), "f", mtm);
 
     let view = submenu(&bar, "View", mtm);
+    for (index, spec) in views::VIEWS.iter().enumerate() {
+        let item = add(&view, spec.title, sel!(selectView:), spec.shortcut, mtm);
+        item.setTag(index as NSInteger);
+    }
+    view.addItem(&NSMenuItem::separatorItem(mtm));
     let hide_macos = add(
         &view,
         "Hide macOS Processes",

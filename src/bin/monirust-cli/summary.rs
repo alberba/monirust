@@ -3,7 +3,7 @@
 use std::time::Duration;
 
 use monirust::format;
-use monirust::monitor::Monitor;
+use monirust::monitor::{Monitor, Needs};
 
 use crate::SCHEMA_VERSION;
 use crate::json::Json;
@@ -42,9 +42,14 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut monitor = Monitor::new();
-    monitor.refresh();
+    let needs = Needs {
+        system_cpu: true,
+        system_memory: true,
+        ..Needs::NONE
+    };
+    monitor.refresh(needs);
     std::thread::sleep(Duration::from_secs(1));
-    monitor.refresh();
+    monitor.refresh(needs);
     let summary = *monitor.summary();
     let memory = summary.memory;
 

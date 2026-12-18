@@ -21,55 +21,113 @@ const TEXT_HEIGHT: f64 = 16.0;
 pub enum Col {
     Name,
     Cpu,
+    CpuTime,
+    Threads,
     Memory,
+    CompressedMemory,
     Count,
     Pid,
 }
 
 impl Col {
-    pub const ALL: [Col; 5] = [Col::Name, Col::Cpu, Col::Memory, Col::Count, Col::Pid];
+    pub fn id(self) -> &'static str {
+        match self {
+            Col::Name => "name",
+            Col::Cpu => "cpu",
+            Col::CpuTime => "cpu-time",
+            Col::Threads => "threads",
+            Col::Memory => "memory",
+            Col::CompressedMemory => "compressed-memory",
+            Col::Count => "count",
+            Col::Pid => "pid",
+        }
+    }
 
     pub fn identifier(self) -> &'static NSString {
         match self {
             Col::Name => ns_string!("name"),
             Col::Cpu => ns_string!("cpu"),
+            Col::CpuTime => ns_string!("cpu-time"),
+            Col::Threads => ns_string!("threads"),
             Col::Memory => ns_string!("memory"),
+            Col::CompressedMemory => ns_string!("compressed-memory"),
             Col::Count => ns_string!("count"),
             Col::Pid => ns_string!("pid"),
         }
     }
 
     pub fn from_identifier(identifier: &NSString) -> Option<Col> {
-        Col::ALL
-            .into_iter()
-            .find(|col| identifier.isEqualToString(col.identifier()))
+        let id = identifier.to_string();
+        Col::from_id(&id)
+    }
+
+    pub fn from_id(id: &str) -> Option<Col> {
+        [
+            Col::Name,
+            Col::Cpu,
+            Col::CpuTime,
+            Col::Threads,
+            Col::Memory,
+            Col::CompressedMemory,
+            Col::Count,
+            Col::Pid,
+        ]
+        .into_iter()
+        .find(|col| col.id() == id)
+    }
+
+    pub fn for_column(column: Column) -> Col {
+        match column {
+            Column::Name => Col::Name,
+            Column::Cpu => Col::Cpu,
+            Column::CpuTime => Col::CpuTime,
+            Column::Threads => Col::Threads,
+            Column::Memory => Col::Memory,
+            Column::CompressedMemory => Col::CompressedMemory,
+            Column::Processes => Col::Count,
+            Column::Pid => Col::Pid,
+        }
     }
 
     fn title(self) -> &'static NSString {
         match self {
             Col::Name => ns_string!("Name"),
             Col::Cpu => ns_string!("% CPU"),
+            Col::CpuTime => ns_string!("CPU Time"),
+            Col::Threads => ns_string!("Threads"),
             Col::Memory => ns_string!("Memory"),
+            Col::CompressedMemory => ns_string!("Compressed Memory"),
             Col::Count => ns_string!("Processes"),
             Col::Pid => ns_string!("PID"),
         }
     }
 
-    fn width(self) -> f64 {
+    /// Default width in points.
+    pub fn width(self) -> f64 {
         match self {
             Col::Name => 280.0,
             Col::Cpu => 64.0,
+            Col::CpuTime => 88.0,
+            Col::Threads => 64.0,
             Col::Memory => 84.0,
+            Col::CompressedMemory => 132.0,
             Col::Count => 72.0,
             Col::Pid => 64.0,
         }
+    }
+
+    pub fn min_width(self) -> f64 {
+        if self == Col::Name { 120.0 } else { 40.0 }
     }
 
     pub fn sort_column(self) -> Column {
         match self {
             Col::Name => Column::Name,
             Col::Cpu => Column::Cpu,
+            Col::CpuTime => Column::CpuTime,
+            Col::Threads => Column::Threads,
             Col::Memory => Column::Memory,
+            Col::CompressedMemory => Column::CompressedMemory,
             Col::Count => Column::Processes,
             Col::Pid => Column::Pid,
         }
@@ -84,7 +142,7 @@ impl Col {
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), self.identifier());
         column.setTitle(self.title());
         column.setWidth(self.width());
-        column.setMinWidth(if self == Col::Name { 120.0 } else { 40.0 });
+        column.setMinWidth(self.min_width());
         if self.is_numeric() {
             column.headerCell().setAlignment(NSTextAlignment::Right);
             column.setResizingMask(NSTableColumnResizingOptions::UserResizingMask);
@@ -154,5 +212,32 @@ impl Col {
             unsafe { cell.setImageView(Some(&image)) };
         }
         cell
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_round_trip_through_identifiers() {
+        let columns = [
+            Col::Name,
+            Col::Cpu,
+            Col::CpuTime,
+            Col::Threads,
+            Col::Memory,
+            Col::CompressedMemory,
+            Col::Count,
+            Col::Pid,
+        ];
+        for col in columns {
+            assert_eq!(Col::from_id(col.id()), Some(col));
+            assert_eq!(Col::for_column(col.sort_column()), col);
+        }
+        let mut ids: Vec<_> = columns.iter().map(|col| col.id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), columns.len());
     }
 }

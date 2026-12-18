@@ -62,6 +62,35 @@ impl Cpu {
     }
 }
 
+/// Cumulative CPU time rounded to hundredths of a second.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CpuTime(u64);
+
+impl CpuTime {
+    pub fn new(nanos: u64) -> Self {
+        // 10 ms = one hundredth of a second; round half up.
+        let hundredths = (u128::from(nanos) + 5_000_000) / 10_000_000;
+        CpuTime(u64::try_from(hundredths).unwrap_or(u64::MAX))
+    }
+
+    /// Appends `M:SS.ss`, or `H:MM:SS.ss` from an hour on, with `decimal` as
+    /// the decimal separator.
+    pub fn write(self, out: &mut String, decimal: char) {
+        let fraction = self.0 % 100;
+        let total_seconds = self.0 / 100;
+        let seconds = total_seconds % 60;
+        let minutes = (total_seconds / 60) % 60;
+        let hours = total_seconds / 3600;
+        if hours > 0 {
+            let _ = write!(out, "{hours}:{minutes:02}:{seconds:02}");
+        } else {
+            let _ = write!(out, "{minutes}:{seconds:02}");
+        }
+        out.push(decimal);
+        let _ = write!(out, "{fraction:02}");
+    }
+}
+
 fn write_fixed(out: &mut String, whole: u64, fraction: u64, digits: usize, decimal: char) {
     // Writing to a String cannot fail.
     let _ = write!(out, "{whole}");
@@ -148,5 +177,20 @@ mod tests {
         out.clear();
         Memory::new(2 * 1024 * 1024 * 1024).write(&mut out, ',');
         assert_eq!(out, "2,00 GB");
+    }
+
+    #[test]
+    fn cpu_time_formats_minutes_and_hours() {
+        let mut out = String::new();
+        CpuTime::new(0).write(&mut out, '.');
+        assert_eq!(out, "0:00.00");
+        out.clear();
+        CpuTime::new(67_750_000_000).write(&mut out, ',');
+        assert_eq!(out, "1:07,75");
+        out.clear();
+        CpuTime::new(3_723_450_000_000).write(&mut out, '.');
+        assert_eq!(out, "1:02:03.45");
+        assert_eq!(CpuTime::new(999_999_999), CpuTime::new(1_000_000_000));
+        assert_ne!(CpuTime::new(1_000_000_000), CpuTime::new(1_010_000_000));
     }
 }

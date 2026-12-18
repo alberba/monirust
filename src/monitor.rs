@@ -31,9 +31,14 @@ pub struct TrackedProcess {
     pub group: GroupId,
     pub identity: Identity,
     /// CPU usage over the last interval, where 100 is one full core. `None`
-    /// when the kernel denies access.
+    /// when the kernel denies access or the view does not show it.
     pub cpu: Option<f32>,
-    /// Physical footprint in bytes. `None` when the kernel denies access.
+    /// Cumulative CPU time in nanoseconds, when the current view shows it.
+    pub cpu_time: Option<u64>,
+    /// Number of threads in the process, when the current view shows it.
+    pub threads: Option<u32>,
+    /// Physical footprint in bytes. `None` when the kernel denies access or
+    /// the view does not show it.
     pub memory: Option<u64>,
     /// Arguments after `argv[0]`, when the environment was read.
     pub args: Option<Vec<String>>,
@@ -45,8 +50,12 @@ pub struct TrackedProcess {
     pub started_ns: u64,
     /// Whether the process currently meets the abandoned conditions.
     pub abandoned: bool,
+    /// Compressed memory in bytes, when the current view shows it and macOS
+    /// lets monirust read it.
+    pub compressed: Option<u64>,
     /// Cumulative CPU time at the last sample.
     cpu_ns: u64,
+    /// Whether the kernel lets monirust read this process's usage at all.
     readable: bool,
     /// Sample in which the process was last seen.
     seen: u64,
@@ -94,21 +103,24 @@ pub struct TrackedGroup {
     pub members: Vec<pid_t>,
     /// Sums over the readable members.
     pub cpu: f32,
+    pub cpu_time: u64,
+    pub threads: u64,
     pub memory: u64,
-    /// Members whose CPU and memory the kernel would not disclose.
+    pub compressed: u64,
+    /// Members whose usage the kernel would not disclose.
     pub unreadable: usize,
     /// Members with a CPU figure for the last interval.
     measured: usize,
+    memory_readable: usize,
+    cpu_time_readable: usize,
+    threads_readable: usize,
+    compressed_readable: usize,
     lowest_pid: pid_t,
 }
 
 impl TrackedGroup {
     pub fn kind(&self) -> Kind {
         self.key.kind()
-    }
-
-    fn any_readable(&self) -> bool {
-        self.unreadable < self.members.len()
     }
 
     /// `None` when no member has a CPU figure: none is readable, or the
@@ -119,7 +131,22 @@ impl TrackedGroup {
 
     /// `None` when no member is readable.
     pub fn readable_memory(&self) -> Option<u64> {
-        self.any_readable().then_some(self.memory)
+        (self.memory_readable > 0).then_some(self.memory)
+    }
+
+    /// `None` when no member's CPU time is readable.
+    pub fn readable_cpu_time(&self) -> Option<u64> {
+        (self.cpu_time_readable > 0).then_some(self.cpu_time)
+    }
+
+    /// `None` when no member's thread count is readable.
+    pub fn readable_threads(&self) -> Option<u64> {
+        (self.threads_readable > 0).then_some(self.threads)
+    }
+
+    /// `None` when no member's compressed memory is readable.
+    pub fn readable_compressed(&self) -> Option<u64> {
+        (self.compressed_readable > 0).then_some(self.compressed)
     }
 }
 
@@ -131,13 +158,70 @@ pub struct Summary {
     pub cpu_system: f32,
     pub cpu_idle: f32,
     pub memory: MemoryStats,
+    /// Threads running on the whole machine, when the view shows them.
+    pub threads: Option<u64>,
+}
+
+/// Figures a view displays. [`Monitor::refresh`] reads only these.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Needs {
+    /// Per-process CPU percentage (from the usage read).
+    pub cpu: bool,
+    /// Per-process cumulative CPU time (from the usage read).
+    pub cpu_time: bool,
+    /// Per-process thread count (one extra `proc_pidinfo` call).
+    pub threads: bool,
+    /// Per-process physical footprint (from the usage read).
+    pub memory: bool,
+    /// Per-process compressed memory (one extra task info read).
+    pub compressed: bool,
+    /// Whole-machine CPU split.
+    pub system_cpu: bool,
+    /// Whole-machine memory figures.
+    pub system_memory: bool,
+    /// Whole-machine thread count.
+    pub system_threads: bool,
+}
+
+impl Needs {
+    pub const NONE: Self = Self {
+        cpu: false,
+        cpu_time: false,
+        threads: false,
+        memory: false,
+        compressed: false,
+        system_cpu: false,
+        system_memory: false,
+        system_threads: false,
+    };
+
+    pub const fn union(self, other: Self) -> Self {
+        Self {
+            cpu: self.cpu || other.cpu,
+            cpu_time: self.cpu_time || other.cpu_time,
+            threads: self.threads || other.threads,
+            memory: self.memory || other.memory,
+            compressed: self.compressed || other.compressed,
+            system_cpu: self.system_cpu || other.system_cpu,
+            system_memory: self.system_memory || other.system_memory,
+            system_threads: self.system_threads || other.system_threads,
+        }
+    }
+
+    /// Whether any per-process figure comes from `proc_pid_rusage`.
+    pub fn reads_usage(self) -> bool {
+        self.cpu || self.cpu_time || self.memory
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Column {
     Name,
     Cpu,
+    CpuTime,
+    Threads,
     Memory,
+    CompressedMemory,
     Processes,
     Pid,
 }
@@ -220,11 +304,18 @@ pub struct HiddenCounts {
 pub struct GroupFigures {
     /// Visible processes.
     pub members: usize,
-    /// Visible members whose CPU and memory the kernel would not disclose.
+    /// Visible members whose usage the kernel would not disclose.
     pub unreadable: usize,
     pub cpu: f32,
+    pub cpu_time: u64,
+    pub threads: u64,
     pub memory: u64,
+    pub compressed: u64,
     measured: usize,
+    memory_readable: usize,
+    cpu_time_readable: usize,
+    threads_readable: usize,
+    compressed_readable: usize,
     lowest_pid: pid_t,
 }
 
@@ -234,9 +325,24 @@ impl GroupFigures {
         (self.measured > 0).then_some(self.cpu)
     }
 
+    /// `None` when no visible member has a CPU time figure.
+    pub fn readable_cpu_time(&self) -> Option<u64> {
+        (self.cpu_time_readable > 0).then_some(self.cpu_time)
+    }
+
+    /// `None` when no visible member's thread count is readable.
+    pub fn readable_threads(&self) -> Option<u64> {
+        (self.threads_readable > 0).then_some(self.threads)
+    }
+
     /// `None` when no visible member is readable.
     pub fn readable_memory(&self) -> Option<u64> {
-        (self.unreadable < self.members).then_some(self.memory)
+        (self.memory_readable > 0).then_some(self.memory)
+    }
+
+    /// `None` when no visible member's compressed memory is readable.
+    pub fn readable_compressed(&self) -> Option<u64> {
+        (self.compressed_readable > 0).then_some(self.compressed)
     }
 }
 
@@ -244,6 +350,9 @@ impl GroupFigures {
 struct Fresh {
     identity: Identity,
     cpu_ns: u64,
+    cpu_time: Option<u64>,
+    threads: Option<u32>,
+    compressed: Option<u64>,
     readable: bool,
     ppid: pid_t,
     started_ns: u64,
@@ -267,6 +376,9 @@ pub struct Monitor {
     fresh: Vec<Process>,
     fresh_state: Vec<Fresh>,
     cpu_ticks: Option<CpuTicks>,
+    /// Whether the previous sample read [`Self::cpu_ticks`], so the next one
+    /// can take shares over just that interval.
+    cpu_sampled_last: bool,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -294,14 +406,16 @@ impl Monitor {
         self.resuming = true;
     }
 
-    /// Takes a new sample. CPU figures cover the time since the previous
-    /// one; on the first, each process's average over its lifetime.
-    pub fn refresh(&mut self) {
+    /// Takes a new sample for a view showing `needs`. CPU figures cover the
+    /// time since the previous one; on the first, each process's average over
+    /// its lifetime. Figures the view does not show are not read.
+    pub fn refresh(&mut self, needs: Needs) {
         let baseline = std::mem::take(&mut self.resuming);
         self.generation += 1;
         let generation = self.generation;
         let now = sys::now_ns();
         sys::list_pids(&mut self.pids);
+        let reads_usage = needs.reads_usage();
 
         for index in 0..self.pids.len() {
             let pid = self.pids[index];
@@ -312,8 +426,10 @@ impl Monitor {
             match self.processes.get_mut(&pid) {
                 Some(process) if process.identity == identity => {
                     process.seen = generation;
-                    if process.readable {
-                        update_usage(process, now, self.sampled_at, baseline);
+                    if process.readable && reads_usage {
+                        update_usage(process, now, self.sampled_at, baseline, needs);
+                    } else if !reads_usage {
+                        clear_process_figures(process);
                     }
                     continue;
                 }
@@ -321,7 +437,7 @@ impl Monitor {
                 Some(_) => self.forget(pid),
                 None => {}
             }
-            self.discover(pid, identity, now, baseline);
+            self.discover(pid, identity, now, baseline, needs);
         }
 
         let groups = &mut self.groups;
@@ -338,7 +454,7 @@ impl Monitor {
         let groups = &self.groups;
         self.by_key.retain(|_, id| groups.contains_key(id));
         self.add_up();
-        self.sample_system(baseline);
+        self.sample_system(baseline, needs);
         self.sampled_at = now;
         self.retain_signatures();
     }
@@ -366,7 +482,7 @@ impl Monitor {
     }
 
     /// Reads what does not change for a newly seen process.
-    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64, baseline: bool) {
+    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64, baseline: bool, needs: Needs) {
         let Some(info) = sys::short_info(pid) else {
             return;
         };
@@ -377,15 +493,34 @@ impl Monitor {
             .and_then(|path| path.rsplit('/').next())
             .filter(|file| !file.is_empty())
             .map_or(info.name, str::to_owned);
-        let usage = sys::usage(pid);
+        let usage = needs.reads_usage().then(|| sys::usage(pid)).flatten();
         let started_ns = usage.as_ref().map_or(0, |usage| usage.start_ns);
+        // Only a failed real read shows the process is unreadable; a view
+        // that does not read usage leaves it to be read when one does.
+        let readable = usage.is_some() || !needs.reads_usage();
         // A newcomer has no previous sample: average over its lifetime. Not
         // in a baseline sample, where it would be the only figure in a group
         // whose other members show none.
         let cpu = usage
             .as_ref()
-            .filter(|_| !baseline)
+            .filter(|_| !baseline && needs.cpu)
             .map(|usage| rate(usage.cpu_ns, now.saturating_sub(usage.start_ns)));
+        let cpu_time = usage
+            .as_ref()
+            .filter(|_| needs.cpu_time)
+            .map(|usage| usage.cpu_ns);
+        let threads = usage
+            .as_ref()
+            .filter(|_| needs.threads)
+            .and_then(|_| sys::threads(pid));
+        let compressed = usage
+            .as_ref()
+            .filter(|_| needs.compressed)
+            .and_then(|_| sys::compressed(pid));
+        let memory = usage
+            .as_ref()
+            .filter(|_| needs.memory)
+            .map(|usage| usage.footprint);
         // Only read the argument/environment block for processes that may
         // need attribution (not already in an app bundle) or may be
         // abandoned (already parented by launchd), and only for our user.
@@ -407,7 +542,10 @@ impl Monitor {
         self.fresh_state.push(Fresh {
             identity,
             cpu_ns: usage.as_ref().map_or(0, |usage| usage.cpu_ns),
-            readable: usage.is_some(),
+            cpu_time,
+            threads,
+            compressed,
+            readable,
             ppid: info.ppid,
             started_ns,
             args,
@@ -423,7 +561,7 @@ impl Monitor {
             path,
             responsible: sys::responsible_pid(pid),
             bundle_id,
-            memory: usage.map(|usage| usage.footprint),
+            memory,
             cpu,
         });
     }
@@ -451,6 +589,9 @@ impl Monitor {
             let Fresh {
                 identity,
                 cpu_ns,
+                cpu_time,
+                threads,
+                compressed,
                 readable,
                 ppid,
                 started_ns,
@@ -474,9 +615,16 @@ impl Monitor {
                             key,
                             members: Vec::new(),
                             cpu: 0.0,
+                            cpu_time: 0,
+                            threads: 0,
                             memory: 0,
+                            compressed: 0,
                             unreadable: 0,
                             measured: 0,
+                            memory_readable: 0,
+                            cpu_time_readable: 0,
+                            threads_readable: 0,
+                            compressed_readable: 0,
                             lowest_pid: 0,
                         },
                     );
@@ -496,12 +644,15 @@ impl Monitor {
                     group: id,
                     identity,
                     cpu: process.cpu,
+                    cpu_time,
+                    threads,
                     memory: process.memory,
                     args,
                     bundle_id,
                     starter_app,
                     started_ns,
                     abandoned: false,
+                    compressed,
                     cpu_ns,
                     readable,
                     seen: self.generation,
@@ -622,46 +773,88 @@ impl Monitor {
     fn add_up(&mut self) {
         for group in self.groups.values_mut() {
             group.cpu = 0.0;
+            group.cpu_time = 0;
+            group.threads = 0;
             group.memory = 0;
+            group.compressed = 0;
             group.unreadable = 0;
             group.measured = 0;
+            group.memory_readable = 0;
+            group.cpu_time_readable = 0;
+            group.threads_readable = 0;
+            group.compressed_readable = 0;
             group.lowest_pid = pid_t::MAX;
         }
         for process in self.processes.values() {
             let Some(group) = self.groups.get_mut(&process.group) else {
                 continue;
             };
+            if !process.readable {
+                group.unreadable += 1;
+            }
             if let Some(cpu) = process.cpu {
                 group.cpu += cpu;
                 group.measured += 1;
             }
-            match process.memory {
-                Some(memory) => group.memory += memory,
-                None => group.unreadable += 1,
+            if let Some(cpu_time) = process.cpu_time {
+                group.cpu_time += cpu_time;
+                group.cpu_time_readable += 1;
+            }
+            if let Some(threads) = process.threads {
+                group.threads += u64::from(threads);
+                group.threads_readable += 1;
+            }
+            if let Some(memory) = process.memory {
+                group.memory += memory;
+                group.memory_readable += 1;
+            }
+            if let Some(compressed) = process.compressed {
+                group.compressed += compressed;
+                group.compressed_readable += 1;
             }
             group.lowest_pid = group.lowest_pid.min(process.pid);
         }
     }
 
-    fn sample_system(&mut self, baseline: bool) {
-        if let Some(ticks) = sys::cpu_ticks() {
-            // Since boot on the first sample, since the previous one after.
-            let before = self.cpu_ticks.unwrap_or_default();
-            if baseline && self.cpu_ticks.is_some() {
-                // The shares would average the whole pause.
-                self.cpu_ticks = Some(ticks);
-                return self.sample_memory();
+    fn sample_system(&mut self, baseline: bool, needs: Needs) {
+        if needs.system_cpu {
+            if let Some(ticks) = sys::cpu_ticks() {
+                // Shares cover the time since the previous sample that also
+                // read CPU ticks. A gap (a pause or another view in between)
+                // only sets a fresh baseline, keeping the last shares.
+                let contiguous = self.cpu_ticks.is_some() && self.cpu_sampled_last;
+                let restart = baseline && self.cpu_ticks.is_some() || !contiguous;
+                if self.cpu_ticks.is_some() && restart {
+                    self.cpu_ticks = Some(ticks);
+                } else {
+                    // Since boot on the first sample, since the previous one
+                    // after.
+                    let before = self.cpu_ticks.unwrap_or_default();
+                    let user =
+                        ticks.user.wrapping_sub(before.user) + ticks.nice.wrapping_sub(before.nice);
+                    let system = ticks.system.wrapping_sub(before.system);
+                    let idle = ticks.idle.wrapping_sub(before.idle);
+                    if user + system + idle > 0 {
+                        let total = (user + system + idle) as f32;
+                        self.summary.cpu_user = user as f32 / total * 100.0;
+                        self.summary.cpu_system = system as f32 / total * 100.0;
+                        self.summary.cpu_idle = idle as f32 / total * 100.0;
+                    }
+                    self.cpu_ticks = Some(ticks);
+                }
+                self.cpu_sampled_last = true;
+            } else {
+                self.cpu_sampled_last = false;
             }
-            let user = ticks.user.wrapping_sub(before.user) + ticks.nice.wrapping_sub(before.nice);
-            let system = ticks.system.wrapping_sub(before.system);
-            let idle = ticks.idle.wrapping_sub(before.idle);
-            let total = (user + system + idle).max(1) as f32;
-            self.summary.cpu_user = user as f32 / total * 100.0;
-            self.summary.cpu_system = system as f32 / total * 100.0;
-            self.summary.cpu_idle = idle as f32 / total * 100.0;
-            self.cpu_ticks = Some(ticks);
+        } else {
+            self.cpu_sampled_last = false;
         }
-        self.sample_memory();
+        if needs.system_threads {
+            self.summary.threads = sys::thread_count();
+        }
+        if needs.system_memory {
+            self.sample_memory();
+        }
     }
 
     fn sample_memory(&mut self) {
@@ -930,13 +1123,28 @@ impl Monitor {
                 continue;
             }
             figures.members += 1;
+            if !process.readable {
+                figures.unreadable += 1;
+            }
             if let Some(cpu) = process.cpu {
                 figures.cpu += cpu;
                 figures.measured += 1;
             }
-            match process.memory {
-                Some(memory) => figures.memory += memory,
-                None => figures.unreadable += 1,
+            if let Some(cpu_time) = process.cpu_time {
+                figures.cpu_time += cpu_time;
+                figures.cpu_time_readable += 1;
+            }
+            if let Some(threads) = process.threads {
+                figures.threads += u64::from(threads);
+                figures.threads_readable += 1;
+            }
+            if let Some(memory) = process.memory {
+                figures.memory += memory;
+                figures.memory_readable += 1;
+            }
+            if let Some(compressed) = process.compressed {
+                figures.compressed += compressed;
+                figures.compressed_readable += 1;
             }
             figures.lowest_pid = figures.lowest_pid.min(pid);
         }
@@ -1010,20 +1218,39 @@ fn rules_out_stdio(stdio: &[abandoned::Descriptor; 3]) -> bool {
     })
 }
 
-fn update_usage(process: &mut TrackedProcess, now: u64, sampled_at: u64, baseline: bool) {
+fn clear_process_figures(process: &mut TrackedProcess) {
+    process.cpu = None;
+    process.cpu_time = None;
+    process.threads = None;
+    process.memory = None;
+    process.compressed = None;
+}
+
+fn update_usage(
+    process: &mut TrackedProcess,
+    now: u64,
+    sampled_at: u64,
+    baseline: bool,
+    needs: Needs,
+) {
     match sys::usage(process.pid) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
             let spent = usage.cpu_ns.saturating_sub(process.cpu_ns);
-            process.cpu = (!baseline).then(|| rate(spent, now.saturating_sub(since)));
+            process.cpu = (needs.cpu && !baseline).then(|| rate(spent, now.saturating_sub(since)));
+            process.cpu_time = needs.cpu_time.then_some(usage.cpu_ns);
+            process.threads = needs.threads.then(|| sys::threads(process.pid)).flatten();
+            process.memory = needs.memory.then_some(usage.footprint);
+            process.compressed = needs
+                .compressed
+                .then(|| sys::compressed(process.pid))
+                .flatten();
             process.cpu_ns = usage.cpu_ns;
-            process.memory = Some(usage.footprint);
         }
         None => {
             // It changed owner (a setuid exec); stop asking.
             process.readable = false;
-            process.cpu = None;
-            process.memory = None;
+            clear_process_figures(process);
         }
     }
 }
@@ -1074,9 +1301,18 @@ fn compare_groups(
     let order = match sort.column {
         Column::Name => compare_names(&a.name, &b.name),
         Column::Cpu => compare_cpu(a_figures.readable_cpu(), b_figures.readable_cpu()),
+        Column::CpuTime => a_figures
+            .readable_cpu_time()
+            .cmp(&b_figures.readable_cpu_time()),
+        Column::Threads => a_figures
+            .readable_threads()
+            .cmp(&b_figures.readable_threads()),
         Column::Memory => a_figures
             .readable_memory()
             .cmp(&b_figures.readable_memory()),
+        Column::CompressedMemory => a_figures
+            .readable_compressed()
+            .cmp(&b_figures.readable_compressed()),
         Column::Processes => a_figures.members.cmp(&b_figures.members),
         Column::Pid => a_figures.lowest_pid.cmp(&b_figures.lowest_pid),
     };
@@ -1090,7 +1326,10 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
     let order = match sort.column {
         Column::Name => compare_names(&a.name, &b.name),
         Column::Cpu => compare_cpu(a.cpu, b.cpu),
+        Column::CpuTime => a.cpu_time.cmp(&b.cpu_time),
+        Column::Threads => a.threads.cmp(&b.threads),
         Column::Memory => a.memory.cmp(&b.memory),
+        Column::CompressedMemory => a.compressed.cmp(&b.compressed),
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
@@ -1117,7 +1356,7 @@ mod tests {
     fn orphan_with_a_bundle_identifier_joins_that_app() {
         let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::FileStdout);
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let process = monitor.process(orphan.pid).expect("orphan tracked");
         let group = monitor.group(process.group).expect("its group exists");
         assert_eq!(group.kind(), Kind::App);
@@ -1137,7 +1376,7 @@ mod tests {
                     && descriptor.peer_closed)
         );
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let process = monitor.process(orphan.pid).expect("orphan tracked");
         assert!(process.abandoned);
         let group = monitor.group(process.group).expect("its group exists");
@@ -1178,7 +1417,7 @@ mod tests {
             ]
         );
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(!monitor.process(file.pid).expect("file tracked").abandoned);
         assert!(
             !monitor
@@ -1192,7 +1431,7 @@ mod tests {
     fn orphan_without_an_app_bundle_is_not_abandoned() {
         let orphan = test_support::spawn_orphan(None, Stdio::ClosedPipes);
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let process = monitor.process(orphan.pid).expect("orphan tracked");
         assert_eq!(process.bundle_id, None);
         assert!(!process.abandoned);
@@ -1202,7 +1441,7 @@ mod tests {
     fn ignored_processes_are_not_marked_until_unignored() {
         let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
         assert_eq!(monitor.ignored_state(orphan.pid), Some(false));
         assert_eq!(monitor.toggle_ignored(orphan.pid), Some(true));
@@ -1215,12 +1454,12 @@ mod tests {
             keys[0].args.get(1).map(String::as_str),
             Some("test_support::sleeper")
         );
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(!monitor.process(orphan.pid).expect("tracked").abandoned);
         assert_eq!(monitor.ignored_state(orphan.pid), Some(true));
 
         assert_eq!(monitor.toggle_ignored(orphan.pid), Some(false));
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
     }
 
@@ -1228,16 +1467,16 @@ mod tests {
     fn pipe_peer_closing_after_first_read_is_marked() {
         let mut orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::OpenPipes);
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(!monitor.process(orphan.pid).expect("tracked").abandoned);
         orphan.close_peers();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(
             !monitor.process(orphan.pid).expect("tracked").abandoned,
             "not re-read on every sample"
         );
         for _ in 1..ABANDONED_RECHECK_SAMPLES {
-            monitor.refresh();
+            monitor.refresh(ALL_NEEDS);
         }
         assert!(
             monitor.process(orphan.pid).expect("tracked").abandoned,
@@ -1255,7 +1494,7 @@ mod tests {
             "test_support::stdout_to_file_sleeper",
         );
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
 
         // SAFETY: plain signal to a helper process we started.
@@ -1267,7 +1506,7 @@ mod tests {
         assert_eq!(descriptor_kinds(orphan.pid)[1], DescriptorKind::File);
         assert!(monitor.process(orphan.pid).expect("tracked").abandoned);
         for _ in 0..ABANDONED_RECHECK_SAMPLES {
-            monitor.refresh();
+            monitor.refresh(ALL_NEEDS);
             if !monitor.process(orphan.pid).expect("tracked").abandoned {
                 break;
             }
@@ -1308,6 +1547,15 @@ mod tests {
         assert!(pids.is_empty());
     }
 
+    /// What the All view and the command line show.
+    const ALL_NEEDS: Needs = Needs {
+        cpu: true,
+        memory: true,
+        system_cpu: true,
+        system_memory: true,
+        ..Needs::NONE
+    };
+
     #[test]
     fn filter_ignores_case_and_matches_pids() {
         let filter = Filter::new(" Brave ");
@@ -1322,16 +1570,25 @@ mod tests {
     #[test]
     fn tracks_this_process_across_samples() {
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let pid = std::process::id() as pid_t;
         let first = monitor.process(pid).expect("own process").identity;
         let group = monitor.process(pid).unwrap().group;
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let me = monitor.process(pid).expect("still tracked");
         assert_eq!(me.identity, first);
         assert_eq!(me.group, group, "the group is cached");
         assert!(me.memory.is_some() && me.cpu.is_some());
-        assert!(monitor.group(group).unwrap().members.contains(&pid));
+        // The All view does not show these, so they are not read.
+        assert_eq!(me.cpu_time, None);
+        assert_eq!(me.threads, None);
+        assert_eq!(me.compressed, None);
+        assert!(monitor.summary().threads.is_none());
+        let group = monitor.group(group).unwrap();
+        assert!(group.members.contains(&pid));
+        assert_eq!(group.readable_cpu_time(), None);
+        assert_eq!(group.readable_threads(), None);
+        assert_eq!(group.readable_compressed(), None);
 
         // Every process sits in exactly one existing group.
         let members: usize = monitor.groups.values().map(|g| g.members.len()).sum();
@@ -1340,14 +1597,75 @@ mod tests {
     }
 
     #[test]
+    fn reads_only_the_figures_the_view_shows() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+
+        // Memory view: memory and compressed memory, no CPU, threads or
+        // whole-machine CPU figures.
+        let memory_view = Needs {
+            memory: true,
+            compressed: true,
+            system_memory: true,
+            ..Needs::NONE
+        };
+        monitor.refresh(memory_view);
+        let me = monitor.process(pid).unwrap();
+        assert!(me.memory.is_some());
+        assert!(
+            me.compressed.is_some(),
+            "own process always allows reading its compressed memory"
+        );
+        assert_eq!(me.cpu, None);
+        assert_eq!(me.cpu_time, None);
+        assert_eq!(me.threads, None);
+        assert!(monitor.summary().threads.is_none());
+        assert!(monitor.summary().memory.physical > 0);
+
+        // CPU view: CPU time, threads and the machine thread count, no
+        // memory figures.
+        let cpu_view = Needs {
+            cpu: true,
+            cpu_time: true,
+            threads: true,
+            system_cpu: true,
+            system_threads: true,
+            ..Needs::NONE
+        };
+        monitor.refresh(cpu_view);
+        let me = monitor.process(pid).unwrap();
+        assert!(me.cpu_time.is_some_and(|time| time > 0));
+        assert!(me.threads.is_some_and(|threads| threads >= 1));
+        assert!(me.cpu.is_some());
+        assert_eq!(me.memory, None);
+        assert_eq!(me.compressed, None);
+        assert!(monitor.summary().threads.is_some_and(|threads| threads > 0));
+        let group = monitor.group(me.group).unwrap();
+        assert!(group.readable_cpu_time().is_some());
+        assert!(group.readable_threads().is_some());
+        assert!(group.readable_compressed().is_none());
+        assert!(group.readable_memory().is_none());
+
+        // Back to All: only its figures, and the last summary shares stay.
+        let threads = monitor.summary().threads;
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).unwrap();
+        assert!(me.cpu.is_some() && me.memory.is_some());
+        assert_eq!(me.cpu_time, None);
+        assert_eq!(me.threads, None);
+        assert_eq!(me.compressed, None);
+        assert_eq!(monitor.summary().threads, threads);
+    }
+
+    #[test]
     fn first_sample_after_a_pause_only_sets_the_baseline() {
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let pid = std::process::id() as pid_t;
         let group = monitor.process(pid).unwrap().group;
 
         monitor.resume();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let me = monitor.process(pid).unwrap();
         assert_eq!(me.cpu, None, "no average over the pause");
         assert!(me.memory.is_some(), "memory is current");
@@ -1358,15 +1676,53 @@ mod tests {
         );
 
         // The next sample measures from the baseline.
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert!(monitor.process(pid).unwrap().cpu.is_some());
         assert!(monitor.group(group).unwrap().readable_cpu().is_some());
     }
 
     #[test]
+    fn cpu_shares_restart_after_the_figure_was_not_sampled() {
+        let mut monitor = Monitor::new();
+        monitor.refresh(ALL_NEEDS);
+        let shares = (
+            monitor.summary().cpu_user,
+            monitor.summary().cpu_system,
+            monitor.summary().cpu_idle,
+        );
+
+        // Switch to Memory view: machine CPU figures are no longer read.
+        let memory_view = Needs {
+            memory: true,
+            system_memory: true,
+            ..Needs::NONE
+        };
+        monitor.refresh(memory_view);
+
+        // Back to CPU: the first sample is a baseline, so the old shares
+        // stay instead of averaging the time in between.
+        monitor.refresh(ALL_NEEDS);
+        assert_eq!(
+            (
+                monitor.summary().cpu_user,
+                monitor.summary().cpu_system,
+                monitor.summary().cpu_idle,
+            ),
+            shares
+        );
+        // The next sample measures a fresh interval. Resetting the stored
+        // baseline ticks makes the test independent of the clock's tick rate.
+        monitor.cpu_ticks = Some(CpuTicks::default());
+        monitor.refresh(ALL_NEEDS);
+        let total =
+            monitor.summary().cpu_user + monitor.summary().cpu_system + monitor.summary().cpu_idle;
+        assert!((total - 100.0).abs() < 0.5);
+    }
+
+    #[test]
     fn visible_lists_follow_filter_and_sort() {
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let mut groups = Vec::new();
         monitor.visible_groups(
             Sort::default(),
@@ -1377,6 +1733,35 @@ mod tests {
         assert_eq!(groups.len(), monitor.group_count());
         let memory = |id: &GroupId| monitor.group(*id).unwrap().readable_memory();
         assert!(groups.windows(2).all(|w| memory(&w[0]) >= memory(&w[1])));
+
+        // The new columns sort groups too, unreadable ones last.
+        monitor.refresh(Needs {
+            cpu_time: true,
+            threads: true,
+            compressed: true,
+            ..ALL_NEEDS
+        });
+        for column in [Column::CpuTime, Column::Threads, Column::CompressedMemory] {
+            let sort = Sort {
+                column,
+                ascending: false,
+            };
+            monitor.visible_groups(sort, &Filter::default(), Hidden::default(), &mut groups);
+            let value = |id: &GroupId| {
+                let group = monitor.group(*id).unwrap();
+                match column {
+                    Column::CpuTime => group.readable_cpu_time(),
+                    Column::Threads => group.readable_threads(),
+                    Column::CompressedMemory => group.readable_compressed(),
+                    _ => unreachable!(),
+                }
+                .unwrap_or(0)
+            };
+            assert!(
+                groups.windows(2).all(|w| value(&w[0]) >= value(&w[1])),
+                "{column:?} not sorted"
+            );
+        }
 
         let name = monitor
             .process(std::process::id() as pid_t)
@@ -1402,9 +1787,16 @@ mod tests {
                 key,
                 members: members.to_vec(),
                 cpu: 0.0,
+                cpu_time: 0,
+                threads: 0,
                 memory: 0,
+                compressed: 0,
                 unreadable: 0,
                 measured: 0,
+                memory_readable: 0,
+                cpu_time_readable: 0,
+                threads_readable: 0,
+                compressed_readable: 0,
                 lowest_pid: 0,
             },
         );
@@ -1432,12 +1824,15 @@ mod tests {
                     version: 1,
                 },
                 cpu,
+                cpu_time: None,
+                threads: None,
                 memory,
                 args: None,
                 bundle_id: None,
                 starter_app: None,
                 started_ns: 0,
                 abandoned: false,
+                compressed: None,
                 cpu_ns: 0,
                 readable: memory.is_some(),
                 seen: 0,
@@ -1679,6 +2074,73 @@ mod tests {
     }
 
     #[test]
+    fn new_columns_sum_and_sort_by_visible_members() {
+        let mut monitor = fake_monitor();
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        // Hidden Apple members of Terminal (4, 5) have huge figures; its
+        // visible members (6, 7) add up to 300, 5 threads and 300 bytes.
+        // Brave Browser (9) is second with 500, 9 and 500. If sorting saw
+        // the hidden members, Terminal would sort above Brave.
+        for (pid, cpu_time, threads, compressed) in [
+            (4, 10_000, 100, 10_000),
+            (5, 10_000, 100, 10_000),
+            (6, 100, 2, 100),
+            (7, 200, 3, 200),
+            (9, 500, 9, 500),
+        ] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.cpu_time = Some(cpu_time);
+            process.threads = Some(threads);
+            process.compressed = Some(compressed);
+        }
+        let terminal = monitor
+            .visible_group_figures(2, &Filter::default(), apple)
+            .unwrap();
+        assert_eq!(terminal.readable_cpu_time(), Some(300));
+        assert_eq!(terminal.readable_threads(), Some(5));
+        assert_eq!(terminal.readable_compressed(), Some(300));
+        for column in [Column::CpuTime, Column::Threads, Column::CompressedMemory] {
+            let mut groups = Vec::new();
+            monitor.visible_groups(
+                Sort {
+                    column,
+                    ascending: false,
+                },
+                &Filter::default(),
+                apple,
+                &mut groups,
+            );
+            let names: Vec<_> = groups
+                .iter()
+                .map(|&id| monitor.group(id).unwrap().name.as_str())
+                .collect();
+            assert_eq!(&names[..2], ["Brave Browser", "Terminal"], "{column:?}");
+            let values: Vec<_> = groups
+                .iter()
+                .map(|&id| {
+                    let figures = monitor
+                        .visible_group_figures(id, &Filter::default(), apple)
+                        .unwrap();
+                    match column {
+                        Column::CpuTime => figures.readable_cpu_time(),
+                        Column::Threads => figures.readable_threads(),
+                        Column::CompressedMemory => figures.readable_compressed(),
+                        _ => unreachable!(),
+                    }
+                    .unwrap_or(0)
+                })
+                .collect();
+            assert!(
+                values.windows(2).all(|pair| pair[0] >= pair[1]),
+                "{column:?}: {values:?}"
+            );
+        }
+    }
+
+    #[test]
     fn search_sees_only_visible_members() {
         let monitor = fake_monitor();
         let apple = Hidden {
@@ -1750,7 +2212,7 @@ mod tests {
     #[test]
     fn refresh_forgets_signatures_for_paths_no_longer_used() {
         let mut monitor = Monitor::new();
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         let own = std::process::id() as pid_t;
         let own_path = monitor
             .process(own)
@@ -1762,7 +2224,7 @@ mod tests {
             cache.insert("/Applications/Gone.app", Signature::Apple);
             assert_eq!(cache.len(), 2);
         }
-        monitor.refresh();
+        monitor.refresh(ALL_NEEDS);
         assert_eq!(monitor.signatures.borrow().len(), 1);
         assert!(
             monitor.signature(&own_path).is_apple(),

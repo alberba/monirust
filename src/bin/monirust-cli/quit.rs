@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use libc::pid_t;
 use monirust::group::Kind;
-use monirust::monitor::{GroupId, Monitor};
+use monirust::monitor::{GroupId, Monitor, Needs};
 use monirust::sys::{self, SignalError};
 use monirust::terminate;
 
@@ -287,7 +287,8 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut monitor = Monitor::new();
-    monitor.refresh();
+    let needs = Needs::NONE;
+    monitor.refresh(needs);
     let groups = collect_groups(&monitor);
     let group_targets = match resolve_groups(&groups, &group_names) {
         Ok(groups) => groups,

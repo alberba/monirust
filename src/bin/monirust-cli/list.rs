@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use monirust::format::{self, MISSING};
 use monirust::group::Kind;
-use monirust::monitor::{Column, Filter, GroupFigures, Hidden, Monitor, Sort, TrackedGroup};
+use monirust::monitor::{Column, Filter, GroupFigures, Hidden, Monitor, Needs, Sort, TrackedGroup};
 
 use crate::json::Json;
 use crate::{SCHEMA_VERSION, kind_id, percent_json, token_and_time};
@@ -90,9 +90,14 @@ pub fn run(args: &[String]) -> i32 {
 
     // CPU usage is a rate, so it needs two samples.
     let mut monitor = Monitor::new();
-    monitor.refresh();
+    let needs = Needs {
+        cpu: true,
+        memory: true,
+        ..Needs::NONE
+    };
+    monitor.refresh(needs);
     std::thread::sleep(Duration::from_secs(1));
-    monitor.refresh();
+    monitor.refresh(needs);
 
     let mut groups = Vec::new();
     monitor.visible_groups(options.sort, &options.filter, options.hidden, &mut groups);
