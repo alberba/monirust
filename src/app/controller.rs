@@ -32,8 +32,8 @@ use objc2_app_kit::{
     NSFontWeightRegular, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem,
     NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchField,
     NSSearchToolbarItem, NSTableCellView, NSTableColumn, NSTableRowView,
-    NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate, NSToolbar,
-    NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemGroup,
+    NSTableViewAnimationOptions, NSToolbar, NSToolbarDelegate,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemGroup,
     NSToolbarItemGroupSelectionMode, NSToolbarItemValidation, NSView, NSWindowDelegate,
     NSWindowOcclusionState, NSWorkspace,
 };
@@ -59,6 +59,9 @@ const RESUME_DELAY: f64 = 0.2;
 /// `NSUserDefaults` keys of the two remembered visibility options.
 const HIDE_MACOS_KEY: &str = "HideMacOSProcesses";
 const HIDE_APPLE_KEY: &str = "HideAppleApps";
+/// A view switch samples at once; when the last sample is younger than this
+/// (half [`INTERVAL`], in nanoseconds), CPU rates keep their previous values.
+const MIN_RATE_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// What a loaded row currently displays, so unchanged rows are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -507,6 +510,7 @@ define_class!(
             // first install too.
             let previous_install = whats_new::previous_install();
             let mtm = self.mtm();
+            prefs::migrate_legacy_columns();
             let index = prefs::selected_view();
             let view = &views::VIEWS[index];
             let sort = prefs::load_sort(view);
@@ -565,9 +569,12 @@ define_class!(
                 self.stop_timer();
             }
         }
-    }
 
-    unsafe impl NSTableViewDataSource for Controller {}
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn did_end_live_resize(&self, _notification: &NSNotification) {
+            self.persist_columns();
+        }
+    }
 
     unsafe impl NSOutlineViewDataSource for Controller {
         #[unsafe(method(outlineView:numberOfChildrenOfItem:))]
@@ -659,18 +666,6 @@ define_class!(
 
     unsafe impl NSControlTextEditingDelegate for Controller {}
 
-    unsafe impl NSTableViewDelegate for Controller {
-        #[unsafe(method(tableViewColumnDidResize:))]
-        fn column_did_resize(&self, _notification: &NSNotification) {
-            self.persist_columns();
-        }
-
-        #[unsafe(method(tableViewColumnDidMove:))]
-        fn column_did_move(&self, _notification: &NSNotification) {
-            self.persist_columns();
-        }
-    }
-
     unsafe impl NSOutlineViewDelegate for Controller {
         #[unsafe(method_id(outlineView:viewForTableColumn:item:))]
         fn view_for(
@@ -680,6 +675,22 @@ define_class!(
             item: &AnyObject,
         ) -> Option<Retained<NSView>> {
             self.cell_view(outline, column, item)
+        }
+
+        #[unsafe(method(outlineViewColumnDidResize:))]
+        fn column_did_resize(&self, _notification: &NSNotification) {
+            // During a live window resize the Name column absorbs every frame,
+            // so wait for `windowDidEndLiveResize:` to save its final width.
+            if !self.window_in_live_resize() {
+                self.persist_columns();
+            }
+        }
+
+        #[unsafe(method(outlineViewColumnDidMove:))]
+        fn column_did_move(&self, _notification: &NSNotification) {
+            if !self.window_in_live_resize() {
+                self.persist_columns();
+            }
         }
     }
 
@@ -750,6 +761,29 @@ define_class!(
                 group.setPaletteLabel(ns_string!("View"));
                 group.setToolTip(Some(ns_string!("Switch view")));
                 group.setSelectedIndex(self.state().view_index as NSInteger);
+                // Each subitem and its menu form carry their view index, so
+                // an overflow menu item sent to `selectView:` picks its view.
+                let subitems = group.subitems();
+                for (index, subitem) in subitems.iter().enumerate() {
+                    let Some(view) = views::VIEWS.get(index) else {
+                        continue;
+                    };
+                    let tag = index as NSInteger;
+                    subitem.setTag(tag);
+                    // SAFETY: `selectView:` takes one sender argument.
+                    let menu_item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            NSMenuItem::alloc(mtm),
+                            &NSString::from_str(view.title),
+                            Some(sel!(selectView:)),
+                            &NSString::from_str(""),
+                        )
+                    };
+                    menu_item.setTag(tag);
+                    // SAFETY: the controller outlives the menu item.
+                    unsafe { menu_item.setTarget(Some(self)) };
+                    subitem.setMenuFormRepresentation(Some(&menu_item));
+                }
                 let _ = self.ivars().views.set(group.clone());
                 Some(Retained::into_super(group))
             } else if identifier.isEqualToString(ns_string!("search")) {
@@ -994,12 +1028,36 @@ impl Controller {
 
     /// Samples and brings the window up to date.
     pub fn refresh(&self) {
+        self.refresh_with(false);
+    }
+
+    /// Samples for a view switch. When the last sample is younger than half
+    /// the refresh interval, measuring new rates over a few milliseconds would
+    /// make % CPU and the machine CPU shares jump, so they keep their previous
+    /// values and the next timer sample measures a full interval.
+    fn refresh_for_switch(&self) {
+        let keep_rates = self
+            .state()
+            .monitor
+            .since_last_sample_ns()
+            .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
+        self.refresh_with(keep_rates);
+    }
+
+    fn refresh_with(&self, keep_rates: bool) {
         autoreleasepool(|_| {
             let started = std::time::Instant::now();
             self.ivars().steps.set(0);
             self.ivars().rewritten.set(0);
             let needs = self.state().view().needs();
-            self.ivars().state.borrow_mut().monitor.refresh(needs);
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                if keep_rates {
+                    state.monitor.refresh_keeping_rates(needs);
+                } else {
+                    state.monitor.refresh(needs);
+                }
+            }
             let sampled = started.elapsed();
             self.sync_rows();
             self.update_cells();
@@ -1529,7 +1587,9 @@ impl Controller {
         let old_needs = views::VIEWS[current].needs();
         let view = &views::VIEWS[index];
         let new_needs = view.needs();
-        let visible = self.ui().window.isVisible();
+        // Same check as `tick:`: sampling runs only while the timer is on, so
+        // a switch while the window is occluded waits until it is shown.
+        let sampling = self.ivars().timer.borrow().is_some();
         self.persist_columns();
         let columns = prefs::load_columns(view);
         let sort = prefs::load_sort(view);
@@ -1541,17 +1601,17 @@ impl Controller {
             state.sort = sort;
             state.shown.clear();
             state.reset_summary();
-            if !visible && state.pending_outline.is_none() {
+            if !sampling && state.pending_outline.is_none() {
                 state.pending_outline = Some(saved.clone());
             }
         }
         self.sync_view_controls();
         self.apply_view_columns(&columns, sort);
         window::replace_summary(self.ui(), view.panels, self.mtm());
-        if !visible {
+        if !sampling {
             return;
         }
-        self.refresh();
+        self.refresh_for_switch();
         self.restore_outline(saved);
         if !old_needs.system_cpu && new_needs.system_cpu {
             // The first machine CPU sample after another view is only a
@@ -1569,6 +1629,14 @@ impl Controller {
         if group.selectedIndex() != index {
             group.setSelectedIndex(index);
         }
+    }
+
+    /// Whether the window is in a live resize drag; false before it exists.
+    fn window_in_live_resize(&self) -> bool {
+        self.ivars()
+            .ui
+            .get()
+            .is_some_and(|ui| ui.window.inLiveResize())
     }
 
     /// Saves the current view's column widths and order.

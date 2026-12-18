@@ -2,12 +2,17 @@
 //! view's sort, and its column widths and order.
 //!
 //! Stored in `NSUserDefaults` under a key per view, so a new view is just
-//! another row in [`views::VIEWS`].
+//! another row in [`views::VIEWS`]. Widths from the old single-view `Processes`
+//! table autosave are imported into the All view once on first launch.
 
 use monirust::monitor::Sort;
 use monirust::views::{self, View};
+use objc2::AnyThread;
+use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2_foundation::{NSString, NSUserDefaults, ns_string};
+use objc2_foundation::{
+    NSArray, NSData, NSDictionary, NSKeyedUnarchiver, NSNumber, NSString, NSUserDefaults, ns_string,
+};
 
 use super::cells::Col;
 
@@ -66,6 +71,98 @@ pub fn save_columns(view_key: &str, columns: &[(Col, f64)]) {
         &value,
         &NSString::from_str(&columns_key(view_key)),
     );
+}
+
+/// AppKit's old single-view autosave keys for the table's `Processes`
+/// autosave name; newer macOS versions add a format version.
+const LEGACY_COLUMN_KEYS: [&str; 3] = [
+    "NSTableView Columns v3 Processes",
+    "NSTableView Columns v2 Processes",
+    "NSTableView Columns Processes",
+];
+
+/// Moves the column widths AppKit saved for the old single-view table into
+/// the All view's `ViewColumns.all`, once, then removes the old keys. Widths
+/// already saved by this build are kept.
+pub fn migrate_legacy_columns() {
+    let defaults = NSUserDefaults::standardUserDefaults();
+    let mut found = false;
+    let mut imported = Vec::new();
+    for key in LEGACY_COLUMN_KEYS {
+        let key = NSString::from_str(key);
+        let Some(data) = defaults.dataForKey(&key) else {
+            continue;
+        };
+        found = true;
+        if imported.is_empty() {
+            imported = decode_legacy_columns(&data);
+        }
+    }
+    if !found {
+        return;
+    }
+    let all_key = NSString::from_str(&columns_key(views::ALL.key));
+    if !imported.is_empty() && defaults.stringForKey(&all_key).is_none() {
+        let columns = layout_columns(&views::ALL, &imported);
+        save_columns(views::ALL.key, &columns);
+    }
+    for key in LEGACY_COLUMN_KEYS {
+        defaults.removeObjectForKey(&NSString::from_str(key));
+    }
+}
+
+/// Reads AppKit's old table autosave archive: an `Array` of dictionaries
+/// with `Identifier` and `Width`. Unknown identifiers, invalid widths and
+/// duplicates are skipped; the archived order is kept.
+fn decode_legacy_columns(data: &NSData) -> Vec<(Col, f64)> {
+    let Some(entries) = unarchive_legacy_array(data) else {
+        return Vec::new();
+    };
+    let mut columns: Vec<(Col, f64)> = Vec::new();
+    for entry in entries.iter() {
+        let Some(entry) = entry.downcast_ref::<NSDictionary>() else {
+            continue;
+        };
+        // SAFETY: AppKit's column autosave has an NSString for every key.
+        let entry = unsafe { entry.cast_unchecked::<NSString, AnyObject>() };
+        let Some(identifier) = entry
+            .objectForKey(ns_string!("Identifier"))
+            .and_then(|value| value.downcast::<NSString>().ok())
+        else {
+            continue;
+        };
+        let Some(width) = entry
+            .objectForKey(ns_string!("Width"))
+            .and_then(|value| value.downcast::<NSNumber>().ok())
+            .map(|number| number.doubleValue())
+        else {
+            continue;
+        };
+        let Some(column) = Col::from_id(&identifier.to_string()) else {
+            continue;
+        };
+        if !width.is_finite() || width <= 0.0 {
+            continue;
+        }
+        if !columns.iter().any(|(seen, _)| *seen == column) {
+            columns.push((column, width));
+        }
+    }
+    columns
+}
+
+fn unarchive_legacy_array(data: &NSData) -> Option<Retained<NSArray>> {
+    // SAFETY: `NSKeyedUnarchiver` only reads `data`. AppKit's old table
+    // autosave archive holds Foundation collections, strings and numbers,
+    // and uses the top-level key `Array` instead of `root`, so secure coding
+    // is turned off and that key is decoded directly.
+    let unarchiver = unsafe {
+        NSKeyedUnarchiver::initForReadingFromData_error(NSKeyedUnarchiver::alloc(), data)
+    }
+    .ok()?;
+    unsafe { unarchiver.setRequiresSecureCoding(false) };
+    let array = unsafe { unarchiver.decodeObjectForKey(ns_string!("Array")) }?;
+    array.downcast::<NSArray>().ok()
 }
 
 /// Parses a saved sort, falling back to the view's default when the column
@@ -156,6 +253,7 @@ fn set(defaults: &NSUserDefaults, value: &NSString, key: &NSString) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use objc2_foundation::NSKeyedArchiver;
 
     #[test]
     fn columns_encode_and_decode_in_order() {
@@ -205,6 +303,56 @@ mod tests {
             columns.iter().map(|(col, _)| *col).collect::<Vec<_>>(),
             [Col::Name, Col::Cpu, Col::Memory, Col::Count, Col::Pid,]
         );
+    }
+
+    #[test]
+    fn legacy_autosave_columns_are_decoded_in_order() {
+        let data = legacy_archive(&[
+            ("name", 312.5),
+            ("cpu", 64.0),
+            ("unknown", 50.0),
+            ("memory", -4.0),
+            ("count", 72.0),
+            ("name", 99.0),
+            ("pid", 64.0),
+        ]);
+        assert_eq!(
+            decode_legacy_columns(&data),
+            [
+                (Col::Name, 312.5),
+                (Col::Cpu, 64.0),
+                (Col::Count, 72.0),
+                (Col::Pid, 64.0),
+            ]
+        );
+        assert!(decode_legacy_columns(&NSData::with_bytes(b"not an archive")).is_empty());
+    }
+
+    /// Builds the archive AppKit's old `autosaveTableColumns` wrote: an array
+    /// of `{Identifier, Width, Hidden}` dictionaries under the `Array` key.
+    fn legacy_archive(columns: &[(&str, f64)]) -> Retained<NSData> {
+        let mut entries: Vec<Retained<NSDictionary<NSString, AnyObject>>> = Vec::new();
+        for &(identifier, width) in columns {
+            let identifier = NSString::from_str(identifier);
+            let width = NSNumber::numberWithDouble(width);
+            let hidden = NSNumber::numberWithBool(false);
+            let objects: [&AnyObject; 3] = [&identifier, &width, &hidden];
+            entries.push(NSDictionary::from_slices(
+                &[
+                    ns_string!("Identifier"),
+                    ns_string!("Width"),
+                    ns_string!("Hidden"),
+                ],
+                &objects,
+            ));
+        }
+        let array = NSArray::from_retained_slice(&entries);
+        let archiver = NSKeyedArchiver::initRequiringSecureCoding(NSKeyedArchiver::alloc(), false);
+        // SAFETY: `array` is an NSArray of Foundation dictionaries, strings
+        // and numbers, and `Array` is AppKit's top-level autosave key.
+        unsafe { archiver.encodeObject_forKey(Some(&array), ns_string!("Array")) };
+        archiver.finishEncoding();
+        archiver.encodedData()
     }
 
     #[test]

@@ -379,6 +379,9 @@ pub struct Monitor {
     /// Whether the previous sample read [`Self::cpu_ticks`], so the next one
     /// can take shares over just that interval.
     cpu_sampled_last: bool,
+    /// Whether the previous sample read per-process usage, so the first one
+    /// after a gap can set a baseline instead of measuring over the gap.
+    reads_usage_last: bool,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -408,14 +411,39 @@ impl Monitor {
 
     /// Takes a new sample for a view showing `needs`. CPU figures cover the
     /// time since the previous one; on the first, each process's average over
-    /// its lifetime. Figures the view does not show are not read.
+    /// its lifetime. The first sample that reads per-process usage after one
+    /// that did not only sets a baseline. Figures the view does not show are
+    /// not read.
     pub fn refresh(&mut self, needs: Needs) {
-        let baseline = std::mem::take(&mut self.resuming);
+        self.take_sample(needs, false);
+    }
+
+    /// Takes a new sample like [`refresh`], but keeps the CPU percentages and
+    /// machine CPU shares from the previous sample: for a switch that samples
+    /// too soon after the last sample to measure rates over. Other figures
+    /// are read as usual, and the next sample measures from these counters.
+    ///
+    /// [`refresh`]: Monitor::refresh
+    pub fn refresh_keeping_rates(&mut self, needs: Needs) {
+        self.take_sample(needs, true);
+    }
+
+    /// Nanoseconds since the last sample, or `None` before the first.
+    pub fn since_last_sample_ns(&self) -> Option<u64> {
+        (self.generation > 0).then(|| sys::now_ns().saturating_sub(self.sampled_at))
+    }
+
+    fn take_sample(&mut self, needs: Needs, keep_rates: bool) {
+        let reads_usage = needs.reads_usage();
+        // A view that starts reading usage after one that did not (like a
+        // pause marked with `resume`) only sets a fresh CPU baseline.
+        let gap = self.generation > 0 && reads_usage && !self.reads_usage_last;
+        let baseline = std::mem::take(&mut self.resuming) || gap;
+        self.reads_usage_last = reads_usage;
         self.generation += 1;
         let generation = self.generation;
         let now = sys::now_ns();
         sys::list_pids(&mut self.pids);
-        let reads_usage = needs.reads_usage();
 
         for index in 0..self.pids.len() {
             let pid = self.pids[index];
@@ -427,7 +455,7 @@ impl Monitor {
                 Some(process) if process.identity == identity => {
                     process.seen = generation;
                     if process.readable && reads_usage {
-                        update_usage(process, now, self.sampled_at, baseline, needs);
+                        update_usage(process, now, self.sampled_at, baseline, keep_rates, needs);
                     } else if !reads_usage {
                         clear_process_figures(process);
                     }
@@ -454,7 +482,7 @@ impl Monitor {
         let groups = &self.groups;
         self.by_key.retain(|_, id| groups.contains_key(id));
         self.add_up();
-        self.sample_system(baseline, needs);
+        self.sample_system(baseline, needs, keep_rates);
         self.sampled_at = now;
         self.retain_signatures();
     }
@@ -816,31 +844,38 @@ impl Monitor {
         }
     }
 
-    fn sample_system(&mut self, baseline: bool, needs: Needs) {
+    fn sample_system(&mut self, baseline: bool, needs: Needs, keep_rates: bool) {
         if needs.system_cpu {
             if let Some(ticks) = sys::cpu_ticks() {
-                // Shares cover the time since the previous sample that also
-                // read CPU ticks. A gap (a pause or another view in between)
-                // only sets a fresh baseline, keeping the last shares.
-                let contiguous = self.cpu_ticks.is_some() && self.cpu_sampled_last;
-                let restart = baseline && self.cpu_ticks.is_some() || !contiguous;
-                if self.cpu_ticks.is_some() && restart {
+                if keep_rates && self.cpu_ticks.is_some() {
+                    // Keep the shares shown before the switch; the next sample
+                    // measures over a full interval from these ticks.
                     self.cpu_ticks = Some(ticks);
                 } else {
-                    // Since boot on the first sample, since the previous one
-                    // after.
-                    let before = self.cpu_ticks.unwrap_or_default();
-                    let user =
-                        ticks.user.wrapping_sub(before.user) + ticks.nice.wrapping_sub(before.nice);
-                    let system = ticks.system.wrapping_sub(before.system);
-                    let idle = ticks.idle.wrapping_sub(before.idle);
-                    if user + system + idle > 0 {
-                        let total = (user + system + idle) as f32;
-                        self.summary.cpu_user = user as f32 / total * 100.0;
-                        self.summary.cpu_system = system as f32 / total * 100.0;
-                        self.summary.cpu_idle = idle as f32 / total * 100.0;
+                    // Shares cover the time since the previous sample that also
+                    // read CPU ticks. A gap (a pause or another view in
+                    // between) only sets a fresh baseline, keeping the last
+                    // shares.
+                    let contiguous = self.cpu_ticks.is_some() && self.cpu_sampled_last;
+                    let restart = baseline && self.cpu_ticks.is_some() || !contiguous;
+                    if self.cpu_ticks.is_some() && restart {
+                        self.cpu_ticks = Some(ticks);
+                    } else {
+                        // Since boot on the first sample, since the previous
+                        // one after.
+                        let before = self.cpu_ticks.unwrap_or_default();
+                        let user = ticks.user.wrapping_sub(before.user)
+                            + ticks.nice.wrapping_sub(before.nice);
+                        let system = ticks.system.wrapping_sub(before.system);
+                        let idle = ticks.idle.wrapping_sub(before.idle);
+                        if user + system + idle > 0 {
+                            let total = (user + system + idle) as f32;
+                            self.summary.cpu_user = user as f32 / total * 100.0;
+                            self.summary.cpu_system = system as f32 / total * 100.0;
+                            self.summary.cpu_idle = idle as f32 / total * 100.0;
+                        }
+                        self.cpu_ticks = Some(ticks);
                     }
-                    self.cpu_ticks = Some(ticks);
                 }
                 self.cpu_sampled_last = true;
             } else {
@@ -1231,13 +1266,18 @@ fn update_usage(
     now: u64,
     sampled_at: u64,
     baseline: bool,
+    keep_rates: bool,
     needs: Needs,
 ) {
     match sys::usage(process.pid) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
             let spent = usage.cpu_ns.saturating_sub(process.cpu_ns);
-            process.cpu = (needs.cpu && !baseline).then(|| rate(spent, now.saturating_sub(since)));
+            process.cpu = match (needs.cpu, baseline, keep_rates) {
+                (true, false, false) => Some(rate(spent, now.saturating_sub(since))),
+                (true, false, true) => process.cpu,
+                _ => None,
+            };
             process.cpu_time = needs.cpu_time.then_some(usage.cpu_ns);
             process.threads = needs.threads.then(|| sys::threads(process.pid)).flatten();
             process.memory = needs.memory.then_some(usage.footprint);
@@ -1679,6 +1719,87 @@ mod tests {
         monitor.refresh(ALL_NEEDS);
         assert!(monitor.process(pid).unwrap().cpu.is_some());
         assert!(monitor.group(group).unwrap().readable_cpu().is_some());
+    }
+
+    #[test]
+    fn a_view_that_reads_no_usage_leaves_processes_readable() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+
+        // A view that needs only machine memory never reads proc_pid_rusage.
+        monitor.refresh(Needs {
+            system_memory: true,
+            ..Needs::NONE
+        });
+        let me = monitor.process(pid).expect("own process");
+        assert!(
+            me.readable,
+            "no read failed, so it is not marked unreadable"
+        );
+        assert_eq!(me.cpu, None);
+        assert_eq!(me.memory, None);
+
+        // Back in a view that reads usage, the first sample is a baseline;
+        // memory is current at once and the process is no longer unreadable.
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(me.readable);
+        assert_eq!(me.cpu, None, "the first read after the gap is a baseline");
+        assert!(me.memory.is_some_and(|memory| memory > 0));
+        assert_eq!(
+            monitor.group(me.group).unwrap().unreadable,
+            0,
+            "own process is readable"
+        );
+
+        // The next sample measures a real interval with a sane CPU figure.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        let cpu = me.cpu.expect("CPU measured after the baseline");
+        let cores = std::thread::available_parallelism()
+            .map(|count| count.get())
+            .unwrap_or(1) as f32;
+        assert!(
+            cpu.is_finite() && (0.0..=100.0 * cores).contains(&cpu),
+            "CPU {cpu}% is not a sane share of {cores} cores"
+        );
+        assert!(me.memory.is_some_and(|memory| memory > 0));
+    }
+
+    #[test]
+    fn keeping_rates_keeps_cpu_figures_and_machine_shares() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(ALL_NEEDS);
+        let cpu = monitor.process(pid).unwrap().cpu;
+        let shares = (
+            monitor.summary().cpu_user,
+            monitor.summary().cpu_system,
+            monitor.summary().cpu_idle,
+        );
+        assert!(cpu.is_some());
+        assert!(shares.0 + shares.1 + shares.2 > 0.0);
+
+        monitor.refresh_keeping_rates(ALL_NEEDS);
+        assert_eq!(monitor.process(pid).unwrap().cpu, cpu);
+        assert_eq!(
+            (
+                monitor.summary().cpu_user,
+                monitor.summary().cpu_system,
+                monitor.summary().cpu_idle,
+            ),
+            shares
+        );
+
+        // The next normal sample measures a fresh interval from the kept
+        // counters, with a fresh CPU figure and machine shares.
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        monitor.refresh(ALL_NEEDS);
+        assert!(monitor.process(pid).unwrap().cpu.is_some());
+        let total =
+            monitor.summary().cpu_user + monitor.summary().cpu_system + monitor.summary().cpu_idle;
+        assert!((total - 100.0).abs() < 0.5);
     }
 
     #[test]
