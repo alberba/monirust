@@ -43,6 +43,7 @@ use objc2_foundation::{
 use super::cells::Col;
 use super::quit;
 use super::rows::Row;
+use super::updater;
 use super::web;
 use super::whats_new;
 use super::window::{self, Ui};
@@ -284,6 +285,7 @@ pub struct Ivars {
     ui: OnceCell<Ui>,
     search: OnceCell<Retained<NSSearchField>>,
     filter_item: OnceCell<Retained<NSToolbarItem>>,
+    updater: updater::Runtime,
     timer: RefCell<Option<Retained<NSTimer>>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
@@ -361,6 +363,21 @@ define_class!(
         fn whats_new(&self, _sender: Option<&AnyObject>) {
             whats_new::show(self);
         }
+
+        #[unsafe(method(checkForUpdates:))]
+        fn check_for_updates(&self, _sender: Option<&AnyObject>) {
+            updater::check_manually(self);
+        }
+
+        #[unsafe(method(toggleAutomaticUpdates:))]
+        fn toggle_automatic_updates(&self, sender: Option<&AnyObject>) {
+            updater::toggle_automatic(sender);
+        }
+
+        #[unsafe(method(showUpdate:))]
+        fn show_update(&self, _sender: Option<&AnyObject>) {
+            updater::show_available(self);
+        }
     }
 
     unsafe impl NSObjectProtocol for Controller {}
@@ -381,6 +398,7 @@ define_class!(
             self.start_timer();
             NSApplication::sharedApplication(mtm).activate();
             whats_new::show_on_update(self, previous_install);
+            updater::check_at_launch(self);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
@@ -540,6 +558,8 @@ define_class!(
                     item.setAction(Some(sel!(quitProcess:)));
                 }
                 Some(item)
+            } else if identifier.isEqualToString(ns_string!("update")) {
+                Some(updater::toolbar_item(self, mtm))
             } else if identifier.isEqualToString(ns_string!("search")) {
                 let item = NSSearchToolbarItem::initWithItemIdentifier(
                     NSSearchToolbarItem::alloc(mtm),
@@ -593,18 +613,21 @@ define_class!(
 
         #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
         fn default_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
-            toolbar_items()
+            default_toolbar_items()
         }
 
         #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
         fn allowed_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
-            toolbar_items()
+            allowed_toolbar_items()
         }
     }
 
     unsafe impl NSMenuItemValidation for Controller {
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
+            if item.action() == Some(sel!(toggleAutomaticUpdates:)) {
+                item.setState(updater::automatic_menu_state());
+            }
             match item.action() {
                 Some(action) if action == sel!(toggleHideMacOS:) => {
                     let hidden = self.state().hidden.macos;
@@ -661,6 +684,7 @@ impl Controller {
             ui: OnceCell::new(),
             search: OnceCell::new(),
             filter_item: OnceCell::new(),
+            updater: updater::Runtime::new(),
             timer: RefCell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
@@ -676,6 +700,10 @@ impl Controller {
 
     pub fn state(&self) -> std::cell::Ref<'_, State> {
         self.ivars().state.borrow()
+    }
+
+    pub fn updater(&self) -> &updater::Runtime {
+        &self.ivars().updater
     }
 
     /// The right-click menu of the table.
@@ -1186,7 +1214,7 @@ impl Controller {
 /// Width of the toolbar's search field, in points.
 const SEARCH_WIDTH: f64 = 180.0;
 
-fn toolbar_items() -> Retained<NSArray<NSString>> {
+fn default_toolbar_items() -> Retained<NSArray<NSString>> {
     // SAFETY: reading an AppKit constant.
     let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
     NSArray::from_slice(&[
@@ -1207,6 +1235,18 @@ fn filter_menu_item(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained
             ns_string!(""),
         )
     }
+}
+
+fn allowed_toolbar_items() -> Retained<NSArray<NSString>> {
+    // SAFETY: reading an AppKit constant.
+    let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
+    NSArray::from_slice(&[
+        ns_string!("quit"),
+        space,
+        ns_string!("filter"),
+        ns_string!("search"),
+        ns_string!("update"),
+    ])
 }
 
 fn apply<T>(outline: &NSOutlineView, op: Op<T>, parent: Option<&AnyObject>) {
