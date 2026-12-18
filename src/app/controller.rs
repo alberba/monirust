@@ -661,7 +661,7 @@ define_class!(
                         }
                     }
                 }
-                Some(action) if action == sel!(whatsNew:) => {
+                Some(action) if action == sel!(whatsNew:) || action == sel!(checkForUpdates:) => {
                     self.ui().window.attachedSheet().is_none()
                 }
                 _ => true,

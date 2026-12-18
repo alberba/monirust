@@ -37,11 +37,35 @@ unsafe extern "C" {
     fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
 }
 
-/// Whether the automatic check at launch should run now. `last_checked` is
-/// seconds on a monotonic wall-clock scale (the app stores reference-date
-/// seconds).
+/// Whether the automatic check at launch should run now. `last_checked` and
+/// `now` are Unix seconds. A last check in the future (the clock was set
+/// back) counts as due, so checks never stop until the clock catches up.
 pub fn should_check_automatically(enabled: bool, last_checked: Option<f64>, now: f64) -> bool {
-    enabled && last_checked.is_none_or(|last| now - last >= CHECK_INTERVAL)
+    enabled && last_checked.is_none_or(|last| now < last || now - last >= CHECK_INTERVAL)
+}
+
+/// Removes staging folders (`.<bundle name>.update-*`) that an update
+/// interrupted by a quit or a crash left next to `bundle`. Call at launch,
+/// before any update of this run starts.
+pub fn remove_stale_staging(bundle: &Path) {
+    let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    let prefix = format!(".{name}.update-");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(&prefix))
+            && entry.file_type().is_ok_and(|kind| kind.is_dir())
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// Builds the update notice for a GitHub release, or `None` if the release
@@ -140,8 +164,8 @@ pub fn enclosing_app(executable: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Whether `bundle` is a directory whose parent folder can be written to,
-/// which is what replacing it requires.
+/// Whether `bundle` and its parent folder can both be written to, which is
+/// what replacing it requires.
 pub fn can_replace_bundle(bundle: &Path) -> bool {
     if !is_app_bundle(bundle) {
         return false;
@@ -149,11 +173,13 @@ pub fn can_replace_bundle(bundle: &Path) -> bool {
     let Some(parent) = bundle.parent() else {
         return false;
     };
-    let Ok(parent) = CString::new(parent.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `parent` is a valid NUL-terminated path.
-    unsafe { libc::access(parent.as_ptr(), libc::W_OK) == 0 }
+    [bundle, parent].iter().all(|path| {
+        let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `path` is a valid NUL-terminated path.
+        unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
+    })
 }
 
 /// The writable `.app` bundle around `executable`, if there is one.
@@ -260,6 +286,32 @@ mod tests {
     fn a_running_prerelease_is_compared_by_its_numbers() {
         assert!(is_newer_release("0.2.0-beta.1", "v0.3.0"));
         assert!(!is_newer_release("0.2.0-beta.1", "v0.2.0"));
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_stop_automatic_checks() {
+        assert!(should_check_automatically(
+            true,
+            Some(2_000_000.0),
+            1_000_000.0
+        ));
+    }
+
+    #[test]
+    fn stale_staging_folders_are_removed_and_nothing_else() {
+        let root =
+            std::env::temp_dir().join(format!("monirust-staging-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bundle = root.join("monirust.app");
+        let stale = root.join(".monirust.app.update-123-1");
+        let other = root.join(".other.app.update-123-1");
+        for dir in [&bundle, &stale, &other] {
+            std::fs::create_dir_all(dir.join("extract")).unwrap();
+        }
+        remove_stale_staging(&bundle);
+        let result = (bundle.is_dir(), stale.exists(), other.is_dir());
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(result, (true, false, true));
     }
 
     #[test]

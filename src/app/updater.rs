@@ -218,6 +218,9 @@ fn now_seconds() -> f64 {
 
 /// The single automatic check when the app opens, at most once a day.
 pub fn check_at_launch(controller: &Controller) {
+    if let Some(bundle) = update::current_replaceable_bundle() {
+        update::remove_stale_staging(&bundle);
+    }
     let now = now_seconds();
     if !update::should_check_automatically(automatic_checks_enabled(), last_checked(), now) {
         return;
@@ -479,7 +482,10 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
 
     if update::current_replaceable_bundle().is_some() {
         alert.addButtonWithTitle(ns_string!("Update"));
-        alert.addButtonWithTitle(ns_string!("Not Now"));
+        // NSAlert maps Escape only to buttons titled Cancel or Don't Save.
+        alert
+            .addButtonWithTitle(ns_string!("Not Now"))
+            .setKeyEquivalent(ns_string!("\u{1b}"));
         let this = controller.retain();
         let info = info.clone();
         let handler = RcBlock::new(move |response: NSModalResponse| {
