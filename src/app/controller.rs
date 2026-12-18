@@ -20,7 +20,7 @@ use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
+use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort};
 use monirust::sys::{self, Identity};
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
@@ -45,6 +45,7 @@ use objc2_foundation::{
 
 use super::cells::Col;
 use super::ignored;
+use super::info;
 use super::prefs;
 use super::quit;
 use super::rows::Row;
@@ -377,6 +378,8 @@ pub struct Ivars {
     /// True while the view's columns are being replaced, so delegate
     /// callbacks and notifications of the change do not persist half a view.
     syncing_view: Cell<bool>,
+    /// The information sheet attached to the window, if open.
+    info: RefCell<Option<info::Sheet>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
     samples: Cell<u64>,
@@ -506,6 +509,48 @@ define_class!(
         #[unsafe(method(showQuitFailure:))]
         fn show_quit_failure(&self, message: &NSString) {
             quit::show_failure(self, message);
+        }
+
+        #[unsafe(method(getInfo:))]
+        fn get_info(&self, sender: Option<&AnyObject>) {
+            let from_outline = sender
+                .and_then(|sender| sender.downcast_ref::<NSOutlineView>())
+                .is_some();
+            if from_outline {
+                info::open_double_click(self);
+            } else {
+                info::open_selected(self);
+            }
+        }
+
+        #[unsafe(method(getInfoClicked:))]
+        fn get_info_clicked(&self, _sender: Option<&AnyObject>) {
+            info::open_clicked(self);
+        }
+
+        #[unsafe(method(showInFinder:))]
+        fn show_in_finder(&self, _sender: Option<&AnyObject>) {
+            info::show_in_finder(self);
+        }
+
+        #[unsafe(method(copyInfo:))]
+        fn copy_info(&self, _sender: Option<&AnyObject>) {
+            info::copy(self);
+        }
+
+        #[unsafe(method(searchWebFromInfo:))]
+        fn search_web_from_info(&self, _sender: Option<&AnyObject>) {
+            info::search_web(self);
+        }
+
+        #[unsafe(method(quitFromInfo:))]
+        fn quit_from_info(&self, _sender: Option<&AnyObject>) {
+            info::quit(self);
+        }
+
+        #[unsafe(method(closeInfo:))]
+        fn close_info(&self, _sender: Option<&AnyObject>) {
+            info::close(self);
         }
 
         #[unsafe(method(whatsNew:))]
@@ -927,6 +972,8 @@ define_class!(
                     });
                     true
                 }
+                Some(action) if action == sel!(getInfo:) => info::can_open_selected(self),
+                Some(action) if action == sel!(getInfoClicked:) => info::can_open_clicked(self),
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
                 Some(action) if action == sel!(searchWeb:) => {
                     let name = self.target_row().and_then(|row| web::row_name(self, row));
@@ -1000,6 +1047,7 @@ impl Controller {
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
             syncing_view: Cell::new(false),
+            info: RefCell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
             rewritten: Cell::new(0),
@@ -1020,9 +1068,28 @@ impl Controller {
         &self.ivars().updater
     }
 
+    /// Locale decimal separator used for figures.
+    pub(super) fn decimal(&self) -> char {
+        self.ivars().state.borrow().decimal
+    }
+
+    /// Runs `f` on the information sheet slot, if any.
+    pub(super) fn info_mut<R>(&self, f: impl FnOnce(&mut Option<info::Sheet>) -> R) -> R {
+        f(&mut self.ivars().info.borrow_mut())
+    }
+
     /// The right-click menu of the table.
     pub fn context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
+        // SAFETY: `getInfoClicked:` takes a sender, as actions do.
+        let get_info = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Get Info"),
+                Some(sel!(getInfoClicked:)),
+                ns_string!(""),
+            )
+        };
         // SAFETY: `searchWeb:` takes a sender, as actions do.
         let search = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1033,7 +1100,11 @@ impl Controller {
             )
         };
         // SAFETY: the controller outlives the menu.
-        unsafe { search.setTarget(Some(self)) };
+        unsafe {
+            get_info.setTarget(Some(self));
+            search.setTarget(Some(self));
+        }
+        menu.addItem(&get_info);
         menu.addItem(&search);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         // SAFETY: `quitProcess:` takes a sender, as actions do.
@@ -1091,11 +1162,15 @@ impl Controller {
         self.refresh_sample(true, false);
     }
 
-    /// Samples for a view switch. When the last sample is younger than half
+    /// Samples at once for a change in what is shown: a view switch or an
+    /// opened information sheet. When the last sample is younger than half
     /// the refresh interval, measuring new rates over a few milliseconds would
     /// make % CPU and the machine CPU shares jump, so they keep their previous
-    /// values and the next timer sample measures a full interval.
-    fn refresh_for_switch(&self) {
+    /// values and the next timer sample measures a full interval. A full
+    /// sample restarts the timer so the next tick measures a whole interval
+    /// instead of what is left of it. It only samples and refreshes the UI;
+    /// it does not append history.
+    pub(super) fn refresh_for_display_change(&self) {
         let keep_rates = self
             .state()
             .monitor
@@ -1103,11 +1178,22 @@ impl Controller {
             .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
         self.refresh_sample(false, keep_rates);
         if !keep_rates {
-            // That was a full sample: restart the timer so the next one
-            // measures a whole interval instead of what is left of it.
             self.stop_timer();
             self.start_timer();
         }
+    }
+
+    /// Figures to sample: the current view's, plus what an open information
+    /// sheet still shows live (none after it shows an exit).
+    fn refresh_needs(&self) -> Needs {
+        let needs = self.state().view().needs();
+        let sheet = self
+            .ivars()
+            .info
+            .borrow()
+            .as_ref()
+            .and_then(info::Sheet::live_needs);
+        sheet.map_or(needs, |sheet_needs| needs.union(sheet_needs))
     }
 
     fn refresh_sample(&self, record_history: bool, keep_rates: bool) {
@@ -1115,7 +1201,7 @@ impl Controller {
             let started = std::time::Instant::now();
             self.ivars().steps.set(0);
             self.ivars().rewritten.set(0);
-            let needs = self.state().view().needs();
+            let needs = self.refresh_needs();
             {
                 let mut state = self.ivars().state.borrow_mut();
                 if keep_rates {
@@ -1129,6 +1215,7 @@ impl Controller {
             self.update_cells();
             self.update_summary(record_history);
             self.update_abandoned_toolbar();
+            info::update(self);
             self.ivars().state.borrow_mut().prune();
             let samples = self.ivars().samples.get() + 1;
             self.ivars().samples.set(samples);
@@ -1295,6 +1382,7 @@ impl Controller {
             self.update_summary(false);
             self.update_filter_item();
             self.update_abandoned_toolbar();
+            info::update(self);
         });
     }
 
@@ -1715,7 +1803,7 @@ impl Controller {
         if !sampling {
             return;
         }
-        self.refresh_for_switch();
+        self.refresh_for_display_change();
         self.restore_outline(saved);
         if !old_needs.system_cpu && new_needs.system_cpu {
             // The first machine CPU sample after another view is only a
