@@ -4,8 +4,9 @@
 //! Everything here works without root. For processes owned by another user
 //! the kernel refuses [`usage`], so callers must treat it as optional.
 
-use std::ffi::{CStr, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
+use std::ptr;
 
 use libc::{c_int, pid_t};
 
@@ -248,6 +249,18 @@ pub struct Usage {
     pub footprint: u64,
     /// Start time on the [`now_ns`] clock.
     pub start_ns: u64,
+    /// Cumulative bytes read from storage by the process since it started.
+    pub disk_bytes_read: u64,
+    /// Cumulative bytes written to storage by the process since it started.
+    pub disk_bytes_written: u64,
+}
+
+/// Cumulative block-storage bytes read and written since boot, summed over
+/// the machine's `IOBlockStorageDriver` services.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskStats {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
 }
 
 /// What [`process_strings`] reads from a process's `KERN_PROCARGS2` block.
@@ -476,6 +489,8 @@ pub fn usage(pid: pid_t) -> Option<Usage> {
         cpu_ns: ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
         footprint: info.ri_phys_footprint,
         start_ns: ticks_to_ns(info.ri_proc_start_abstime),
+        disk_bytes_read: info.ri_diskio_bytesread,
+        disk_bytes_written: info.ri_diskio_byteswritten,
     })
 }
 
@@ -1029,6 +1044,153 @@ fn page_size() -> u64 {
     u64::try_from(size).unwrap_or(4096)
 }
 
+/// Cumulative bytes read and written by the machine's block-storage drivers
+/// since boot, from IOKit's `IOBlockStorageDriver` statistics. `None` when
+/// IOKit exposes no statistics.
+pub fn disk_stats() -> Option<DiskStats> {
+    // SAFETY: the C string is NUL-terminated; `IOServiceMatching` returns a
+    // matching dictionary owned by the caller.
+    let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
+    if matching.is_null() {
+        return None;
+    }
+    let mut iterator = 0u32;
+    // SAFETY: `matching` is a matching dictionary (consumed by the call) and
+    // `iterator` is a valid out-pointer.
+    let status = unsafe { IOServiceGetMatchingServices(0, matching, &mut iterator) };
+    if status != 0 {
+        return None;
+    }
+    let mut stats = DiskStats::default();
+    let mut found = false;
+    loop {
+        // SAFETY: `iterator` is a valid IOKit iterator; it returns 0 at the end.
+        let entry = unsafe { IOIteratorNext(iterator) };
+        if entry == 0 {
+            break;
+        }
+        if let Some((bytes_read, bytes_written)) = storage_statistics(entry) {
+            stats.bytes_read = stats.bytes_read.saturating_add(bytes_read);
+            stats.bytes_written = stats.bytes_written.saturating_add(bytes_written);
+            found = true;
+        }
+        // SAFETY: `entry` came from `IOIteratorNext` and is not used afterwards.
+        unsafe { IOObjectRelease(entry) };
+    }
+    // SAFETY: `iterator` came from `IOServiceGetMatchingServices`.
+    unsafe { IOObjectRelease(iterator) };
+    found.then_some(stats)
+}
+
+/// Reads the cumulative read and written bytes of one `IOBlockStorageDriver`
+/// entry from its `Statistics` dictionary.
+fn storage_statistics(entry: u32) -> Option<(u64, u64)> {
+    let key = cf_string("Statistics")?;
+    // SAFETY: `entry` is a registry entry, `key` is a CFString and a null
+    // allocator asks for the default one; the returned property is +1.
+    let raw = unsafe { IORegistryEntryCreateCFProperty(entry, key.0, ptr::null(), 0) };
+    if raw.is_null() {
+        return None;
+    }
+    let property = Owned(raw);
+    // SAFETY: both are plain CoreFoundation type IDs.
+    if unsafe { CFGetTypeID(property.0) } != unsafe { CFDictionaryGetTypeID() } {
+        return None;
+    }
+    let bytes_read = dictionary_u64(property.0, "Bytes (Read)")?;
+    let bytes_written = dictionary_u64(property.0, "Bytes (Write)")?;
+    Some((bytes_read, bytes_written))
+}
+
+fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
+    let key = cf_string(key)?;
+    // SAFETY: `dictionary` is a CFDictionary and `key.0` is a CFString.
+    let value = unsafe { CFDictionaryGetValue(dictionary, key.0) };
+    if value.is_null() {
+        return None;
+    }
+    // SAFETY: both are plain CoreFoundation type IDs.
+    if unsafe { CFGetTypeID(value) } != unsafe { CFNumberGetTypeID() } {
+        return None;
+    }
+    let mut number = 0i64;
+    // SAFETY: `value` is a CFNumber and `number` is writable for the
+    // 64-bit signed integer type requested.
+    let ok = unsafe {
+        CFNumberGetValue(
+            value,
+            K_CF_NUMBER_SINT64_TYPE,
+            (&raw mut number).cast::<c_void>(),
+        )
+    };
+    if ok == 0 || number < 0 {
+        return None;
+    }
+    u64::try_from(number).ok()
+}
+
+type CFTypeRef = *const c_void;
+type CFDictionaryRef = *const c_void;
+type CFStringRef = *const c_void;
+type CFAllocatorRef = *const c_void;
+type CFStringEncoding = u32;
+type IOObject = u32;
+const UTF8: CFStringEncoding = 0x0800_0100;
+/// `kCFNumberSInt64Type` from `<CoreFoundation/CFNumber.h>`.
+const K_CF_NUMBER_SINT64_TYPE: isize = 4;
+
+fn cf_string(text: &str) -> Option<Owned> {
+    let text = CString::new(text).ok()?;
+    // SAFETY: `text` is NUL-terminated and UTF-8 is a valid encoding.
+    let raw = unsafe { CFStringCreateWithCString(ptr::null(), text.as_ptr(), UTF8) };
+    (!raw.is_null()).then_some(Owned(raw))
+}
+
+/// A +1 CoreFoundation object released on drop.
+struct Owned(CFTypeRef);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a +1 CoreFoundation object.
+            unsafe { CFRelease(self.0) }
+        }
+    }
+}
+
+#[link(name = "IOKit", kind = "framework")]
+unsafe extern "C" {
+    fn IOServiceMatching(name: *const c_char) -> CFDictionaryRef;
+    fn IOServiceGetMatchingServices(
+        main_port: u32,
+        matching: CFDictionaryRef,
+        existing: *mut u32,
+    ) -> c_int;
+    fn IOIteratorNext(iterator: u32) -> IOObject;
+    fn IORegistryEntryCreateCFProperty(
+        entry: IOObject,
+        key: CFStringRef,
+        allocator: CFAllocatorRef,
+        options: u32,
+    ) -> CFTypeRef;
+    fn IOObjectRelease(object: IOObject) -> c_int;
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFStringCreateWithCString(
+        allocator: CFAllocatorRef,
+        c_str: *const c_char,
+        encoding: CFStringEncoding,
+    ) -> CFStringRef;
+    fn CFDictionaryGetValue(dictionary: CFDictionaryRef, key: CFStringRef) -> CFTypeRef;
+    fn CFGetTypeID(cf: CFTypeRef) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
+    fn CFNumberGetValue(number: CFTypeRef, number_type: isize, value_ptr: *mut c_void) -> u8;
+    fn CFRelease(cf: CFTypeRef);
+}
+
 /// Reads a fixed-size sysctl value by name.
 fn sysctl_value<T>(name: &CStr) -> Option<T> {
     let mut value = MaybeUninit::<T>::zeroed();
@@ -1157,6 +1319,27 @@ mod tests {
         // launchd belongs to root: its task figures are not disclosed.
         assert_eq!(threads(1), None);
         assert_eq!(compressed(1), None);
+    }
+
+    #[test]
+    fn reads_machine_and_process_disk_counters() {
+        let stats = disk_stats().expect("IOBlockStorageDriver statistics");
+        assert!(stats.bytes_read > 0 || stats.bytes_written > 0);
+        let pid = std::process::id() as pid_t;
+        let before = usage(pid).expect("own usage");
+        let path = std::env::temp_dir().join(format!("monirust-test-disk-{pid}"));
+        let mut file = std::fs::File::create(&path).expect("temp file");
+        use std::io::Write;
+        file.write_all(&[0x5a; 1024 * 1024]).expect("write");
+        file.sync_all().expect("sync");
+        drop(file);
+        let after = usage(pid).expect("own usage");
+        let _ = std::fs::remove_file(&path);
+        assert!(after.disk_bytes_written >= before.disk_bytes_written);
+        assert!(
+            after.disk_bytes_written > before.disk_bytes_written,
+            "writing a file counts toward the process's disk bytes"
+        );
     }
 
     #[test]
