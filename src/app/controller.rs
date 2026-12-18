@@ -563,29 +563,43 @@ define_class!(
         fn will_terminate(&self, _notification: &NSNotification) {
             self.persist_columns();
         }
+
+        #[unsafe(method(applicationDidHide:))]
+        fn did_hide(&self, _notification: &NSNotification) {
+            self.pause_sampling();
+        }
+
+        #[unsafe(method(applicationDidUnhide:))]
+        fn did_unhide(&self, _notification: &NSNotification) {
+            self.resume_sampling();
+        }
     }
 
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _notification: &NSNotification) {
             if self.window_visible() {
-                self.update_filter_item();
-                if self.ivars().timer.borrow().is_none() {
-                    // Memory is current at once. CPU figures need two samples
-                    // a short time apart: the first would average the whole
-                    // time hidden, so it is only a baseline.
-                    self.ivars().state.borrow_mut().monitor.resume();
-                    self.refresh();
-                    let pending = self.ivars().state.borrow_mut().pending_outline.take();
-                    if let Some(saved) = pending {
-                        self.restore_outline(saved);
-                    }
-                    self.refresh_after(RESUME_DELAY);
-                    self.start_timer();
-                }
+                self.resume_sampling();
             } else {
-                self.stop_timer();
+                self.pause_sampling();
             }
+        }
+
+        #[unsafe(method(windowDidResize:))]
+        fn window_did_resize(&self, _notification: &NSNotification) {
+            if let Some(ui) = self.ivars().ui.get() {
+                window::layout_summary(ui);
+            }
+        }
+
+        #[unsafe(method(windowDidMiniaturize:))]
+        fn window_did_miniaturize(&self, _notification: &NSNotification) {
+            self.pause_sampling();
+        }
+
+        #[unsafe(method(windowDidDeminiaturize:))]
+        fn window_did_deminiaturize(&self, _notification: &NSNotification) {
+            self.resume_sampling();
         }
 
         #[unsafe(method(windowDidEndLiveResize:))]
@@ -1305,6 +1319,36 @@ impl Controller {
         item.setToolTip(Some(&NSString::from_str(tip)));
     }
 
+    fn pause_sampling(&self) {
+        self.stop_timer();
+    }
+
+    /// Starts sampling again after the window becomes visible (from being
+    /// occluded, hidden or minimised). History starts empty whenever the
+    /// window becomes visible again. Memory is current at once; CPU figures
+    /// need two samples a short time apart, so the first is only a baseline.
+    fn resume_sampling(&self) {
+        if self.ivars().timer.borrow().is_some() {
+            return;
+        }
+        let Some(ui) = self.ivars().ui.get() else {
+            return;
+        };
+        if !ui.window.isVisible() {
+            return;
+        }
+        self.update_filter_item();
+        window::clear_graph_history(&ui.summary.borrow());
+        self.ivars().state.borrow_mut().monitor.resume();
+        self.refresh();
+        let pending = self.ivars().state.borrow_mut().pending_outline.take();
+        if let Some(saved) = pending {
+            self.restore_outline(saved);
+        }
+        self.refresh_after(RESUME_DELAY);
+        self.start_timer();
+    }
+
     /// Brings the outline's rows in line with the monitor without reloading.
     ///
     /// Each step is applied to our copy of the row lists right before the
@@ -1541,6 +1585,10 @@ impl Controller {
             state.summary_text[index].clone_from(text);
             state.summary_labels[index].clone_from(labels);
         }
+        // One point per sample for each graph of the current view.
+        for (kind, graph) in &bar.graphs {
+            graph.push(kind.reading(&summary));
+        }
     }
 
     /// While searching, opens the groups shown only for some of their
@@ -1641,7 +1689,7 @@ impl Controller {
         }
         self.sync_view_controls();
         self.apply_view_columns(&columns, sort);
-        window::replace_summary(self.ui(), view.panels, self.mtm());
+        window::replace_summary(self.ui(), view, self.mtm());
         if !sampling {
             return;
         }
