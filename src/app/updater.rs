@@ -501,6 +501,7 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
             }
         });
         alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
+        whats_new::scroll_to_top(&view);
     } else {
         let manual = manual_command_view(mtm);
         let notes_max = (window_height * 0.6 - MANUAL_COMMAND_HEIGHT - ACCESSORY_GAP).max(120.0);
@@ -517,6 +518,7 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
         alert.setAccessoryView(Some(&container));
         alert.addButtonWithTitle(ns_string!("OK"));
         alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+        whats_new::scroll_to_top(&notes_view);
     }
 }
 

@@ -8,10 +8,10 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadOnly};
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSBorderType, NSColor, NSFont, NSFontAttributeName,
+    NSAlert, NSAlertStyle, NSBorderType, NSColor, NSControlSize, NSFont, NSFontAttributeName,
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode, NSLinkAttributeName,
-    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSTextAlignment,
-    NSTextTab, NSTextTabOptionKey, NSTextView, NSView, NSWindow,
+    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSScroller,
+    NSScrollerStyle, NSTextAlignment, NSTextTab, NSTextTabOptionKey, NSTextView, NSView, NSWindow,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect,
@@ -99,6 +99,19 @@ pub fn present(window: &NSWindow, mtm: MainThreadMarker, version: &str, notes: &
     alert.setAccessoryView(Some(&view));
     alert.addButtonWithTitle(ns_string!("OK"));
     alert.beginSheetModalForWindow_completionHandler(window, None);
+    scroll_to_top(&view);
+}
+
+/// Shows the top of a notes view from [`notes_view`]. Call right after
+/// `beginSheetModalForWindow`: ordering the sheet in focuses the selectable
+/// text and starts an animated scroll that centres it in the clip view, and
+/// scrolling here cancels that animation.
+pub fn scroll_to_top(view: &NSView) {
+    if let Some(scroll) = view.downcast_ref::<NSScrollView>() {
+        let clip = scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(0.0, 0.0));
+        scroll.reflectScrolledClipView(&clip);
+    }
 }
 
 /// Builds the reusable notes list: one bulleted entry per change, with a
@@ -137,15 +150,35 @@ pub fn notes_view(mtm: MainThreadMarker, notes: &str, max_height: f64) -> Retain
     container.setHeightTracksTextView(false);
     container.setContainerSize(NSSize::new(NOTES_WIDTH, 100_000.0));
     let layout = unsafe { text.layoutManager() }.expect("NSTextView has a layout manager");
-    layout.ensureLayoutForTextContainer(&container);
-    let used = layout.usedRectForTextContainer(&container);
-    let height = used.size.height.ceil().max(1.0);
-    container.setContainerSize(NSSize::new(NOTES_WIDTH, height));
+    let height_at = |width: f64| {
+        container.setContainerSize(NSSize::new(width, 100_000.0));
+        layout.ensureLayoutForTextContainer(&container);
+        layout
+            .usedRectForTextContainer(&container)
+            .size
+            .height
+            .ceil()
+            .max(1.0)
+    };
+    let mut width = NOTES_WIDTH;
+    let mut height = height_at(width);
+    if height > max_height {
+        // The vertical scroller takes its width from the clip view, so lay
+        // the text out narrower or the ends of long lines are cut off.
+        let scroller = NSScroller::scrollerWidthForControlSize_scrollerStyle(
+            NSControlSize::Regular,
+            NSScrollerStyle::Legacy,
+            mtm,
+        );
+        width = NOTES_WIDTH - scroller;
+        height = height_at(width);
+    }
+    container.setContainerSize(NSSize::new(width, height));
     text.setFrame(NSRect::new(
         NSPoint::new(0.0, 0.0),
-        NSSize::new(NOTES_WIDTH, height),
+        NSSize::new(width, height),
     ));
-    text.setMaxSize(NSSize::new(NOTES_WIDTH, height));
+    text.setMaxSize(NSSize::new(width, height));
     // Replacing the text leaves the selection at its end; the sheet makes the
     // selectable text first responder and would scroll that end into view.
     text.setSelectedRange(NSRange::new(0, 0));
@@ -164,9 +197,6 @@ pub fn notes_view(mtm: MainThreadMarker, notes: &str, max_height: f64) -> Retain
         scroll.setHasHorizontalScroller(false);
         scroll.setAutohidesScrollers(true);
         scroll.setDocumentView(Some(&text));
-        let clip = scroll.contentView();
-        clip.scrollToPoint(NSPoint::new(0.0, 0.0));
-        scroll.reflectScrolledClipView(&clip);
         // SAFETY: NSScrollView is a kind of NSView.
         unsafe { Retained::cast_unchecked::<NSView>(scroll) }
     }
