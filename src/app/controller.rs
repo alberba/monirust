@@ -45,6 +45,7 @@ use objc2_foundation::{
 
 use super::cells::Col;
 use super::ignored;
+use super::info;
 use super::prefs;
 use super::quit;
 use super::rows::Row;
@@ -377,6 +378,8 @@ pub struct Ivars {
     /// True while the view's columns are being replaced, so delegate
     /// callbacks and notifications of the change do not persist half a view.
     syncing_view: Cell<bool>,
+    /// The information sheet attached to the window, if open.
+    info: RefCell<Option<info::Sheet>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
     samples: Cell<u64>,
@@ -506,6 +509,43 @@ define_class!(
         #[unsafe(method(showQuitFailure:))]
         fn show_quit_failure(&self, message: &NSString) {
             quit::show_failure(self, message);
+        }
+
+        #[unsafe(method(getInfo:))]
+        fn get_info(&self, sender: Option<&AnyObject>) {
+            let from_outline = sender
+                .and_then(|sender| sender.downcast_ref::<NSOutlineView>())
+                .is_some();
+            if from_outline {
+                info::open_double_click(self);
+            } else {
+                info::open_selected(self);
+            }
+        }
+
+        #[unsafe(method(getInfoClicked:))]
+        fn get_info_clicked(&self, _sender: Option<&AnyObject>) {
+            info::open_clicked(self);
+        }
+
+        #[unsafe(method(showInFinder:))]
+        fn show_in_finder(&self, _sender: Option<&AnyObject>) {
+            info::show_in_finder(self);
+        }
+
+        #[unsafe(method(copyInfo:))]
+        fn copy_info(&self, _sender: Option<&AnyObject>) {
+            info::copy(self);
+        }
+
+        #[unsafe(method(quitFromInfo:))]
+        fn quit_from_info(&self, _sender: Option<&AnyObject>) {
+            info::quit(self);
+        }
+
+        #[unsafe(method(closeInfo:))]
+        fn close_info(&self, _sender: Option<&AnyObject>) {
+            info::close(self);
         }
 
         #[unsafe(method(whatsNew:))]
@@ -927,6 +967,8 @@ define_class!(
                     });
                     true
                 }
+                Some(action) if action == sel!(getInfo:) => info::can_open_selected(self),
+                Some(action) if action == sel!(getInfoClicked:) => info::can_open_clicked(self),
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
                 Some(action) if action == sel!(searchWeb:) => {
                     let name = self.target_row().and_then(|row| web::row_name(self, row));
@@ -1000,6 +1042,7 @@ impl Controller {
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
             syncing_view: Cell::new(false),
+            info: RefCell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
             rewritten: Cell::new(0),
@@ -1020,9 +1063,28 @@ impl Controller {
         &self.ivars().updater
     }
 
+    /// Locale decimal separator used for figures.
+    pub(super) fn decimal(&self) -> char {
+        self.ivars().state.borrow().decimal
+    }
+
+    /// Runs `f` on the information sheet slot, if any.
+    pub(super) fn info_mut<R>(&self, f: impl FnOnce(&mut Option<info::Sheet>) -> R) -> R {
+        f(&mut self.ivars().info.borrow_mut())
+    }
+
     /// The right-click menu of the table.
     pub fn context_menu(&self, mtm: MainThreadMarker) -> Retained<NSMenu> {
         let menu = NSMenu::new(mtm);
+        // SAFETY: `getInfoClicked:` takes a sender, as actions do.
+        let get_info = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                ns_string!("Get Info"),
+                Some(sel!(getInfoClicked:)),
+                ns_string!(""),
+            )
+        };
         // SAFETY: `searchWeb:` takes a sender, as actions do.
         let search = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
@@ -1033,7 +1095,11 @@ impl Controller {
             )
         };
         // SAFETY: the controller outlives the menu.
-        unsafe { search.setTarget(Some(self)) };
+        unsafe {
+            get_info.setTarget(Some(self));
+            search.setTarget(Some(self));
+        }
+        menu.addItem(&get_info);
         menu.addItem(&search);
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         // SAFETY: `quitProcess:` takes a sender, as actions do.
@@ -1129,6 +1195,7 @@ impl Controller {
             self.update_cells();
             self.update_summary(record_history);
             self.update_abandoned_toolbar();
+            info::update(self);
             self.ivars().state.borrow_mut().prune();
             let samples = self.ivars().samples.get() + 1;
             self.ivars().samples.set(samples);

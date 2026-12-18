@@ -1,0 +1,1085 @@
+//! Information sheet for a process or a group row.
+//!
+//! The sheet is attached to the main window and updates its live figures on
+//! every sample while it is open. Anything macOS only discloses for the
+//! current user, and the extra reads (arguments, threads, parent and
+//! responsible process), are read only for the row whose sheet is open.
+
+use std::cell::Cell;
+
+use block2::RcBlock;
+use libc::pid_t;
+use monirust::format::{Cpu, MISSING, Memory};
+use monirust::group::Kind;
+use monirust::monitor::GroupId;
+use monirust::sys::{self, Identity};
+use objc2::rc::Retained;
+use objc2::{MainThreadOnly, Message, sel};
+use objc2_app_kit::{
+    NSApplication, NSBackingStoreType, NSBorderType, NSButton, NSColor, NSEventModifierFlags,
+    NSFont, NSFontWeight, NSFontWeightRegular, NSFontWeightSemibold, NSLineBreakMode,
+    NSModalResponse, NSPasteboard, NSPasteboardTypeString, NSScrollView, NSTextAlignment,
+    NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSArray, NSBundle, NSDate, NSDateFormatter, NSDateFormatterStyle, NSPoint,
+    NSRect, NSSize, NSString, NSURL, ns_string,
+};
+
+use super::controller::Controller;
+use super::quit;
+use super::rows::Row;
+
+const WIDTH: f64 = 600.0;
+const MARGIN: f64 = 24.0;
+const LABEL_WIDTH: f64 = 140.0;
+const GAP: f64 = 12.0;
+const VALUE_WIDTH: f64 = WIDTH - 2.0 * MARGIN - LABEL_WIDTH - GAP;
+const TOP_MARGIN: f64 = 16.0;
+const BOTTOM_MARGIN: f64 = 16.0;
+const TITLE_HEIGHT: f64 = 20.0;
+const SUBTITLE_HEIGHT: f64 = 16.0;
+const STATUS_HEIGHT: f64 = 17.0;
+const SECTION_HEIGHT: f64 = 16.0;
+const ROW_GAP: f64 = 2.0;
+const SECTION_GAP: f64 = 12.0;
+const BUTTON_HEIGHT: f64 = 28.0;
+const BUTTON_GAP: f64 = 8.0;
+const BUTTON_TOP_GAP: f64 = 14.0;
+/// Taller content (long arguments, for example) scrolls inside the sheet.
+const MAX_HEIGHT: f64 = 560.0;
+const FIELDS_BOTTOM_PADDING: f64 = 4.0;
+
+/// The sheet state kept in the controller while it is attached.
+pub struct Sheet {
+    id: u64,
+    window: Retained<NSWindow>,
+    row: Row,
+    target: Target,
+    live: Vec<(LiveField, Retained<NSTextField>)>,
+    status: Retained<NSTextField>,
+    quit_button: Retained<NSButton>,
+    sections: Vec<SectionRefs>,
+    finder_path: Option<String>,
+    exit_message: &'static str,
+    decimal: char,
+    exited: bool,
+}
+
+enum Target {
+    Process {
+        pid: pid_t,
+        identity: Identity,
+        start_ns: Option<u64>,
+    },
+    Group {
+        id: GroupId,
+    },
+}
+
+struct SectionRefs {
+    title: &'static str,
+    fields: Vec<(&'static str, Retained<NSTextField>)>,
+}
+
+#[derive(Clone, Copy)]
+enum LiveField {
+    Cpu,
+    CpuTime,
+    Memory,
+    Threads,
+    RunningTime,
+    Processes,
+    GroupCpu,
+    GroupMemory,
+    GroupCpuTime,
+}
+
+struct FieldData {
+    label: &'static str,
+    value: String,
+    live: Option<LiveField>,
+    numeric: bool,
+}
+
+struct SectionData {
+    title: &'static str,
+    fields: Vec<FieldData>,
+}
+
+struct Content {
+    title: String,
+    subtitle: String,
+    sections: Vec<SectionData>,
+    target: Target,
+    finder_path: Option<String>,
+    exit_message: &'static str,
+}
+
+thread_local! {
+    static NEXT_SHEET: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_id() -> u64 {
+    NEXT_SHEET.with(|next| {
+        let id = next.get();
+        next.set(id + 1);
+        id
+    })
+}
+
+/// Opens the sheet for the selected row, if there is one.
+pub fn open_selected(controller: &Controller) {
+    let row = {
+        let outline = &controller.ui().outline;
+        single_row(outline, outline.selectedRow())
+    };
+    if let Some(row) = row {
+        open(controller, row);
+    }
+}
+
+/// Opens the sheet for the clicked row, else the selected one.
+pub fn open_clicked(controller: &Controller) {
+    let row = {
+        let outline = &controller.ui().outline;
+        let clicked = outline.clickedRow();
+        if clicked >= 0 {
+            single_row(outline, clicked)
+        } else {
+            single_row(outline, outline.selectedRow())
+        }
+    };
+    if let Some(row) = row {
+        open(controller, row);
+    }
+}
+
+/// Opens the sheet for a double-clicked row. A double click on a group's
+/// disclosure triangle keeps expanding or collapsing it.
+pub fn open_double_click(controller: &Controller) {
+    let outline = &controller.ui().outline;
+    let index = outline.clickedRow();
+    let Some(row) = single_row(outline, index) else {
+        return;
+    };
+    if matches!(row, Row::Group(_))
+        && let Some(event) = NSApplication::sharedApplication(controller.mtm()).currentEvent()
+        && matches!(
+            event.r#type(),
+            objc2_app_kit::NSEventType::LeftMouseDown | objc2_app_kit::NSEventType::LeftMouseUp
+        )
+    {
+        let point = outline.convertPoint_fromView(event.locationInWindow(), None);
+        let cell = outline.frameOfOutlineCellAtRow(index);
+        let in_cell = point.x >= cell.origin.x
+            && point.x <= cell.origin.x + cell.size.width
+            && point.y >= cell.origin.y
+            && point.y <= cell.origin.y + cell.size.height;
+        if in_cell {
+            return;
+        }
+    }
+    open(controller, row);
+}
+
+/// Whether Get Info can run on the selected row right now.
+pub fn can_open_selected(controller: &Controller) -> bool {
+    if controller.ui().window.attachedSheet().is_some() {
+        return false;
+    }
+    let outline = &controller.ui().outline;
+    single_row(outline, outline.selectedRow()).is_some_and(|row| exists(controller, row))
+}
+
+/// Whether Get Info can run on the clicked (or selected) row right now.
+pub fn can_open_clicked(controller: &Controller) -> bool {
+    if controller.ui().window.attachedSheet().is_some() {
+        return false;
+    }
+    let outline = &controller.ui().outline;
+    let index = if outline.clickedRow() >= 0 {
+        outline.clickedRow()
+    } else {
+        outline.selectedRow()
+    };
+    single_row(outline, index).is_some_and(|row| exists(controller, row))
+}
+
+fn single_row(outline: &objc2_app_kit::NSOutlineView, index: isize) -> Option<Row> {
+    if index < 0 {
+        return None;
+    }
+    let item = outline.itemAtRow(index)?;
+    Row::from_item(&item)
+}
+
+fn exists(controller: &Controller, row: Row) -> bool {
+    let state = controller.state();
+    match row {
+        Row::Group(id) => state.monitor.group(id).is_some(),
+        Row::Process(pid) => state.monitor.process(pid).is_some(),
+    }
+}
+
+fn open(controller: &Controller, row: Row) {
+    let window = &controller.ui().window;
+    if window.attachedSheet().is_some() || !exists(controller, row) {
+        return;
+    }
+    let Some(content) = build_content(controller, row) else {
+        return;
+    };
+    let sheet = build_sheet(controller, content, row);
+    let id = sheet.id;
+    let sheet_window = sheet.window.clone();
+    controller.info_mut(|slot| *slot = Some(sheet));
+    update(controller);
+
+    let this = controller.retain();
+    let handler = RcBlock::new(move |_response: NSModalResponse| {
+        this.info_mut(|slot| {
+            if slot.as_ref().is_some_and(|sheet| sheet.id == id) {
+                *slot = None;
+            }
+        });
+    });
+    window.beginSheet_completionHandler(&sheet_window, Some(&handler));
+}
+
+/// Sends the Close action to the sheet.
+pub fn close(controller: &Controller) {
+    let window = controller.info_mut(|slot| slot.as_ref().map(|sheet| sheet.window.clone()));
+    if let Some(window) = window
+        && let Some(parent) = window.sheetParent()
+    {
+        parent.endSheet(&window);
+    }
+}
+
+/// Shows the executable or app bundle in Finder.
+pub fn show_in_finder(controller: &Controller) {
+    let path =
+        controller.info_mut(|slot| slot.as_ref().and_then(|sheet| sheet.finder_path.clone()));
+    let Some(path) = path else {
+        return;
+    };
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
+    let urls = NSArray::from_retained_slice(&[url]);
+    NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
+}
+
+/// Copies every field, with its section and label, as plain text.
+pub fn copy(controller: &Controller) {
+    let text = controller.info_mut(|slot| slot.as_ref().map(sheet_text));
+    if let Some(text) = text {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.setString_forType(&NSString::from_str(&text), unsafe {
+            NSPasteboardTypeString
+        });
+    }
+}
+
+fn sheet_text(sheet: &Sheet) -> String {
+    let mut text = String::new();
+    for (index, section) in sheet.sections.iter().enumerate() {
+        if index > 0 {
+            text.push('\n');
+        }
+        text.push_str(section.title);
+        text.push('\n');
+        for (label, field) in &section.fields {
+            text.push_str(label);
+            text.push_str(": ");
+            text.push_str(&field.stringValue().to_string());
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Closes the sheet and opens the existing quit confirmation for its row.
+pub fn quit(controller: &Controller) {
+    let Some(row) = controller.info_mut(|slot| slot.as_ref().map(|sheet| sheet.row)) else {
+        return;
+    };
+    close(controller);
+    quit::confirm_row(controller, row);
+}
+
+/// Updates the live fields of the open sheet, or marks it exited.
+pub fn update(controller: &Controller) {
+    controller.info_mut(|slot| {
+        let Some(sheet) = slot.as_mut() else {
+            return;
+        };
+        if sheet.exited {
+            return;
+        }
+        let state = controller.state();
+        let alive = match sheet.target {
+            Target::Process { pid, identity, .. } => state
+                .monitor
+                .process(pid)
+                .is_some_and(|process| process.identity == identity),
+            Target::Group { id } => state.monitor.group(id).is_some(),
+        };
+        if !alive {
+            sheet.exited = true;
+            sheet
+                .status
+                .setStringValue(&NSString::from_str(sheet.exit_message));
+            sheet.status.setHidden(false);
+            sheet.quit_button.setEnabled(false);
+            return;
+        }
+        let decimal = sheet.decimal;
+        for (kind, field) in &sheet.live {
+            let value = live_value(&state, &sheet.target, *kind, decimal);
+            field.setTextColor(Some(&value_color(&value)));
+            if field.stringValue().to_string() != value {
+                field.setStringValue(&NSString::from_str(&value));
+            }
+        }
+        let can_quit = quit::can_quit_row(controller, sheet.row);
+        sheet.quit_button.setEnabled(can_quit);
+    });
+}
+
+fn live_value(
+    state: &super::controller::State,
+    target: &Target,
+    field: LiveField,
+    decimal: char,
+) -> String {
+    let format_cpu = |cpu: Option<f32>| match cpu {
+        Some(cpu) => {
+            let mut out = String::new();
+            Cpu::new(cpu).write(&mut out, decimal);
+            out
+        }
+        None => MISSING.to_owned(),
+    };
+    let format_memory = |memory: Option<u64>| match memory {
+        Some(bytes) => {
+            let mut out = String::new();
+            Memory::new(bytes).write(&mut out, decimal);
+            out
+        }
+        None => MISSING.to_owned(),
+    };
+    match target {
+        Target::Process { pid, start_ns, .. } => {
+            let process = state.monitor.process(*pid);
+            match field {
+                LiveField::Cpu => format_cpu(process.and_then(|process| process.cpu)),
+                LiveField::CpuTime => sys::usage(*pid).map_or_else(
+                    || MISSING.to_owned(),
+                    |usage| format_cpu_time(usage.cpu_ns, decimal),
+                ),
+                LiveField::Memory => format_memory(process.and_then(|process| process.memory)),
+                LiveField::Threads => sys::thread_count(*pid)
+                    .map_or_else(|| MISSING.to_owned(), |count| count.to_string()),
+                LiveField::RunningTime => start_ns.map_or_else(
+                    || MISSING.to_owned(),
+                    |start| format_duration(sys::now_ns().saturating_sub(start) / 1_000_000_000),
+                ),
+                _ => MISSING.to_owned(),
+            }
+        }
+        Target::Group { id } => {
+            let group = state.monitor.group(*id);
+            match field {
+                LiveField::Processes => group.map_or_else(
+                    || MISSING.to_owned(),
+                    |group| group.members.len().to_string(),
+                ),
+                LiveField::GroupCpu => format_cpu(group.and_then(|group| group.readable_cpu())),
+                LiveField::GroupMemory => {
+                    format_memory(group.and_then(|group| group.readable_memory()))
+                }
+                LiveField::GroupCpuTime => group
+                    .and_then(|group| group.cpu_time_ns(&state.monitor))
+                    .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
+                _ => MISSING.to_owned(),
+            }
+        }
+    }
+}
+
+fn build_content(controller: &Controller, row: Row) -> Option<Content> {
+    let state = controller.state();
+    match row {
+        Row::Process(pid) => {
+            let process = state.monitor.process(pid)?;
+            let identity = process.identity;
+            let group = state.monitor.group(process.group);
+            let app_name = group.map_or_else(|| MISSING.to_owned(), |group| group.name.clone());
+            let path = process.path.clone();
+            let bundle = path.as_deref().and_then(enclosing_bundle);
+            let (bundle_id, version) = bundle.map_or((None, None), bundle_info);
+            let usage = sys::usage(pid);
+            let start_ns = usage.as_ref().map(|usage| usage.start_ns);
+            let started = start_ns.map_or_else(|| MISSING.to_owned(), started_text);
+            let parent = describe_process(controller, parent_pid(pid));
+            let responsible_pid = sys::responsibility(pid);
+            let responsible = match responsible_pid {
+                Some(other) if other == pid => format!("{} (PID {pid})", process.name),
+                other => describe_process(controller, other),
+            };
+            let user = sys::user_name(process.uid).unwrap_or_else(|| process.uid.to_string());
+            let arguments = sys::arguments(pid)
+                .filter(|arguments| !arguments.is_empty())
+                .map_or_else(
+                    || MISSING.to_owned(),
+                    |arguments| format_arguments(&arguments),
+                );
+            let signature = path.as_deref().map_or_else(
+                || MISSING.to_owned(),
+                |path| state.monitor.signature(path).describe(),
+            );
+            let finder_path = path
+                .as_ref()
+                .filter(|path| std::path::Path::new(path).exists())
+                .cloned();
+            let target = Target::Process {
+                pid,
+                identity,
+                start_ns,
+            };
+            let sections = vec![
+                SectionData {
+                    title: "Identity and Origin",
+                    fields: vec![
+                        field("Name", process.name.clone()),
+                        number("PID", pid.to_string()),
+                        field("App", app_name),
+                        field("Parent Process", parent),
+                        field("Responsible Process", responsible),
+                        field("User", user),
+                        field(
+                            "Executable Path",
+                            path.clone().unwrap_or_else(|| MISSING.to_owned()),
+                        ),
+                        field("Arguments", arguments),
+                        field("Started", started),
+                        live("Running Time", LiveField::RunningTime),
+                    ],
+                },
+                SectionData {
+                    title: "Signature and Provenance",
+                    fields: vec![
+                        field("Signature", signature),
+                        field(
+                            "Bundle Identifier",
+                            bundle_id.unwrap_or_else(|| MISSING.to_owned()),
+                        ),
+                        field("Version", version.unwrap_or_else(|| MISSING.to_owned())),
+                    ],
+                },
+                SectionData {
+                    title: "Usage",
+                    fields: vec![
+                        live("% CPU", LiveField::Cpu),
+                        live("CPU Time", LiveField::CpuTime),
+                        live("Memory", LiveField::Memory),
+                        live("Threads", LiveField::Threads),
+                    ],
+                },
+            ];
+            Some(Content {
+                title: process.name.clone(),
+                subtitle: "Process".to_owned(),
+                sections,
+                target,
+                finder_path,
+                exit_message: "This process has exited. Showing the last known information.",
+            })
+        }
+        Row::Group(id) => {
+            let group = state.monitor.group(id)?;
+            let kind = group.kind();
+            let bundle = group.key.bundle().map(str::to_owned);
+            let (bundle_id, version) = bundle.as_deref().map_or((None, None), bundle_info);
+            let signature = bundle.as_deref().map_or_else(
+                || MISSING.to_owned(),
+                |bundle| state.monitor.signature(bundle).describe(),
+            );
+            let finder_path = bundle
+                .as_ref()
+                .filter(|path| std::path::Path::new(path).exists())
+                .cloned();
+            let subtitle = match kind {
+                Kind::App => "Application",
+                Kind::System => "macOS group",
+                Kind::Other => "Program group",
+            };
+            let target = Target::Group { id };
+            let sections = vec![
+                SectionData {
+                    title: "Identity and Origin",
+                    fields: vec![
+                        field("Name", group.name.clone()),
+                        field("Bundle Path", bundle.unwrap_or_else(|| MISSING.to_owned())),
+                    ],
+                },
+                SectionData {
+                    title: "Signature and Provenance",
+                    fields: vec![
+                        field("Signature", signature),
+                        field(
+                            "Bundle Identifier",
+                            bundle_id.unwrap_or_else(|| MISSING.to_owned()),
+                        ),
+                        field("Version", version.unwrap_or_else(|| MISSING.to_owned())),
+                    ],
+                },
+                SectionData {
+                    title: "Usage",
+                    fields: vec![
+                        live("Processes", LiveField::Processes),
+                        live("% CPU", LiveField::GroupCpu),
+                        live("CPU Time", LiveField::GroupCpuTime),
+                        live("Memory", LiveField::GroupMemory),
+                    ],
+                },
+            ];
+            let exit_message = match kind {
+                Kind::App => "This app is no longer running. Showing the last known information.",
+                _ => "These processes have exited. Showing the last known information.",
+            };
+            Some(Content {
+                title: group.name.clone(),
+                subtitle: subtitle.to_owned(),
+                sections,
+                target,
+                finder_path,
+                exit_message,
+            })
+        }
+    }
+}
+
+fn field(label: &'static str, value: String) -> FieldData {
+    FieldData {
+        label,
+        value,
+        live: None,
+        numeric: false,
+    }
+}
+
+fn number(label: &'static str, value: String) -> FieldData {
+    FieldData {
+        label,
+        value,
+        live: None,
+        numeric: true,
+    }
+}
+
+fn live(label: &'static str, live: LiveField) -> FieldData {
+    FieldData {
+        label,
+        value: String::new(),
+        live: Some(live),
+        numeric: true,
+    }
+}
+
+fn parent_pid(pid: pid_t) -> Option<pid_t> {
+    sys::short_info(pid)
+        .map(|info| info.ppid)
+        .filter(|&ppid| ppid > 0)
+}
+
+fn describe_process(controller: &Controller, pid: Option<pid_t>) -> String {
+    let Some(pid) = pid else {
+        return MISSING.to_owned();
+    };
+    let state = controller.state();
+    let name = state
+        .monitor
+        .process(pid)
+        .map(|process| process.name.clone())
+        .or_else(|| sys::short_info(pid).map(|info| info.name));
+    match name {
+        Some(name) if !name.is_empty() => format!("{name} (PID {pid})"),
+        _ => format!("PID {pid}"),
+    }
+}
+
+/// Bundle (`.app`, `.xpc` or `.appex`) containing `path`, if any. `.app`
+/// wins so an app's helpers report the app, not their own nested bundle.
+fn enclosing_bundle(path: &str) -> Option<&str> {
+    for extension in [".app/", ".xpc/", ".appex/"] {
+        if let Some(index) = path.find(extension) {
+            return Some(&path[..index + extension.len() - 1]);
+        }
+    }
+    None
+}
+
+fn bundle_info(path: &str) -> (Option<String>, Option<String>) {
+    let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(path)) else {
+        return (None, None);
+    };
+    let string_key = |key: &NSString| -> Option<String> {
+        let value = bundle.objectForInfoDictionaryKey(key)?;
+        let text = value.downcast_ref::<NSString>()?.to_string();
+        (!text.is_empty()).then_some(text)
+    };
+    let id = string_key(ns_string!("CFBundleIdentifier"));
+    let version = string_key(ns_string!("CFBundleShortVersionString"))
+        .or_else(|| string_key(ns_string!("CFBundleVersion")));
+    (id, version)
+}
+
+fn started_text(start_ns: u64) -> String {
+    let elapsed = sys::now_ns().saturating_sub(start_ns) as f64 / 1_000_000_000.0;
+    let date = NSDate::dateWithTimeIntervalSinceNow(-elapsed);
+    NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+        &date,
+        NSDateFormatterStyle::MediumStyle,
+        NSDateFormatterStyle::MediumStyle,
+    )
+    .to_string()
+}
+
+fn format_arguments(arguments: &[String]) -> String {
+    arguments.join(" ")
+}
+
+/// Compact duration such as `3d 4h 5m` or `2m 3s`.
+fn format_duration(seconds: u64) -> String {
+    let days = seconds / 86_400;
+    let hours = seconds % 86_400 / 3_600;
+    let minutes = seconds % 3_600 / 60;
+    let secs = seconds % 60;
+    if days > 0 {
+        format!("{days}d {hours}h {minutes}m")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m {secs}s")
+    } else if minutes > 0 {
+        format!("{minutes}m {secs}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// CPU time in the `h:mm:ss.cc` or `m:ss.cc` form, with the locale separator.
+fn format_cpu_time(ns: u64, decimal: char) -> String {
+    let centis = ns / 10_000_000;
+    let fraction = centis % 100;
+    let total_seconds = centis / 100;
+    let secs = total_seconds % 60;
+    let total_minutes = total_seconds / 60;
+    let minutes = total_minutes % 60;
+    let hours = total_minutes / 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}{decimal}{fraction:02}")
+    } else {
+        format!("{minutes}:{secs:02}{decimal}{fraction:02}")
+    }
+}
+
+// --- Sheet construction -----------------------------------------------------
+
+struct Placed {
+    view: Retained<NSView>,
+    x: f64,
+    top: f64,
+    width: f64,
+    height: f64,
+}
+
+fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
+    let mtm = controller.mtm();
+    let mut placed: Vec<Placed> = Vec::new();
+    let mut top = TOP_MARGIN;
+
+    let title = label_field(&content.title, mtm);
+    title.setFont(Some(&system_font(15.0, unsafe { NSFontWeightSemibold })));
+    title.setTextColor(Some(&NSColor::labelColor()));
+    title.setSelectable(true);
+    placed.push(Placed {
+        view: as_view(title),
+        x: MARGIN,
+        top,
+        width: WIDTH - 2.0 * MARGIN,
+        height: TITLE_HEIGHT,
+    });
+    top += TITLE_HEIGHT + 2.0;
+
+    let subtitle = label_field(&content.subtitle, mtm);
+    subtitle.setFont(Some(&system_font(12.0, unsafe { NSFontWeightRegular })));
+    subtitle.setTextColor(Some(&NSColor::secondaryLabelColor()));
+    placed.push(Placed {
+        view: as_view(subtitle),
+        x: MARGIN,
+        top,
+        width: WIDTH - 2.0 * MARGIN,
+        height: SUBTITLE_HEIGHT,
+    });
+    top += SUBTITLE_HEIGHT + 4.0;
+
+    let status = label_field("", mtm);
+    status.setFont(Some(&system_font(12.0, unsafe { NSFontWeightRegular })));
+    status.setTextColor(Some(&NSColor::labelColor()));
+    status.setSelectable(true);
+    status.setHidden(true);
+    placed.push(Placed {
+        view: as_view(status.clone()),
+        x: MARGIN,
+        top,
+        width: WIDTH - 2.0 * MARGIN,
+        height: STATUS_HEIGHT,
+    });
+    top += STATUS_HEIGHT + 8.0;
+
+    let mut sections_refs = Vec::with_capacity(content.sections.len());
+    let mut live_fields = Vec::new();
+    for (section_index, section) in content.sections.iter().enumerate() {
+        if section_index > 0 {
+            top += SECTION_GAP - ROW_GAP;
+        }
+        let header = label_field(section.title, mtm);
+        header.setFont(Some(&system_font(11.0, unsafe { NSFontWeightSemibold })));
+        header.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        placed.push(Placed {
+            view: as_view(header),
+            x: MARGIN,
+            top,
+            width: WIDTH - 2.0 * MARGIN,
+            height: SECTION_HEIGHT,
+        });
+        top += SECTION_HEIGHT + 6.0;
+
+        let mut field_refs = Vec::with_capacity(section.fields.len());
+        for (field_index, data) in section.fields.iter().enumerate() {
+            if field_index > 0 {
+                top += ROW_GAP;
+            }
+            let value = value_field(&data.value, data.live.is_some(), data.numeric, mtm);
+            let value_height = text_height(&value, VALUE_WIDTH);
+            let label = label_field(data.label, mtm);
+            label.setAlignment(NSTextAlignment::Right);
+            label.setFont(Some(&system_font(12.0, unsafe { NSFontWeightRegular })));
+            label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            let row_height = value_height.max(17.0);
+            placed.push(Placed {
+                view: as_view(label),
+                x: MARGIN,
+                top,
+                width: LABEL_WIDTH,
+                height: row_height,
+            });
+            placed.push(Placed {
+                view: as_view(value.clone()),
+                x: MARGIN + LABEL_WIDTH + GAP,
+                top,
+                width: VALUE_WIDTH,
+                height: row_height,
+            });
+            field_refs.push((data.label, value.clone()));
+            if let Some(kind) = data.live {
+                live_fields.push((kind, value));
+            }
+            top += row_height;
+        }
+        sections_refs.push(SectionRefs {
+            title: section.title,
+            fields: field_refs,
+        });
+    }
+
+    top += FIELDS_BOTTOM_PADDING;
+    let fields_height = top;
+    let button_area = BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN;
+    let max_fields_height = MAX_HEIGHT - button_area;
+    let scrolls = fields_height > max_fields_height;
+    let visible_fields_height = if scrolls {
+        max_fields_height
+    } else {
+        fields_height
+    };
+    let button_top = visible_fields_height + BUTTON_TOP_GAP;
+    let total_height = button_top + BUTTON_HEIGHT + BOTTOM_MARGIN;
+
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, total_height)),
+            NSWindowStyleMask::Titled,
+            NSBackingStoreType::Buffered,
+            false,
+        )
+    };
+    // SAFETY: the controller's info slot keeps the sheet alive while open.
+    unsafe { window.setReleasedWhenClosed(false) };
+    window.setTitle(&NSString::from_str(&content.title));
+
+    let content_view = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, total_height)),
+    );
+    let document = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, fields_height)),
+    );
+    for item in placed {
+        let y = fields_height - item.top - item.height;
+        item.view.setFrame(NSRect::new(
+            NSPoint::new(item.x, y),
+            NSSize::new(item.width, item.height),
+        ));
+        document.addSubview(&item.view);
+    }
+    if scrolls {
+        let scroll = NSScrollView::initWithFrame(
+            NSScrollView::alloc(mtm),
+            NSRect::new(
+                NSPoint::new(0.0, BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN),
+                NSSize::new(WIDTH, max_fields_height),
+            ),
+        );
+        scroll.setBorderType(NSBorderType::NoBorder);
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDrawsBackground(false);
+        scroll.setDocumentView(Some(&document));
+        let clip = scroll.contentView();
+        clip.scrollToPoint(NSPoint::new(
+            0.0,
+            (fields_height - max_fields_height).max(0.0),
+        ));
+        scroll.reflectScrolledClipView(&clip);
+        content_view.addSubview(&scroll);
+    } else {
+        document.setFrameOrigin(NSPoint::new(
+            0.0,
+            BUTTON_TOP_GAP + BUTTON_HEIGHT + BOTTOM_MARGIN,
+        ));
+        content_view.addSubview(&document);
+    }
+
+    // Search the Web sits here once src/app/web.rs (`web::open_name`) lands
+    // with #19.
+    let show_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Show in Finder"),
+            Some(controller),
+            Some(sel!(showInFinder:)),
+            mtm,
+        )
+    };
+    let copy_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Copy"),
+            Some(controller),
+            Some(sel!(copyInfo:)),
+            mtm,
+        )
+    };
+    let quit_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Quit…"),
+            Some(controller),
+            Some(sel!(quitFromInfo:)),
+            mtm,
+        )
+    };
+    let close_button = unsafe {
+        NSButton::buttonWithTitle_target_action(
+            ns_string!("Close"),
+            Some(controller),
+            Some(sel!(closeInfo:)),
+            mtm,
+        )
+    };
+
+    show_button.setEnabled(content.finder_path.is_some());
+    quit_button.setEnabled(quit::can_quit_row(controller, row));
+    close_button.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+    close_button.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+
+    let mut button_x = MARGIN;
+    for button in [&show_button, &copy_button, &quit_button] {
+        button.sizeToFit();
+        let width = button.frame().size.width.max(60.0);
+        let y = total_height - button_top - BUTTON_HEIGHT;
+        button.setFrame(NSRect::new(
+            NSPoint::new(button_x, y),
+            NSSize::new(width, BUTTON_HEIGHT),
+        ));
+        content_view.addSubview(button);
+        button_x += width + BUTTON_GAP;
+    }
+    close_button.sizeToFit();
+    let close_width = close_button.frame().size.width.max(80.0);
+    let close_y = total_height - button_top - BUTTON_HEIGHT;
+    close_button.setFrame(NSRect::new(
+        NSPoint::new(WIDTH - MARGIN - close_width, close_y),
+        NSSize::new(close_width, BUTTON_HEIGHT),
+    ));
+    content_view.addSubview(&close_button);
+
+    window.setContentView(Some(&content_view));
+
+    let decimal = controller.decimal();
+    Sheet {
+        id: next_id(),
+        window,
+        row,
+        target: content.target,
+        live: live_fields,
+        status,
+        quit_button,
+        sections: sections_refs,
+        finder_path: content.finder_path,
+        exit_message: content.exit_message,
+        decimal,
+        exited: false,
+    }
+}
+
+fn as_view(field: Retained<NSTextField>) -> Retained<NSView> {
+    Retained::into_super(Retained::into_super(field))
+}
+
+fn label_field(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let field = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    field.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    field.setUsesSingleLineMode(true);
+    field
+}
+
+fn value_field(
+    text: &str,
+    live: bool,
+    numeric: bool,
+    mtm: MainThreadMarker,
+) -> Retained<NSTextField> {
+    let field = if live {
+        NSTextField::labelWithString(&NSString::from_str(text), mtm)
+    } else {
+        NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm)
+    };
+    // SAFETY: reading an AppKit constant.
+    let weight = unsafe { NSFontWeightRegular };
+    let font = if numeric {
+        NSFont::monospacedDigitSystemFontOfSize_weight(12.0, weight)
+    } else {
+        NSFont::systemFontOfSize_weight(12.0, weight)
+    };
+    field.setFont(Some(&font));
+    field.setTextColor(Some(&value_color(text)));
+    field.setSelectable(true);
+    field.setEditable(false);
+    field.setBordered(false);
+    field.setDrawsBackground(false);
+    field.setLineBreakMode(NSLineBreakMode::ByCharWrapping);
+    field.setUsesSingleLineMode(false);
+    field.setMaximumNumberOfLines(0);
+    field.setPreferredMaxLayoutWidth(VALUE_WIDTH);
+    field
+}
+
+fn value_color(text: &str) -> Retained<NSColor> {
+    if text == MISSING {
+        NSColor::secondaryLabelColor()
+    } else {
+        NSColor::labelColor()
+    }
+}
+
+fn text_height(field: &NSTextField, width: f64) -> f64 {
+    let bounds = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, 10_000.0));
+    field
+        .cell()
+        .map_or(17.0, |cell| cell.cellSizeForBounds(bounds).height)
+        .max(17.0)
+}
+
+fn system_font(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
+    NSFont::systemFontOfSize_weight(size, weight)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_are_compact_and_readable() {
+        assert_eq!(format_duration(0), "0s");
+        assert_eq!(format_duration(45), "45s");
+        assert_eq!(format_duration(61), "1m 1s");
+        assert_eq!(format_duration(3_661), "1h 1m 1s");
+        assert_eq!(format_duration(90_061), "1d 1h 1m");
+    }
+
+    #[test]
+    fn cpu_time_uses_locale_separator() {
+        assert_eq!(format_cpu_time(0, '.'), "0:00.00");
+        assert_eq!(format_cpu_time(1_234_000_000, '.'), "0:01.23");
+        assert_eq!(format_cpu_time(61_500_000_000, ','), "1:01,50");
+        assert_eq!(format_cpu_time(3_661_000_000_000, '.'), "1:01:01.00");
+    }
+
+    #[test]
+    fn arguments_join_with_spaces() {
+        assert_eq!(
+            format_arguments(&["/bin/tool".to_owned(), "--flag".to_owned()]),
+            "/bin/tool --flag"
+        );
+    }
+
+    #[test]
+    fn finds_the_enclosing_bundle_path() {
+        assert_eq!(
+            enclosing_bundle(
+                "/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow"
+            ),
+            Some("/System/Library/CoreServices/loginwindow.app")
+        );
+        assert_eq!(
+            enclosing_bundle("/Applications/Outer.app/Contents/Helpers/Inner.app/Contents/MacOS/x"),
+            Some("/Applications/Outer.app")
+        );
+        assert_eq!(
+            enclosing_bundle(
+                "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTDecoderXPCService.xpc/Contents/MacOS/VTDecoderXPCService"
+            ),
+            Some(
+                "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTDecoderXPCService.xpc"
+            )
+        );
+        assert_eq!(enclosing_bundle("/bin/ls"), None);
+    }
+
+    #[test]
+    fn reads_bundle_identifier_and_version() {
+        let root = std::env::temp_dir().join(format!("monirust-info-{}.app", std::process::id()));
+        let contents = root.join("Contents");
+        let macos = contents.join("MacOS");
+        std::fs::create_dir_all(&macos).expect("create bundle dirs");
+        std::fs::write(macos.join("Test"), b"binary").expect("write executable");
+        std::fs::write(
+            contents.join("Info.plist"),
+            br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.test</string>
+  <key>CFBundleShortVersionString</key><string>1.2.3</string>
+  <key>CFBundleVersion</key><string>45</string>
+</dict></plist>"#,
+        )
+        .expect("write Info.plist");
+        let path = root.to_str().expect("utf-8 path");
+        let (id, version) = bundle_info(path);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(id.as_deref(), Some("com.example.test"));
+        assert_eq!(version.as_deref(), Some("1.2.3"));
+    }
+}

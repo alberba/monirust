@@ -53,6 +53,12 @@ No hex values appear in the code. If a future element needs a colour that has no
 | Summary label | `systemFont` | Regular | `smallSystemFontSize` (11 pt) | "System:", "Memory Used:"… |
 | Summary value | `monospacedDigitSystemFont` | Regular | 11 pt | The figures next to them |
 | Graph peak label | `systemFont` | Regular | `smallSystemFontSize` (11 pt), `secondaryLabelColor` | Top-left of a `PeakOfHistory` graph |
+| Sheet title | `systemFont` | Semibold | 15 pt | App or process name |
+| Sheet subtitle | `systemFont` | Regular | 12 pt | "Process", "Application"… in secondary text |
+| Sheet section header | `systemFont` | Semibold | 11 pt | Identity and Origin, Signature and Provenance, Usage |
+| Sheet field label | `systemFont` | Regular | 12 pt | Field names, right-aligned in secondary text |
+| Sheet field value | `systemFont` | Regular | 12 pt | Field values in label text, selectable |
+| Sheet figure value | `monospacedDigitSystemFont` | Regular | 12 pt | PID, usage and live figures |
 | Notes heading and item title | `systemFontOfSize_weight` | Semibold | 13 pt (`systemFontSize`) | Section labels and titles in sheets' notes lists |
 | Notes sentence | `systemFont` | Regular | 13 pt | Sentences below each notes title, `secondaryLabelColor` |
 
@@ -76,6 +82,13 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Graph minimum width | 32 | Narrower graphs are left out, in view order |
 | Graph sample | 1 point wide | One fixed-size ring buffer slot per point of graph width |
 | Search field | 180 preferred | Toolbar search item |
+| Sheet width | 600 | Information sheet |
+| Sheet margin | 24 | Around the information sheet content |
+| Sheet label column | 140 | Right-aligned field labels |
+| Sheet label gap | 12 | Between label and value |
+| Sheet row gap | 4 | Between field rows |
+| Sheet section gap | 12 | Between the three parts |
+| Sheet max height | 560 | Taller content scrolls inside the sheet |
 | Notes list width | 400 fixed | Accessory view of What's New and update sheets |
 | Notes bullet indent | 16 | From bullet to title and wrapped lines; sentence aligns with title |
 | Notes item gap | 8 | Between list entries |
@@ -160,6 +173,18 @@ View › Quit Abandoned Processes…, and a toolbar button that appears only whi
 - Body: what Quit does (asks the app or process to close as it normally would), what Force Quit does (stops it at once, unsaved changes are lost), and how many processes belong to another user and will keep running. A group row stands for the whole app: quitting it also quits members that Hide Apple Apps keeps out of the table, and the body says how many.
 - If some processes refuse for lack of rights, a second sheet says how many and why.
 
+### Information sheet
+
+A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. Only one sheet is presented at a time: Get Info is disabled while any sheet is attached. A double click on a group's disclosure triangle still expands or collapses it.
+
+Three sections of selectable label/value rows, plus an action row:
+
+1. **Identity and Origin:** process rows show name, PID, app, parent process, responsible process, user, executable path, arguments, start time and running time; group rows show name and bundle path.
+2. **Signature and Provenance:** who signed the executable (Apple, Developer ID or App Store with name and team, ad hoc, unsigned), bundle identifier and version. Group rows describe their `.app` bundle.
+3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory. Figures are updated on every sample while the sheet is open, in the same format and semantic colours as the table.
+
+The action row has **Show in Finder**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape); Search the Web sits between Show in Finder and Copy once #19 lands. On the main window the table keeps refreshing behind the sheet; nothing extra is read for processes whose sheet is not open. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
+
 ### What's New sheet
 
 `NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. The informative text is empty; the body is a non-editable, selectable `NSTextView` accessory view 400 pt wide, its height fitting the content and scrolling only when taller than 60% of the window height. Each note is one list entry: a typographic `•` in `secondaryLabelColor`, the short title in semibold system font, and its sentence in regular system font in `secondaryLabelColor` on the line below, aligned with the title at a 16 pt hanging indent and wrapped the same way, with 8 pt between entries. Generic Markdown release bodies use the same list: `#`/`##` headings become semibold section labels, `*`/`-` bullets keep `**bold**` and clickable `[text](url)` or bare links, and auto-generated GitHub `by @user in <url>` fragments are dropped cleanly; `**Full Changelog**: <url>` becomes a "Full Changelog" link. All colours are semantic, so light, dark and Increase Contrast follow the system. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
@@ -198,7 +223,7 @@ In every view that shows a process count (All's Counts panel and CPU's Processes
 
 ### Menu bar
 
-monirust (About, Check for Updates…, Check for Updates Automatically, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory with ⌘1, ⌘2, ⌘3; separator; Hide macOS Processes, Hide Apple Apps; separator; Search the Web for “name” (⇧⌘G); Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
+monirust (About, Check for Updates…, Check for Updates Automatically, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory with ⌘1, ⌘2, ⌘3; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
 
 ## Do and don't
 
@@ -230,7 +255,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 
 ## Surfaces and elevation
 
-From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → information, confirmation, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
 
 ## Iconography
 
@@ -267,7 +292,7 @@ Units are binary (1 GB = 1024 MB), as in Activity Monitor. The decimal separator
 | History graph | Data refresh | None | — | One point appended, one redraw per sample; history clears when the window becomes visible again, restarting the zero baseline |
 | View switch | View selector, menu or shortcut | None | — | Columns and sort change in place; selection, expansion and scroll stay |
 | Disclosure | User click | System | System | Expanding and collapsing groups |
-| Sheet | Quit command, update | System | System | Confirmation, error and update sheets |
+| Sheet | Get Info and Quit commands, update | System | System | Information, confirmation, error and update sheets |
 | Sheet | Launch after an update, Help › What's New | System | System | What's New sheet |
 
 Everything that moves is drawn by AppKit, which already honours Reduce Motion; the history graph only redraws with the data. Keyboard focus uses the system focus ring.
@@ -285,6 +310,7 @@ Where each part of this reference lives in the code:
 | Visibility filtering and hidden counts | `src/monitor.rs` |
 | Code-signature classification (Apple, Developer ID, App Store, ad hoc, unsigned) | `src/signature.rs` |
 | Remembered view, sort and column widths | `src/app/prefs.rs` |
+| Information sheet | `src/app/info.rs` |
 | Confirmation sheets and quitting | `src/app/quit.rs` |
 | Search the Web | `src/app/web.rs` |
 | What's New sheet and launch record | `src/app/whats_new.rs` |
