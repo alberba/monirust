@@ -44,6 +44,8 @@ pub enum Kind {
 pub struct Group {
     pub name: String,
     pub kind: Kind,
+    /// Bundle path of an application group.
+    pub bundle: Option<String>,
     /// Indices into the process slice the group was built from.
     pub members: Vec<usize>,
     /// Sum over the members whose counters are readable.
@@ -120,6 +122,7 @@ pub fn group_with(processes: &[Process], current_uid: u32, resolve: &Resolve<'_>
             groups.push(Group {
                 name: key.name(),
                 kind: key.kind(),
+                bundle: key.bundle().map(str::to_owned),
                 members: Vec::new(),
                 cpu: 0.0,
                 memory: 0,
@@ -238,7 +241,7 @@ impl Resolver<'_, '_, '_> {
 ///
 /// Helpers nest their own bundle inside the main one, so the outermost
 /// bundle is the application the user knows.
-fn bundle_path(path: &str) -> Option<&str> {
+pub fn bundle_path(path: &str) -> Option<&str> {
     if let Some(start) = path.strip_suffix(".app") {
         return Some(&path[..start.len() + ".app".len()]);
     }

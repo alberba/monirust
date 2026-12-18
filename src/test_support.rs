@@ -428,7 +428,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
         if let Some(info) = sys::short_info(pid)
             && info.ppid == 1
             && sys::path(pid).as_deref() == Some(exe_text.as_str())
-            && !sys::responsible_alive(pid)
+            && !sys::responsible_app_alive(pid)
         {
             break;
         }

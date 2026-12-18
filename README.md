@@ -106,7 +106,17 @@ curl -fsSL https://raw.githubusercontent.com/alberba/monirust/main/install.sh | 
 ```
 
 It needs no Rust toolchain. Run it again to update. To install a specific
-version, set `MONIRUST_VERSION`, for example `MONIRUST_VERSION=v0.1.0`.
+version, set `MONIRUST_VERSION`, for example `MONIRUST_VERSION=v0.1.0`. The
+installer also links `monirust-cli` into the first writable one of
+`/opt/homebrew/bin`, `/usr/local/bin` and `~/.local/bin` (creating
+`~/.local/bin` if needed). It replaces an existing `monirust-cli` only when it
+is a symlink that already points into a `monirust.app`; otherwise it leaves it
+alone and prints how to link it manually. If the chosen directory is not on
+your `PATH`, it prints how to add it.
+
+To uninstall the installer copy, remove `/Applications/monirust.app` (or
+`~/Applications/monirust.app`) and delete the `monirust-cli` symlink from
+whichever of those bin directories it is in.
 
 With [Homebrew](https://brew.sh) instead:
 
@@ -114,9 +124,10 @@ With [Homebrew](https://brew.sh) instead:
 brew install --cask alberba/tap/monirust
 ```
 
-`brew upgrade` updates it and `brew uninstall monirust` removes it. Writing the
-full name `alberba/tap/monirust` trusts that one cask; Homebrew refuses casks
-from other people's taps until you trust them.
+`brew upgrade` updates it and `brew uninstall monirust` removes it. The cask
+also links `monirust-cli` onto your `PATH`. Writing the full name
+`alberba/tap/monirust` trusts that one cask; Homebrew refuses casks from other
+people's taps until you trust them.
 
 The app is not signed with a Developer ID. A copy installed with either command
 above opens normally, but one downloaded from the Releases page in a browser is
@@ -136,7 +147,8 @@ cp -R target/release/monirust.app /Applications/
 ```
 
 The bundle you build carries an ad hoc signature, which is fine for your own
-copy.
+copy. It also contains the command line tool at
+`target/release/monirust.app/Contents/MacOS/monirust-cli`.
 
 ## Usage
 
@@ -203,7 +215,10 @@ and arguments, survives restarts, and can be undone from the same menu.
 
 ### Command line
 
-The same table, printed once to the terminal:
+The same table, printed once to the terminal, plus commands to inspect and
+clean up processes. The CLI ships inside the app at
+`/Applications/monirust.app/Contents/MacOS/monirust-cli`; both installers link
+it onto your `PATH` as `monirust-cli`. From a checkout:
 
 ```sh
 cargo run --release --bin monirust-cli                     # groups sorted by memory
@@ -213,9 +228,60 @@ cargo run --release --bin monirust-cli -- --top 15         # only the first 15 g
 cargo run --release --bin monirust-cli -- --filter brave   # only matching groups and processes
 cargo run --release --bin monirust-cli -- --hide-macos     # drop the macOS group
 cargo run --release --bin monirust-cli -- --hide-apple     # drop apps whose code is signed by Apple
+cargo run --release --bin monirust-cli -- --json           # the list as versioned JSON
+cargo run --release --bin monirust-cli -- summary --json
+cargo run --release --bin monirust-cli -- inspect 1234 --json
+cargo run --release --bin monirust-cli -- unknown --json
+cargo run --release --bin monirust-cli -- candidates --json
+cargo run --release --bin monirust-cli -- quit --dry-run <token>
+cargo run --release --bin monirust-cli -- quit <token>
 ```
 
+| Command | What it answers |
+| --- | --- |
+| `list` (default) | Today's table and flags, plus `--json`. |
+| `summary` | Whole-machine CPU, memory and swap. |
+| `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage. |
+| `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed or running from temporary folders, Downloads or hidden directories, each with its reasons. |
+| `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, standalone processes whose parent app or terminal exited and whose responsible process is gone, groups of identical leftover standalone processes (same executable path and arguments, also meeting another reason), and heavy idle standalone processes (never app processes). |
+| `quit <process>…` / `quit --group <name\|bundle>` | Polite quit (regular apps are asked to quit as from their Quit menu; other processes get `SIGTERM`), or `--force` with `SIGKILL`; `--dry-run` prints `would_quit` and signals nothing. |
+
+Every command accepts `--json`; each object carries `"schema_version": 1` and
+`--help` on the command lists its fields and exit codes. Usage errors under
+`--json` also print JSON with a non-zero exit. `quit` names processes by the
+token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
+bare PID is accepted only with `--dry-run`. It asks regular apps to quit
+through AppKit (`asked_to_quit`, so they can save documents and their helpers
+follow; with `--group` those helpers are reported as `follows_app`), sends `SIGTERM` to other processes, and refuses other users'
+processes, the macOS group, itself and its own ancestors with distinct exit
+codes and messages. `--group` accepts a name or bundle path; a name matching
+more than one group exits 2 with `ambiguous_group`, and a group containing
+`monirust-cli` or one of its ancestors is refused whole. Every process is
+reported as quit, would quit, asked to quit, follows app, already gone or refused. The CLI
+never needs root and never deletes files.
+
 `cargo install --path .` installs both `monirust` and `monirust-cli`.
+
+### For agents
+
+`monirust-cli --json` is built for scripts and coding agents: outputs are
+stable, versioned (`"schema_version": 1`) and every `--help` explains the
+fields, reason IDs and exit codes.
+
+A typical cleanup loop:
+
+1. Find work: `monirust-cli unknown --json` (strangers) or
+   `monirust-cli candidates --json` (possible leftovers, with memory freed).
+2. Check what it is: `monirust-cli inspect <process> --json`.
+3. Preview: `monirust-cli quit --dry-run <token> --json`.
+4. Act: `monirust-cli quit <token> --json` (or `quit --group <name|bundle>` for
+   a whole monirust group; for a `candidates` group entry, quit each member
+   token instead).
+
+`unknown` and `candidates` include tokens in their JSON, so an agent can go
+from finding to quitting without parsing the human tables. `quit` refuses
+anything unsafe before sending a signal, so a dry run previews the same
+refusals and exit codes as the real command.
 
 ## How processes are grouped
 

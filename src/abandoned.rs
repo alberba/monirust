@@ -165,7 +165,7 @@ pub fn evaluate(pid: pid_t, current_uid: u32, ignored: &Ignored) -> Option<Evide
         }
     }
     let stdio = sys::standard_descriptors(pid);
-    let responsible_alive = sys::responsible_alive(pid);
+    let responsible_alive = sys::responsible_app_alive(pid);
     let check = Check {
         uid: info.uid,
         current_uid,

@@ -169,6 +169,11 @@ pub struct ShortInfo {
     pub uid: u32,
     /// Kernel process name, cut at 15 bytes.
     pub name: String,
+    /// Wall-clock start time, in nanoseconds since the Unix epoch, when the
+    /// kernel discloses it.
+    pub start_ns: Option<u64>,
+    /// Exited but not yet reaped by its parent.
+    pub zombie: bool,
 }
 
 /// Tells one process apart from any other, for every process, whoever owns
@@ -319,6 +324,20 @@ unsafe fn pid_info<T>(pid: pid_t, flavor: c_int) -> Option<T> {
 }
 
 pub fn short_info(pid: pid_t) -> Option<ShortInfo> {
+    // `PROC_PIDTBSDINFO` carries the start time but the kernel only discloses
+    // it for the current user's processes; `PROC_PIDT_SHORTBSDINFO` works for
+    // every process, and sysctl supplies the start time as a fallback.
+    if let Some(info) = unsafe { pid_info::<libc::proc_bsdinfo>(pid, libc::PROC_PIDTBSDINFO) } {
+        // SAFETY: `pbi_comm` is a NUL-terminated C string inside the struct.
+        let name = unsafe { CStr::from_ptr(info.pbi_comm.as_ptr()) };
+        return Some(ShortInfo {
+            ppid: info.pbi_ppid as pid_t,
+            uid: info.pbi_uid,
+            name: name.to_string_lossy().into_owned(),
+            start_ns: Some(start_ns(info.pbi_start_tvsec, info.pbi_start_tvusec)),
+            zombie: info.pbi_status == libc::SZOMB,
+        });
+    }
     // SAFETY: `proc_bsdshortinfo` is the layout of this flavor.
     let info = unsafe { pid_info::<libc::proc_bsdshortinfo>(pid, libc::PROC_PIDT_SHORTBSDINFO)? };
     // SAFETY: `pbsi_comm` is a NUL-terminated C string inside the struct.
@@ -327,7 +346,42 @@ pub fn short_info(pid: pid_t) -> Option<ShortInfo> {
         ppid: info.pbsi_ppid as pid_t,
         uid: info.pbsi_uid,
         name: name.to_string_lossy().into_owned(),
+        start_ns: sysctl_start_ns(pid),
+        zombie: info.pbsi_status == libc::SZOMB,
     })
+}
+
+fn start_ns(sec: u64, usec: u64) -> u64 {
+    sec.saturating_mul(1_000_000_000)
+        .saturating_add(usec.saturating_mul(1_000))
+}
+
+/// Start time of `pid` from `KERN_PROC_PID`, readable for every process.
+/// The kernel's `kinfo_proc` begins with `p_starttime`, a `timeval`.
+fn sysctl_start_ns(pid: pid_t) -> Option<u64> {
+    let mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    let mut buf = [0u8; 1024];
+    let mut len = buf.len();
+    // SAFETY: `mib` is four ints and `buf` is `len` writable bytes.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_ptr().cast_mut(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || len < size_of::<libc::timeval>() {
+        return None;
+    }
+    // SAFETY: `kinfo_proc` starts with `p_starttime`, and the kernel wrote at
+    // least one timeval into `buf`.
+    let start = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<libc::timeval>()) };
+    let sec = u64::try_from(start.tv_sec).ok()?;
+    let usec = u64::try_from(start.tv_usec).ok()?;
+    Some(start_ns(sec, usec))
 }
 
 /// `None` once the process has exited.
@@ -379,10 +433,24 @@ pub fn responsible_pid(pid: pid_t) -> Option<pid_t> {
     (responsible > 0 && responsible != pid).then_some(responsible)
 }
 
-/// Whether a process other than `pid` is responsible for it and still
-/// running. Once the app that started a process exits, macOS makes the
-/// process responsible for itself, so this turns `false`.
+/// Whether the process macOS holds responsible for `pid` still exists. A
+/// process responsible for itself (an app main process, a launchd job, an
+/// `ssh-agent`) counts as alive; an unreadable answer does too, so nothing is
+/// mistaken for an orphan.
 pub fn responsible_alive(pid: pid_t) -> bool {
+    // SAFETY: takes a pid by value and returns a pid or a negative error.
+    let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
+    if responsible <= 0 || responsible == pid {
+        return true;
+    }
+    process_exists(responsible)
+}
+
+/// Whether a process other than `pid` is responsible for it and still
+/// running (unlike [`responsible_alive`], a process responsible for itself
+/// counts as abandoned by its app). Once the app that started a process exits, macOS makes the
+/// process responsible for itself, so this turns `false`.
+pub fn responsible_app_alive(pid: pid_t) -> bool {
     // SAFETY: takes a pid by value and returns a pid or a negative error.
     let responsible = unsafe { responsibility_get_pid_responsible_for_pid(pid) };
     if responsible <= 0 {
@@ -551,6 +619,102 @@ pub fn current_uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Login name for `uid`, if the user database knows it.
+pub fn user_name(uid: u32) -> Option<String> {
+    let mut passwd = MaybeUninit::<libc::passwd>::zeroed();
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    let mut buf = vec![0 as libc::c_char; 4096];
+    // SAFETY: `passwd` and `buf` are writable, and their sizes match.
+    let status = unsafe {
+        libc::getpwuid_r(
+            uid as libc::uid_t,
+            passwd.as_mut_ptr(),
+            buf.as_mut_ptr(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if status != 0 || result.is_null() {
+        return None;
+    }
+    // SAFETY: the call succeeded and filled `passwd`.
+    let passwd = unsafe { passwd.assume_init() };
+    if passwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: `pw_name` is a NUL-terminated C string owned by the buffer.
+    let name = unsafe { CStr::from_ptr(passwd.pw_name) };
+    Some(name.to_string_lossy().into_owned())
+}
+
+/// Command-line arguments of `pid`, or `None` when the kernel refuses them.
+pub fn arguments(pid: pid_t) -> Option<Vec<String>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size = 0usize;
+    // SAFETY: `mib` is an array of three ints and a null buffer asks for size.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 || size <= size_of::<i32>() || size > 4 * 1024 * 1024 {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    let mut written = size;
+    // SAFETY: `buf` has `size` writable bytes.
+    let status = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as u32,
+            buf.as_mut_ptr().cast::<c_void>(),
+            &mut written,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    buf.truncate(written.min(buf.len()));
+    parse_procargs2(&buf)
+}
+
+/// Parses a `KERN_PROCARGS2` buffer: the argument count, the executable path,
+/// then that many NUL-terminated arguments.
+fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
+    let header: [u8; 4] = buf.get(..4)?.try_into().ok()?;
+    let argc = usize::try_from(i32::from_ne_bytes(header)).ok()?;
+    let mut pos = 4;
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    if pos >= buf.len() {
+        return None;
+    }
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    let mut args = Vec::with_capacity(argc.min(4096));
+    for _ in 0..argc {
+        if pos >= buf.len() {
+            break;
+        }
+        let start = pos;
+        while pos < buf.len() && buf[pos] != 0 {
+            pos += 1;
+        }
+        args.push(String::from_utf8_lossy(&buf[start..pos]).into_owned());
+        pos = (pos + 1).min(buf.len());
+    }
+    (args.len() == argc).then_some(args)
+}
+
 /// Why a signal was not delivered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalError {
@@ -710,12 +874,36 @@ mod tests {
     #[test]
     fn reads_its_own_process() {
         let pid = std::process::id() as pid_t;
+        let info = short_info(pid).expect("own short info");
+        assert!(info.start_ns.is_some_and(|start| start > 0));
+        assert!(info.ppid > 0);
+        assert!(!info.zombie);
         let identity = identity(pid).expect("own identity");
         assert!(identity.unique_id > 0);
         assert!(usage(pid).is_some_and(|usage| usage.footprint > 0));
         assert!(process_strings(pid).is_some());
         // launchd belongs to root: identity is readable, usage is not.
         assert!(super::identity(1).is_some());
+        assert!(short_info(1).is_some_and(|info| info.start_ns.is_some_and(|s| s > 0)));
+        assert!(user_name(current_uid()).is_some());
+        // Launchd jobs responsible for themselves, and live processes whose
+        // responsible process still exists, count as having a living one.
+        assert!(responsible_alive(pid));
+        assert!(responsible_alive(1));
+    }
+
+    #[test]
+    fn parses_procargs2_and_reads_own_arguments() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&3i32.to_ne_bytes());
+        buf.extend_from_slice(b"/bin/echo\0\0\0echo\0hi\0there\0\0");
+        assert_eq!(
+            parse_procargs2(&buf),
+            Some(vec!["echo".to_owned(), "hi".to_owned(), "there".to_owned()])
+        );
+        assert_eq!(parse_procargs2(&[]), None);
+        let args = arguments(std::process::id() as pid_t).expect("own arguments");
+        assert!(!args.is_empty());
     }
 
     #[test]
