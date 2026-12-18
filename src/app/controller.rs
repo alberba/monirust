@@ -20,23 +20,24 @@ use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
 use monirust::format::{Cpu, MISSING, Memory};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId, Monitor, Sort};
+use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
 use monirust::sys::Identity;
 use objc2::rc::{Retained, autoreleasepool};
-use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol};
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSColor, NSControlTextEditingDelegate, NSImage, NSMenu,
-    NSMenuItem, NSMenuItemValidation, NSOutlineView, NSOutlineViewDataSource,
-    NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem, NSTableCellView, NSTableColumn,
-    NSTableRowView, NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate,
-    NSToolbar, NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSApplication, NSApplicationDelegate, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation,
+    NSMenuToolbarItem, NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate,
+    NSSearchField, NSSearchToolbarItem, NSTableCellView, NSTableColumn, NSTableRowView,
+    NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate, NSToolbar,
+    NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
     NSToolbarItemValidation, NSView, NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSIndexSet, NSInteger, NSLocale, NSNotification, NSNumber,
     NSObjectNSDelayedPerforming, NSRunLoop, NSRunLoopCommonModes, NSSize, NSSortDescriptor,
-    NSString, NSTimer, ns_string,
+    NSString, NSTimer, NSUserDefaults, ns_string,
 };
 
 use super::cells::Col;
@@ -48,6 +49,9 @@ use super::window::{self, Ui};
 const INTERVAL: f64 = 2.0;
 /// Time between the baseline sample on becoming visible and the next one.
 const RESUME_DELAY: f64 = 0.2;
+/// `NSUserDefaults` keys of the two remembered visibility options.
+const HIDE_MACOS_KEY: &str = "HideMacOSProcesses";
+const HIDE_APPLE_KEY: &str = "HideAppleApps";
 
 /// What a loaded row currently displays, so unchanged rows are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -71,6 +75,7 @@ pub struct State {
     pub monitor: Monitor,
     sort: Sort,
     filter: Filter,
+    hidden: Hidden,
     /// Groups as the outline currently shows them, in order.
     root: Vec<GroupId>,
     /// Processes as the outline currently shows them, for each group whose
@@ -85,6 +90,7 @@ pub struct State {
     expansion: Expansion<GroupId>,
     decimal: char,
     summary_text: [String; 3],
+    counts_labels: String,
     // Buffers reused on every refresh.
     text: String,
     next_groups: Vec<GroupId>,
@@ -105,10 +111,16 @@ impl State {
             .chars()
             .next()
             .unwrap_or('.');
+        let defaults = NSUserDefaults::standardUserDefaults();
+        let hidden = Hidden {
+            macos: defaults.boolForKey(&NSString::from_str(HIDE_MACOS_KEY)),
+            apple: defaults.boolForKey(&NSString::from_str(HIDE_APPLE_KEY)),
+        };
         State {
             monitor: Monitor::new(),
             sort: Sort::default(),
             filter: Filter::default(),
+            hidden,
             root: Vec::new(),
             children: HashMap::new(),
             items: HashMap::new(),
@@ -118,6 +130,7 @@ impl State {
             expansion: Expansion::default(),
             decimal,
             summary_text: Default::default(),
+            counts_labels: String::new(),
             text: String::new(),
             next_groups: Vec::new(),
             next_members: Vec::new(),
@@ -146,15 +159,20 @@ impl State {
 
     fn shown(&self, row: Row) -> Shown {
         match row {
-            Row::Group(id) => match self.monitor.group(id) {
-                Some(group) => Shown {
-                    identity: None,
-                    cpu: group.readable_cpu().map(Cpu::new),
-                    memory: group.readable_memory().map(Memory::new),
-                    count: group.members.len(),
-                },
-                None => Shown::default(),
-            },
+            Row::Group(id) => {
+                match self
+                    .monitor
+                    .visible_group_figures(id, &self.filter, self.hidden)
+                {
+                    Some(figures) => Shown {
+                        identity: None,
+                        cpu: figures.readable_cpu().map(Cpu::new),
+                        memory: figures.readable_memory().map(Memory::new),
+                        count: figures.members,
+                    },
+                    None => Shown::default(),
+                }
+            }
             Row::Process(pid) => match self.monitor.process(pid) {
                 Some(process) => Shown {
                     identity: Some(process.identity),
@@ -263,6 +281,7 @@ pub struct Ivars {
     state: RefCell<State>,
     ui: OnceCell<Ui>,
     search: OnceCell<Retained<NSSearchField>>,
+    filter_item: OnceCell<Retained<NSToolbarItem>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
@@ -316,6 +335,16 @@ define_class!(
             quit::confirm(self);
         }
 
+        #[unsafe(method(toggleHideMacOS:))]
+        fn toggle_hide_macos(&self, _sender: Option<&AnyObject>) {
+            self.toggle_hidden(|hidden| hidden.macos = !hidden.macos);
+        }
+
+        #[unsafe(method(toggleHideApple:))]
+        fn toggle_hide_apple(&self, _sender: Option<&AnyObject>) {
+            self.toggle_hidden(|hidden| hidden.apple = !hidden.apple);
+        }
+
         #[unsafe(method(showQuitFailure:))]
         fn show_quit_failure(&self, message: &NSString) {
             quit::show_failure(self, message);
@@ -352,12 +381,8 @@ define_class!(
     unsafe impl NSWindowDelegate for Controller {
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _notification: &NSNotification) {
-            let visible = self
-                .ui()
-                .window
-                .occlusionState()
-                .contains(NSWindowOcclusionState::Visible);
-            if visible {
+            if self.window_visible() {
+                self.update_filter_item();
                 if self.ivars().timer.borrow().is_none() {
                     // Memory is current at once. CPU figures need two samples
                     // a short time apart: the first would average the whole
@@ -391,9 +416,13 @@ define_class!(
                     // then on refreshes keep this list in step with it.
                     if !state.children.contains_key(&id) {
                         let mut members = Vec::new();
-                        state
-                            .monitor
-                            .visible_members(id, state.sort, &state.filter, &mut members);
+                        state.monitor.visible_members_with_hidden(
+                            id,
+                            state.sort,
+                            &state.filter,
+                            state.hidden,
+                            &mut members,
+                        );
                         state.children.insert(id, members);
                     }
                     state.children[&id].len()
@@ -517,6 +546,30 @@ define_class!(
                 }
                 let _ = self.ivars().search.set(field);
                 Some(Retained::into_super(item))
+            } else if identifier.isEqualToString(ns_string!("filter")) {
+                let menu_item = NSMenuToolbarItem::initWithItemIdentifier(
+                    NSMenuToolbarItem::alloc(mtm),
+                    identifier,
+                );
+                let menu = NSMenu::new(mtm);
+                let hide_macos =
+                    filter_menu_item(mtm, "Hide macOS Processes", sel!(toggleHideMacOS:));
+                let hide_apple = filter_menu_item(mtm, "Hide Apple Apps", sel!(toggleHideApple:));
+                // SAFETY: the controller outlives the toolbar item.
+                unsafe {
+                    hide_macos.setTarget(Some(self));
+                    hide_apple.setTarget(Some(self));
+                }
+                menu.addItem(&hide_macos);
+                menu.addItem(&hide_apple);
+                menu_item.setMenu(&menu);
+                let item: Retained<NSToolbarItem> = Retained::into_super(menu_item);
+                item.setLabel(ns_string!("Filter"));
+                item.setPaletteLabel(ns_string!("Filter"));
+                item.setBordered(true);
+                self.configure_filter_item(&item);
+                let _ = self.ivars().filter_item.set(item.clone());
+                Some(item)
             } else {
                 None
             }
@@ -536,7 +589,27 @@ define_class!(
     unsafe impl NSMenuItemValidation for Controller {
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
-            item.action() != Some(sel!(quitProcess:)) || quit::can_quit(self)
+            match item.action() {
+                Some(action) if action == sel!(toggleHideMacOS:) => {
+                    let hidden = self.state().hidden.macos;
+                    item.setState(if hidden {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                Some(action) if action == sel!(toggleHideApple:) => {
+                    let hidden = self.state().hidden.apple;
+                    item.setState(if hidden {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
+                action => action != Some(sel!(quitProcess:)) || quit::can_quit(self),
+            }
         }
     }
 
@@ -554,6 +627,7 @@ impl Controller {
             state: RefCell::new(State::new()),
             ui: OnceCell::new(),
             search: OnceCell::new(),
+            filter_item: OnceCell::new(),
             timer: RefCell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
@@ -656,6 +730,77 @@ impl Controller {
         }
     }
 
+    fn window_visible(&self) -> bool {
+        self.ivars().ui.get().is_some_and(|ui| {
+            ui.window
+                .occlusionState()
+                .contains(NSWindowOcclusionState::Visible)
+        })
+    }
+
+    /// Flips one visibility option, remembers it and brings the table and
+    /// summary in line. While the window cannot be seen only the option and
+    /// its default are stored; becoming visible again re-syncs the window.
+    fn toggle_hidden(&self, flip: impl FnOnce(&mut Hidden)) {
+        let hidden = {
+            let mut state = self.ivars().state.borrow_mut();
+            flip(&mut state.hidden);
+            state.hidden
+        };
+        let defaults = NSUserDefaults::standardUserDefaults();
+        defaults.setBool_forKey(hidden.macos, &NSString::from_str(HIDE_MACOS_KEY));
+        defaults.setBool_forKey(hidden.apple, &NSString::from_str(HIDE_APPLE_KEY));
+        if !self.window_visible() {
+            return;
+        }
+        autoreleasepool(|_| {
+            self.sync_rows();
+            self.expand_search_matches();
+            self.update_cells();
+            self.update_summary();
+            self.update_filter_item();
+        });
+    }
+
+    /// Shows on the toolbar's filter control whether an option hides rows.
+    fn update_filter_item(&self) {
+        if let Some(item) = self.ivars().filter_item.get() {
+            self.configure_filter_item(item);
+        }
+    }
+
+    fn configure_filter_item(&self, item: &NSToolbarItem) {
+        let hidden = self.ivars().state.borrow().hidden;
+        let (symbol, description, tip) = match (hidden.macos, hidden.apple) {
+            (false, false) => (
+                "line.horizontal.3.decrease.circle",
+                "Filter",
+                "Hide macOS processes or Apple apps",
+            ),
+            (true, false) => (
+                "line.horizontal.3.decrease.circle.fill",
+                "Filter on: hiding macOS processes",
+                "Filter on: hiding macOS processes",
+            ),
+            (false, true) => (
+                "line.horizontal.3.decrease.circle.fill",
+                "Filter on: hiding Apple apps",
+                "Filter on: hiding Apple apps",
+            ),
+            (true, true) => (
+                "line.horizontal.3.decrease.circle.fill",
+                "Filter on: hiding macOS processes and Apple apps",
+                "Filter on: hiding macOS processes and Apple apps",
+            ),
+        };
+        let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+            &NSString::from_str(symbol),
+            Some(&NSString::from_str(description)),
+        );
+        item.setImage(image.as_deref());
+        item.setToolTip(Some(&NSString::from_str(tip)));
+    }
+
     /// Brings the outline's rows in line with the monitor without reloading.
     ///
     /// Each step is applied to our copy of the row lists right before the
@@ -668,9 +813,12 @@ impl Controller {
         {
             let mut guard = self.ivars().state.borrow_mut();
             let state = &mut *guard;
-            state
-                .monitor
-                .visible_groups(state.sort, &state.filter, &mut state.next_groups);
+            state.monitor.visible_groups(
+                state.sort,
+                &state.filter,
+                state.hidden,
+                &mut state.next_groups,
+            );
             state
                 .group_differ
                 .diff(&state.root, &state.next_groups, &mut state.group_ops);
@@ -740,10 +888,11 @@ impl Controller {
                     let Some(shown) = state.children.get(&id) else {
                         continue;
                     };
-                    state.monitor.visible_members(
+                    state.monitor.visible_members_with_hidden(
                         id,
                         state.sort,
                         &state.filter,
+                        state.hidden,
                         &mut state.next_members,
                     );
                     state
@@ -870,15 +1019,37 @@ impl Controller {
             }
             Memory::new(bytes).write(&mut texts[1], decimal);
         }
+        let total_processes = state.monitor.process_count();
         let apps = state.monitor.app_count();
-        let _ = write!(texts[2], "{}\n{apps}", state.monitor.process_count());
+        let hidden = state.monitor.hidden_counts(state.hidden);
+        let mut labels = String::from("Processes:");
+        let mut counts = total_processes.to_string();
+        if hidden.processes > 0 {
+            labels.push_str("\n  Hidden:");
+            let _ = write!(counts, "\n{}", hidden.processes);
+        }
+        labels.push_str("\nApps:");
+        let _ = write!(counts, "\n{apps}");
+        if hidden.apps > 0 {
+            labels.push_str("\n  Hidden:");
+            let _ = write!(counts, "\n{}", hidden.apps);
+        }
 
         let ui = self.ui();
-        for ((field, text), last) in ui.summary.iter().zip(texts).zip(&mut state.summary_text) {
-            if *last != text {
-                field.setStringValue(&NSString::from_str(&text));
-                *last = text;
+        for ((field, text), last) in ui.summary[..2]
+            .iter()
+            .zip(&texts[..2])
+            .zip(&mut state.summary_text[..2])
+        {
+            if *last != *text {
+                field.setStringValue(&NSString::from_str(text));
+                last.clone_from(text);
             }
+        }
+        if state.summary_text[2] != counts || state.counts_labels != labels {
+            ui.set_counts(&labels, &counts);
+            state.summary_text[2].clone_from(&counts);
+            state.counts_labels = labels;
         }
     }
 
@@ -972,7 +1143,24 @@ const SEARCH_WIDTH: f64 = 180.0;
 fn toolbar_items() -> Retained<NSArray<NSString>> {
     // SAFETY: reading an AppKit constant.
     let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
-    NSArray::from_slice(&[ns_string!("quit"), space, ns_string!("search")])
+    NSArray::from_slice(&[
+        ns_string!("quit"),
+        space,
+        ns_string!("filter"),
+        ns_string!("search"),
+    ])
+}
+
+fn filter_menu_item(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSMenuItem> {
+    // SAFETY: `action` takes a single sender argument.
+    unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            &NSString::from_str(title),
+            Some(action),
+            ns_string!(""),
+        )
+    }
 }
 
 fn apply<T>(outline: &NSOutlineView, op: Op<T>, parent: Option<&AnyObject>) {
@@ -1020,15 +1208,17 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
             image.setImage(state.icon(row).as_deref());
         }
         let tip = match row {
-            Row::Group(id) => state.monitor.group(id).and_then(|group| {
-                (group.unreadable > 0).then(|| {
-                    format!(
-                        "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                        group.unreadable,
-                        group.members.len()
-                    )
-                })
-            }),
+            Row::Group(id) => state
+                .monitor
+                .visible_group_figures(id, &state.filter, state.hidden)
+                .and_then(|figures| {
+                    (figures.unreadable > 0).then(|| {
+                        format!(
+                            "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                            figures.unreadable, figures.members
+                        )
+                    })
+                }),
             Row::Process(pid) => state
                 .monitor
                 .process(pid)

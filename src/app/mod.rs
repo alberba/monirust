@@ -18,8 +18,8 @@ pub fn run() {
     let app = NSApplication::sharedApplication(mtm);
     // Gives a Dock icon and menu bar even when started outside a bundle.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
-    menu::install(&app, mtm);
     let controller = Controller::new(mtm);
+    menu::install(&app, mtm, &controller);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));
     app.run();
 }

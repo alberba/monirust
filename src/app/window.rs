@@ -28,6 +28,28 @@ pub struct Ui {
     pub outline: Retained<NSOutlineView>,
     /// Value columns of the summary panels: CPU, memory and counts.
     pub summary: [Retained<NSTextField>; 3],
+    /// Labels of the counts panel; they gain lines while filters hide rows.
+    pub counts_label: Retained<NSTextField>,
+}
+
+impl Ui {
+    /// Writes the labels and figures of the counts panel, keeping both
+    /// aligned at the top of the panel as the number of lines changes.
+    pub fn set_counts(&self, labels: &str, values: &str) {
+        let label = &self.counts_label;
+        label.setStringValue(&NSString::from_str(labels));
+        label.sizeToFit();
+        let size = label.frame().size;
+        let panel_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
+        label.setFrameOrigin(NSPoint::new(0.0, panel_height - size.height));
+        let value = &self.summary[2];
+        let frame = value.frame();
+        value.setFrame(NSRect::new(
+            NSPoint::new(frame.origin.x, panel_height - size.height),
+            NSSize::new(frame.size.width, size.height),
+        ));
+        value.setStringValue(&NSString::from_str(values));
+    }
 }
 
 pub fn build(controller: &Controller, mtm: MainThreadMarker) -> Ui {
@@ -81,7 +103,7 @@ pub fn build(controller: &Controller, mtm: MainThreadMarker) -> Ui {
     scroll.setDocumentView(Some(&outline));
     content.addSubview(&scroll);
 
-    let (bar, summary) = build_summary(width, mtm);
+    let (bar, summary, counts_label) = build_summary(width, mtm);
     content.addSubview(&bar);
 
     window.setContentView(Some(&content));
@@ -90,6 +112,7 @@ pub fn build(controller: &Controller, mtm: MainThreadMarker) -> Ui {
         window,
         outline,
         summary,
+        counts_label,
     }
 }
 
@@ -129,11 +152,16 @@ fn build_outline(controller: &Controller, mtm: MainThreadMarker) -> Retained<NSO
 }
 
 /// The bar below the table: CPU split, memory and counts, as in Activity
-/// Monitor. Returns the bar and the three text fields that hold the values.
+/// Monitor. Returns the bar, the three text fields that hold the values, and
+/// the labels of the counts panel.
 fn build_summary(
     width: f64,
     mtm: MainThreadMarker,
-) -> (Retained<NSView>, [Retained<NSTextField>; 3]) {
+) -> (
+    Retained<NSView>,
+    [Retained<NSTextField>; 3],
+    Retained<NSTextField>,
+) {
     let bar = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, SUMMARY_HEIGHT)),
@@ -168,10 +196,12 @@ fn build_summary(
     ];
     let inner = width - 2.0 * SUMMARY_INSET_X;
     let mut values = Vec::with_capacity(panels.len());
+    let mut labels_fields = Vec::with_capacity(panels.len());
     for (index, (labels, value_width)) in panels.into_iter().enumerate() {
         let label = multiline(labels, mtm);
         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         label.sizeToFit();
+        labels_fields.push(label.clone());
         let label_size = label.frame().size;
 
         let value = multiline("", mtm);
@@ -224,7 +254,10 @@ fn build_summary(
     let [cpu, memory, counts]: [Retained<NSTextField>; 3] = values
         .try_into()
         .unwrap_or_else(|_| unreachable!("three panels"));
-    (bar, [cpu, memory, counts])
+    let counts_label = labels_fields
+        .pop()
+        .unwrap_or_else(|| unreachable!("counts panel"));
+    (bar, [cpu, memory, counts], counts_label)
 }
 
 fn multiline(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {

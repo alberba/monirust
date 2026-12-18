@@ -20,7 +20,7 @@ Only semantic `NSColor`s. They adapt to appearance, contrast settings and select
 | Text | `NSColor.labelColor` | Names and figures |
 | Secondary text | `NSColor.secondaryLabelColor` | Summary labels, and "—" for figures macOS does not disclose |
 | Selection | System accent, drawn by `NSTableRowView` | Selected row |
-| Toolbar and title bar | Unified window toolbar | Title, subtitle, quit button, search |
+| Toolbar and title bar | Unified window toolbar | Title, subtitle, quit button, filter control, search |
 
 No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here.
 
@@ -79,7 +79,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ### Window and toolbar
 
-Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button, flexible space, the search field. Closing the window quits the app, so nothing keeps running in the background.
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button, flexible space, the filter control, the search field. Closing the window quits the app, so nothing keeps running in the background.
 
 ### Process outline
 
@@ -93,6 +93,15 @@ Titled, closable, miniaturizable, resizable window with a unified toolbar. Title
 ### Search
 
 `NSSearchToolbarItem`, placeholder "Search", filters as the user types. Matching is case-insensitive on group and process names; a number also matches that PID. A group whose own name matches shows all its processes; a group shown only for some of its processes shows just those, and is expanded while the search lasts. ⌘F focuses the field; Escape clears it.
+
+### Filters
+
+Two independent options, each remembered in `NSUserDefaults`:
+
+- **Hide macOS Processes** hides the **macOS** group.
+- **Hide Apple Apps** hides every app group whose bundle signature is Apple's, wherever it is installed, and inside such a group only the processes whose own executable signature is Apple's. Processes signed by another developer or unsigned stay, and the group stays visible while any remain, with its figures and process count over the visible members; it is hidden only when no member remains. It never hides an app signed by another developer or an unsigned one.
+
+Both sit in the View menu with a checkmark and in the toolbar's filter control (`NSMenuToolbarItem`; SF Symbol `line.horizontal.3.decrease.circle`, filled when either option is on, with a tooltip naming what is hidden). Hidden rows stay hidden during a search; sorting, expansion and selection otherwise behave as before. Signatures are read once per bundle and executable path and cached; each refresh drops paths no longer in use. A signature only decides whether the option applies: the table never waits on it when the option is off. Toggling an option while the window cannot be seen only stores it; the window refreshes when visible again.
 
 ### Quit button and command
 
@@ -112,11 +121,11 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 1. **CPU:** System, User, Idle, as percentages of the whole machine over the last interval.
 2. **Memory:** Physical Memory, Memory Used, Cached Files, Swap Used, computed as Activity Monitor does.
-3. **Counts:** Processes, Apps.
+3. **Counts:** Processes, Apps, and, while a filter hides rows, an indented **Hidden:** line under the count it belongs to. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The whole-machine figures stay as they are; the counts still total every row.
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Quit Process…), Window (Minimize, Zoom, Bring All to Front). Standard key equivalents throughout.
 
 ## Do and don't
 
@@ -127,6 +136,7 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 - Show "—" when macOS does not disclose a figure; never show 0 for unknown.
 - Keep the user's place: selection, expanded groups and scroll position survive refreshes.
 - Name things as Activity Monitor does (% CPU, Memory, PID, Quit, Force Quit) so nothing needs learning.
+- Decide whether an app is Apple's from its code signature, not from where it is installed.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop sampling whenever the window cannot be seen.
 
@@ -145,7 +155,7 @@ From back to front: window background (summary bar) → table rows (alternating)
 
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Process rows:** no icon; indentation marks them.
-- **Toolbar:** SF Symbols only (`xmark.octagon`), rendered by the toolbar in the system style.
+- **Toolbar:** SF Symbols only (`xmark.octagon`, `line.horizontal.3.decrease.circle` / `.fill` for the filter control), rendered by the toolbar in the system style.
 - **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
 
 ## Layout
@@ -184,7 +194,9 @@ Where each part of this reference lives in the code:
 | --- | --- |
 | Window, toolbar layout, summary bar | `src/app/window.rs` |
 | Columns, cell views, row height, fonts | `src/app/cells.rs` |
-| Data source, refresh, search, sort, toolbar items | `src/app/controller.rs` |
+| Data source, refresh, search, sort, filters, toolbar items | `src/app/controller.rs` |
+| Visibility filtering and hidden counts | `src/monitor.rs` |
+| Code-signature classification (Apple, Developer ID, App Store, ad hoc, unsigned) | `src/signature.rs` |
 | Confirmation sheet and quitting | `src/app/quit.rs` |
 | Menu bar | `src/app/menu.rs` |
 | Number formats | `src/format.rs` |
