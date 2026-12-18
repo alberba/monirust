@@ -214,12 +214,12 @@ Every command accepts `--json`; each object carries `"schema_version": 1` and
 token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
 bare PID is accepted only with `--dry-run`. It asks regular apps to quit
 through AppKit (`asked_to_quit`, so they can save documents and their helpers
-follow), sends `SIGTERM` to other processes, and refuses other users'
+follow; with `--group` those helpers are reported as `follows_app`), sends `SIGTERM` to other processes, and refuses other users'
 processes, the macOS group, itself and its own ancestors with distinct exit
 codes and messages. `--group` accepts a name or bundle path; a name matching
 more than one group exits 2 with `ambiguous_group`, and a group containing
 `monirust-cli` or one of its ancestors is refused whole. Every process is
-reported as quit, would quit, asked to quit, already gone or refused. The CLI
+reported as quit, would quit, asked to quit, follows app, already gone or refused. The CLI
 never needs root and never deletes files.
 
 `cargo install --path .` installs both `monirust` and `monirust-cli`.

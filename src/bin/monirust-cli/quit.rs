@@ -19,7 +19,8 @@ Without --force, a regular app is asked to quit the way its Quit menu item
 does (an app request through AppKit, so it can save documents and its helpers
 follow), reported as asked_to_quit; other processes receive SIGTERM. With
 --force every target receives SIGKILL. With --group, if the group contains a
-regular app the app is asked first and its helpers are left to follow;
+regular app the app is asked first and its other members are left to follow
+it, reported as follows_app (they get no signal and may outlive the app);
 otherwise every member is signalled.
 
 A <process> must be the token printed by --json (PID:START_NS), so a reused
@@ -38,13 +39,13 @@ Safety:
   - refuses its ancestors (the shell, terminal and agent that launched it).
 --dry-run checks every rule and prints what would happen without sending any
 signal or asking any app to quit. Every result is reported per process:
-quit, would_quit (only with --dry-run), asked_to_quit, already_gone
-(including zombies and stale tokens) or refused.
+quit, would_quit (only with --dry-run), asked_to_quit, follows_app,
+already_gone (including zombies and stale tokens) or refused.
 
 JSON (--json), schema_version 1:
   dry_run, force, exit_code
   results[]  token, pid, name, status (quit|would_quit|asked_to_quit|
-             already_gone|refused), reason, message, exit_code
+             follows_app|already_gone|refused), reason, message, exit_code
   reason     null, bare_pid_requires_dry_run, other_user, macos_group,
              self_process, ancestor, zombie, token_mismatch, exited,
              changed, denied, signal_failed.
@@ -180,6 +181,8 @@ enum Status {
     Quit,
     WouldQuit,
     AskedToQuit,
+    /// A group member left alone because the group's app was asked to quit.
+    FollowsApp,
     AlreadyGone,
     Refused,
 }
@@ -190,6 +193,7 @@ impl Status {
             Status::Quit => "quit",
             Status::WouldQuit => "would_quit",
             Status::AskedToQuit => "asked_to_quit",
+            Status::FollowsApp => "follows_app",
             Status::AlreadyGone => "already_gone",
             Status::Refused => "refused",
         }
@@ -714,12 +718,13 @@ fn process_group(
             Member::Done(entry) => results.push(entry),
             Member::Ready(ready) => {
                 if any_asked {
-                    let message = if asked[index] {
-                        "asked to quit (app)"
-                    } else {
-                        "left to follow the app"
-                    };
-                    results.push(asked_to_quit(ready.pid, ready.token, ready.name, message));
+                    let mut entry =
+                        asked_to_quit(ready.pid, ready.token, ready.name, "asked to quit (app)");
+                    if !asked[index] {
+                        entry.status = Status::FollowsApp;
+                        entry.message = "left to follow the app; it may outlive it".to_owned();
+                    }
+                    results.push(entry);
                 } else {
                     signal_process(
                         ready.pid,
@@ -981,6 +986,7 @@ mod tests {
 
         let asked = asked_to_quit(42, None, None, "asked to quit (app)");
         assert_eq!(asked.status.id(), "asked_to_quit");
+        assert_eq!(Status::FollowsApp.id(), "follows_app");
         assert_eq!(asked.exit_code, 0);
 
         let gone = already_gone(42, None, None, "zombie", "zombie process already exited");
