@@ -2,20 +2,23 @@
 
 use std::cell::RefCell;
 
+use monirust::format::MISSING;
 use monirust::monitor::Sort;
 use monirust::views::{GraphKind, View};
 use objc2::rc::Retained;
-use objc2::runtime::{NSObjectProtocol, ProtocolObject};
-use objc2::{MainThreadOnly, sel};
+use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
+use objc2::{AnyThread, MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox, NSBoxType, NSColor, NSFont,
-    NSFontWeightRegular, NSOutlineView, NSScrollView, NSTableViewColumnAutoresizingStyle,
-    NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment, NSTextField, NSToolbar,
-    NSToolbarDisplayMode, NSView, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
+    NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName,
+    NSMutableParagraphStyle, NSOutlineView, NSParagraphStyleAttributeName, NSScrollView,
+    NSTableViewColumnAutoresizingStyle, NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment,
+    NSTextField, NSToolbar, NSToolbarDisplayMode, NSView, NSWindow, NSWindowStyleMask,
+    NSWindowToolbarStyle,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSPoint, NSRect, NSSet, NSSize, NSSortDescriptor, NSString,
-    ns_string,
+    MainThreadMarker, NSArray, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSet, NSSize,
+    NSSortDescriptor, NSString, ns_string,
 };
 
 use super::cells::{Col, ROW_HEIGHT};
@@ -52,7 +55,9 @@ pub struct SummaryBar {
 
 impl SummaryBar {
     /// Writes the labels and figures of panel `index`, keeping both aligned
-    /// at the top of the panel as the number of lines changes.
+    /// at the top of the panel as the number of lines changes. A line that is
+    /// [`MISSING`] uses secondary text colour, even when the panel mixes
+    /// undisclosed figures with available ones.
     pub fn set_lines(&self, index: usize, labels: &str, values: &str) {
         let (Some(label), Some(value)) = (self.labels.get(index), self.values.get(index)) else {
             return;
@@ -67,7 +72,47 @@ impl SummaryBar {
             NSPoint::new(frame.origin.x, panel_height - size.height),
             NSSize::new(frame.size.width, size.height),
         ));
-        value.setStringValue(&NSString::from_str(values));
+
+        let label_color = NSColor::labelColor();
+        let secondary_color = NSColor::secondaryLabelColor();
+        let label_color: &NSColor = &label_color;
+        let secondary_color: &NSColor = &secondary_color;
+        let style = NSMutableParagraphStyle::new();
+        style.setAlignment(NSTextAlignment::Right);
+        let text = NSString::from_str(values);
+        let length = text.length();
+        let attributed =
+            NSMutableAttributedString::initWithString(NSMutableAttributedString::alloc(), &text);
+        let all = NSRange::new(0, length);
+        // SAFETY: AppKit attribute names and values of the documented types.
+        unsafe {
+            attributed.addAttribute_value_range(
+                NSParagraphStyleAttributeName,
+                as_any(&*style),
+                all,
+            );
+            if let Some(font) = value.font() {
+                attributed.addAttribute_value_range(NSFontAttributeName, as_any(&*font), all);
+            }
+            attributed.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                as_any(label_color),
+                all,
+            );
+            let mut offset = 0;
+            for line in values.split('\n') {
+                let line_length = NSString::from_str(line).length();
+                if line == MISSING {
+                    attributed.addAttribute_value_range(
+                        NSForegroundColorAttributeName,
+                        as_any(secondary_color),
+                        NSRange::new(offset, line_length),
+                    );
+                }
+                offset += line_length + 1;
+            }
+        }
+        value.setAttributedStringValue(&attributed);
     }
 }
 
@@ -413,6 +458,11 @@ fn layout_bar(width: f64, panel_widths: &[f64], graph_count: usize) -> BarLayout
         }
     }
     BarLayout { panels, graphs }
+}
+
+fn as_any<T>(value: &T) -> &AnyObject {
+    // SAFETY: Objective-C objects share the same root layout.
+    unsafe { &*(value as *const T).cast::<AnyObject>() }
 }
 
 fn multiline(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {

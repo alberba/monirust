@@ -841,6 +841,16 @@ mod tests {
         let mut missing = summary;
         missing.threads = None;
         assert_eq!(Panel::Threads.value(&missing, counts, '.'), MISSING);
+        let mut mixed = summary;
+        mixed.disk.read_rate = None;
+        mixed.disk.bytes_written = None;
+        assert_eq!(
+            Panel::Disk
+                .value(&mixed, counts, '.')
+                .lines()
+                .collect::<Vec<_>>(),
+            [MISSING, "512 B/s", "3.00 GB", MISSING]
+        );
         missing.disk = DiskSummary::default();
         assert_eq!(
             Panel::Disk

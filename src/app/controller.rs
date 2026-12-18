@@ -1634,17 +1634,11 @@ impl Controller {
         if state.summary_text.len() != bar.values.len() {
             state.reset_summary();
         }
-        for (index, (field, (labels, text))) in bar.values.iter().zip(&lines).enumerate() {
+        for (index, (labels, text)) in lines.iter().enumerate() {
             if state.summary_text[index] == *text && state.summary_labels[index] == *labels {
                 continue;
             }
             bar.set_lines(index, labels, text);
-            let color = if text == MISSING {
-                NSColor::secondaryLabelColor()
-            } else {
-                NSColor::labelColor()
-            };
-            field.setTextColor(Some(&color));
             state.summary_text[index].clone_from(text);
             state.summary_labels[index].clone_from(labels);
         }
