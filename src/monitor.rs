@@ -514,6 +514,9 @@ pub struct Monitor {
     disk_totals: Option<DiskStats>,
     /// Whether the previous sample read whole-machine disk totals.
     disk_sampled_last: bool,
+    /// Whether the previous sample read per-process disk counters, so the
+    /// first Disk sample after another view (or at launch) is only a baseline.
+    disk_usage_last: bool,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -571,7 +574,11 @@ impl Monitor {
         // pause marked with `resume`) only sets a fresh CPU baseline.
         let gap = self.generation > 0 && reads_usage && !self.reads_usage_last;
         let baseline = std::mem::take(&mut self.resuming) || gap;
+        // Disk counters are read only in the Disk view, so its first sample
+        // after launch, a pause or another view only sets a baseline.
+        let disk_baseline = baseline || !self.disk_usage_last;
         self.reads_usage_last = reads_usage;
+        self.disk_usage_last = needs.disk;
         self.generation += 1;
         let generation = self.generation;
         let now = sys::now_ns();
@@ -587,7 +594,15 @@ impl Monitor {
                 Some(process) if process.identity == identity => {
                     process.seen = generation;
                     if process.readable && reads_usage {
-                        update_usage(process, now, self.sampled_at, baseline, keep_rates, needs);
+                        update_usage(
+                            process,
+                            now,
+                            self.sampled_at,
+                            baseline,
+                            disk_baseline,
+                            keep_rates,
+                            needs,
+                        );
                     } else if !reads_usage {
                         clear_process_figures(process);
                     }
@@ -597,7 +612,7 @@ impl Monitor {
                 Some(_) => self.forget(pid),
                 None => {}
             }
-            self.discover(pid, identity, now, baseline, needs);
+            self.discover(pid, identity, now, baseline, disk_baseline, needs);
         }
 
         let groups = &mut self.groups;
@@ -643,7 +658,15 @@ impl Monitor {
     }
 
     /// Reads what does not change for a newly seen process.
-    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64, baseline: bool, needs: Needs) {
+    fn discover(
+        &mut self,
+        pid: pid_t,
+        identity: Identity,
+        now: u64,
+        baseline: bool,
+        disk_baseline: bool,
+        needs: Needs,
+    ) {
         let Some(info) = sys::short_info(pid) else {
             return;
         };
@@ -654,7 +677,10 @@ impl Monitor {
             .and_then(|path| path.rsplit('/').next())
             .filter(|file| !file.is_empty())
             .map_or(info.name, str::to_owned);
-        let usage = needs.reads_usage().then(|| sys::usage(pid)).flatten();
+        let usage = needs
+            .reads_usage()
+            .then(|| sys::usage(pid, needs.disk))
+            .flatten();
         let started_ns = usage.as_ref().map_or(0, |usage| usage.start_ns);
         // Only a failed real read shows the process is unreadable; a view
         // that does not read usage leaves it to be read when one does.
@@ -682,28 +708,17 @@ impl Monitor {
             .as_ref()
             .filter(|_| needs.memory)
             .map(|usage| usage.footprint);
-        let disk_bytes_read = usage.as_ref().map_or(0, |usage| usage.disk_bytes_read);
-        let disk_bytes_written = usage.as_ref().map_or(0, |usage| usage.disk_bytes_written);
-        let bytes_read = usage
-            .as_ref()
-            .filter(|_| needs.disk)
-            .map(|usage| usage.disk_bytes_read);
-        let bytes_written = usage
-            .as_ref()
-            .filter(|_| needs.disk)
-            .map(|usage| usage.disk_bytes_written);
-        let read_rate = usage
-            .as_ref()
-            .filter(|_| needs.disk && !baseline)
-            .map(|usage| {
-                bytes_per_second(usage.disk_bytes_read, now.saturating_sub(usage.start_ns))
-            });
-        let write_rate = usage
-            .as_ref()
-            .filter(|_| needs.disk && !baseline)
-            .map(|usage| {
-                bytes_per_second(usage.disk_bytes_written, now.saturating_sub(usage.start_ns))
-            });
+        let disk = usage.as_ref().and_then(|usage| usage.disk);
+        let disk_bytes_read = disk.map_or(0, |disk| disk.bytes_read);
+        let disk_bytes_written = disk.map_or(0, |disk| disk.bytes_written);
+        let bytes_read = disk.map(|disk| disk.bytes_read);
+        let bytes_written = disk.map(|disk| disk.bytes_written);
+        let read_rate = disk
+            .filter(|_| !disk_baseline)
+            .map(|disk| bytes_per_second(disk.bytes_read, now.saturating_sub(started_ns)));
+        let write_rate = disk
+            .filter(|_| !disk_baseline)
+            .map(|disk| bytes_per_second(disk.bytes_written, now.saturating_sub(started_ns)));
         // Only read the argument/environment block for processes that may
         // need attribution (not already in an app bundle) or may be
         // abandoned (already parented by launchd), and only for our user.
@@ -1030,11 +1045,11 @@ impl Monitor {
                 group.compressed_readable += 1;
             }
             if let Some(bytes) = process.bytes_read {
-                group.bytes_read += bytes;
+                group.bytes_read = group.bytes_read.saturating_add(bytes);
                 group.bytes_read_readable += 1;
             }
             if let Some(bytes) = process.bytes_written {
-                group.bytes_written += bytes;
+                group.bytes_written = group.bytes_written.saturating_add(bytes);
                 group.bytes_written_readable += 1;
             }
             if let Some(rate) = process.read_rate {
@@ -1435,11 +1450,11 @@ impl Monitor {
                 figures.compressed_readable += 1;
             }
             if let Some(bytes) = process.bytes_read {
-                figures.bytes_read += bytes;
+                figures.bytes_read = figures.bytes_read.saturating_add(bytes);
                 figures.bytes_read_readable += 1;
             }
             if let Some(bytes) = process.bytes_written {
-                figures.bytes_written += bytes;
+                figures.bytes_written = figures.bytes_written.saturating_add(bytes);
                 figures.bytes_written_readable += 1;
             }
             if let Some(rate) = process.read_rate {
@@ -1539,10 +1554,11 @@ fn update_usage(
     now: u64,
     sampled_at: u64,
     baseline: bool,
+    disk_baseline: bool,
     keep_rates: bool,
     needs: Needs,
 ) {
-    match sys::usage(process.pid) {
+    match sys::usage(process.pid, needs.disk) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
             let elapsed = now.saturating_sub(since);
@@ -1559,27 +1575,35 @@ fn update_usage(
                 .compressed
                 .then(|| sys::compressed(process.pid))
                 .flatten();
-            let read = usage
-                .disk_bytes_read
-                .saturating_sub(process.disk_bytes_read);
-            let written = usage
-                .disk_bytes_written
-                .saturating_sub(process.disk_bytes_written);
-            process.read_rate = match (needs.disk, baseline, keep_rates) {
-                (true, false, false) => Some(bytes_per_second(read, elapsed)),
-                (true, false, true) => process.read_rate,
-                _ => None,
-            };
-            process.write_rate = match (needs.disk, baseline, keep_rates) {
-                (true, false, false) => Some(bytes_per_second(written, elapsed)),
-                (true, false, true) => process.write_rate,
-                _ => None,
-            };
-            process.bytes_read = needs.disk.then_some(usage.disk_bytes_read);
-            process.bytes_written = needs.disk.then_some(usage.disk_bytes_written);
+            match usage.disk {
+                Some(disk) => {
+                    let read = disk.bytes_read.saturating_sub(process.disk_bytes_read);
+                    let written = disk
+                        .bytes_written
+                        .saturating_sub(process.disk_bytes_written);
+                    process.read_rate = match (disk_baseline, keep_rates) {
+                        (false, false) => Some(bytes_per_second(read, elapsed)),
+                        (false, true) => process.read_rate,
+                        (true, _) => None,
+                    };
+                    process.write_rate = match (disk_baseline, keep_rates) {
+                        (false, false) => Some(bytes_per_second(written, elapsed)),
+                        (false, true) => process.write_rate,
+                        (true, _) => None,
+                    };
+                    process.bytes_read = Some(disk.bytes_read);
+                    process.bytes_written = Some(disk.bytes_written);
+                    process.disk_bytes_read = disk.bytes_read;
+                    process.disk_bytes_written = disk.bytes_written;
+                }
+                None => {
+                    process.bytes_read = None;
+                    process.bytes_written = None;
+                    process.read_rate = None;
+                    process.write_rate = None;
+                }
+            }
             process.cpu_ns = usage.cpu_ns;
-            process.disk_bytes_read = usage.disk_bytes_read;
-            process.disk_bytes_written = usage.disk_bytes_written;
         }
         None => {
             // It changed owner (a setuid exec); stop asking.
@@ -2184,10 +2208,64 @@ mod tests {
     }
 
     #[test]
+    fn switching_from_all_to_disk_takes_a_process_baseline() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert!(me.cpu.is_some() && me.memory.is_some());
+        assert_eq!(me.bytes_read, None);
+        assert_eq!(me.bytes_written, None);
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+
+        // All reads usage for CPU and memory, but not the disk counters;
+        // the first Disk sample over a full interval is still a baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(me.bytes_read.is_some());
+        assert!(me.bytes_written.is_some());
+        assert_eq!(me.read_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.write_rate, None, "baseline sample shows no rate");
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_bytes_written().is_some());
+        assert_eq!(group.readable_read_rate(), None);
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next Disk sample measures rates from the baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+
+        // Back in All the counters stop; returning to Disk is a baseline
+        // again rather than a rate spanning the time All was shown.
+        monitor.refresh(ALL_NEEDS);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+    }
+
+    #[test]
     fn disk_rates_show_nothing_after_a_pause() {
         let mut monitor = Monitor::new();
         let pid = std::process::id() as pid_t;
         monitor.refresh(DISK_NEEDS);
+        assert_eq!(
+            monitor.process(pid).unwrap().write_rate,
+            None,
+            "launching in Disk only sets the baseline"
+        );
         std::thread::sleep(std::time::Duration::from_millis(20));
         monitor.refresh(DISK_NEEDS);
         assert!(monitor.summary().fresh.system_disk);

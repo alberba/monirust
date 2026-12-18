@@ -241,6 +241,13 @@ pub struct Identity {
     pub version: i32,
 }
 
+/// Cumulative block-storage counters of one process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiskUsage {
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+}
+
 /// Resource counters; only readable for the current user's processes.
 pub struct Usage {
     /// Cumulative user + system CPU time, in nanoseconds.
@@ -249,10 +256,8 @@ pub struct Usage {
     pub footprint: u64,
     /// Start time on the [`now_ns`] clock.
     pub start_ns: u64,
-    /// Cumulative bytes read from storage by the process since it started.
-    pub disk_bytes_read: u64,
-    /// Cumulative bytes written to storage by the process since it started.
-    pub disk_bytes_written: u64,
+    /// Cumulative disk bytes, only when [`usage`] was asked for them.
+    pub disk: Option<DiskUsage>,
 }
 
 /// Cumulative block-storage bytes read and written since boot, summed over
@@ -470,7 +475,9 @@ pub fn path(pid: pid_t) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-pub fn usage(pid: pid_t) -> Option<Usage> {
+/// Reads the resource counters of `pid`. The disk counters are read only
+/// when `disk` is true.
+pub fn usage(pid: pid_t, disk: bool) -> Option<Usage> {
     let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
     // SAFETY: the buffer matches the layout the V4 flavor writes.
     let status = unsafe {
@@ -489,8 +496,14 @@ pub fn usage(pid: pid_t) -> Option<Usage> {
         cpu_ns: ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
         footprint: info.ri_phys_footprint,
         start_ns: ticks_to_ns(info.ri_proc_start_abstime),
-        disk_bytes_read: info.ri_diskio_bytesread,
-        disk_bytes_written: info.ri_diskio_byteswritten,
+        disk: if disk {
+            Some(DiskUsage {
+                bytes_read: info.ri_diskio_bytesread,
+                bytes_written: info.ri_diskio_byteswritten,
+            })
+        } else {
+            None
+        },
     })
 }
 
@@ -1223,7 +1236,7 @@ mod tests {
         assert!(!info.zombie);
         let identity = identity(pid).expect("own identity");
         assert!(identity.unique_id > 0);
-        assert!(usage(pid).is_some_and(|usage| usage.footprint > 0));
+        assert!(usage(pid, false).is_some_and(|usage| usage.footprint > 0));
         assert!(process_strings(pid).is_some());
         // launchd belongs to root: identity is readable, usage is not.
         assert!(super::identity(1).is_some());
@@ -1326,18 +1339,25 @@ mod tests {
         let stats = disk_stats().expect("IOBlockStorageDriver statistics");
         assert!(stats.bytes_read > 0 || stats.bytes_written > 0);
         let pid = std::process::id() as pid_t;
-        let before = usage(pid).expect("own usage");
+        let without = usage(pid, false).expect("own usage");
+        assert!(
+            without.disk.is_none(),
+            "disk counters are read only on request"
+        );
+        let before = usage(pid, true).expect("own usage with disk");
+        let before_disk = before.disk.expect("requested disk counters");
         let path = std::env::temp_dir().join(format!("monirust-test-disk-{pid}"));
         let mut file = std::fs::File::create(&path).expect("temp file");
         use std::io::Write;
         file.write_all(&[0x5a; 1024 * 1024]).expect("write");
         file.sync_all().expect("sync");
         drop(file);
-        let after = usage(pid).expect("own usage");
+        let after = usage(pid, true).expect("own usage with disk");
+        let after_disk = after.disk.expect("requested disk counters");
         let _ = std::fs::remove_file(&path);
-        assert!(after.disk_bytes_written >= before.disk_bytes_written);
+        assert!(after_disk.bytes_written >= before_disk.bytes_written);
         assert!(
-            after.disk_bytes_written > before.disk_bytes_written,
+            after_disk.bytes_written > before_disk.bytes_written,
             "writing a file counts toward the process's disk bytes"
         );
     }
