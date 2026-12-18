@@ -94,11 +94,15 @@ show. Swap is a whole-machine figure; Compressed Memory is per process for
 your own processes and shows "—" for processes macOS does not disclose it for.
 
 The history graphs keep one 2-second point per point of graph width, newest at
-the right, and start empty when the window becomes visible again after being
-hidden. All shows both graphs when there is room, or only the CPU graph when
-the window is too narrow for both; no graph is drawn while the window is
-hidden, minimised or covered. Their area stays outlined even with no samples
-or near-zero load.
+the right, and start again from a zero baseline after the window becomes
+visible again or history clears. They are continuous areas rather than a
+cliff at the first sample: the part before the first sample is flat at 0 from
+the left edge and rises to the first value with the normal slope, a gap in the
+history is bridged by linear interpolation, and a gap at the newest end holds
+the last value. All shows both graphs when there is room, or only the CPU
+graph when the window is too narrow for both; no graph is drawn while the
+window is hidden, minimised or covered. Their area stays outlined even with no
+samples or near-zero load.
 
 ## Light by design
 

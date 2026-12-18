@@ -178,31 +178,46 @@ impl GraphView {
         {
             let mut history = self.ivars().history.borrow_mut();
             history.set_capacity(capacity_for_width(width));
-            let len = history.len();
             let series = spec.series.min(MAX_SERIES).min(spec.inks.len());
-            if len > 0 && series > 0 {
+            if !history.is_empty() && series > 0 {
                 let max = scale_max(spec.scale, spec.mode, series, &history);
-                let x0 = width - len as f64;
                 if spec.per_sample_ink {
-                    draw_per_sample(&history, &spec, x0, height, max);
+                    let points = series_points(&history, width, |sample| {
+                        (0.0, level(sample.values[0], max))
+                    });
+                    let mut paths: Vec<Retained<NSBezierPath>> = spec
+                        .inks
+                        .iter()
+                        .map(|_| NSBezierPath::bezierPath())
+                        .collect();
+                    add_colored_areas(&mut paths, &points, height);
+                    for (path, &ink) in paths.iter().zip(spec.inks) {
+                        if !path.isEmpty() {
+                            fill(path, ink, 1.0);
+                        }
+                    }
                 } else if spec.mode == Mode::Stacked {
                     for (index, &ink) in spec.inks.iter().enumerate().take(series) {
-                        let path = NSBezierPath::bezierPath();
-                        for_each_run(&history, |start, end| {
-                            add_area_run(&path, &history, start, end, x0, height, |sample| {
-                                stacked_bounds(sample, index, max)
-                            });
+                        let points = series_points(&history, width, |sample| {
+                            stacked_bounds(sample, index, max)
                         });
+                        if points.len() < 2 {
+                            continue;
+                        }
+                        let path = NSBezierPath::bezierPath();
+                        add_area_subpath(&path, &points, height);
                         fill(&path, ink, 1.0);
                     }
                 } else {
                     for (index, &ink) in spec.inks.iter().enumerate().take(series) {
-                        let path = NSBezierPath::bezierPath();
-                        for_each_run(&history, |start, end| {
-                            add_area_run(&path, &history, start, end, x0, height, |sample| {
-                                (0.0, level(sample.values[index], max))
-                            });
+                        let points = series_points(&history, width, |sample| {
+                            (0.0, level(sample.values[index], max))
                         });
+                        if points.len() < 2 {
+                            continue;
+                        }
+                        let path = NSBezierPath::bezierPath();
+                        add_area_subpath(&path, &points, height);
                         // Overlaid series share the same baseline; a little
                         // transparency keeps both visible where they cross.
                         fill(&path, ink, 0.65);
@@ -258,121 +273,114 @@ fn stacked_bounds(sample: Reading, series: usize, max: f32) -> (f64, f64) {
     (base, top)
 }
 
-/// Calls `f(start, end)` for each maximal run of consecutive samples that
-/// have a value. Gap samples split runs and are never included.
-fn for_each_run(history: &History, mut f: impl FnMut(usize, usize)) {
-    let mut start: Option<usize> = None;
+/// One vertex of a series' continuous area: its `x` position, the lower and
+/// upper fractions of the graph height at that vertex, and the palette index
+/// of the sample that colour paints the segment to its right (for per-sample
+/// palettes).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct SeriesPoint {
+    x: f64,
+    lower: f64,
+    upper: f64,
+    ink: u8,
+}
+
+/// Turns the valid samples of `history` into a continuous series polyline in
+/// a graph `width` points wide, using `bounds` for each valid sample:
+///
+/// - Missing history before the first sample (including after a clear on
+///   resume) is a flat zero baseline from the left edge, ramping to the first
+///   value with the normal slope between samples.
+/// - A gap keeps its slot on the x axis but contributes no vertex, so the
+///   line joins the neighbouring valid samples by linear interpolation.
+/// - The last value is held to the right edge, including trailing gaps and
+///   the newest sample's own column.
+fn series_points(
+    history: &History,
+    width: f64,
+    bounds: impl Fn(Reading) -> (f64, f64),
+) -> Vec<SeriesPoint> {
+    let mut points = Vec::new();
+    let x0 = width - history.len() as f64;
     for (index, sample) in history.iter().enumerate() {
         if sample.gap {
-            if let Some(run_start) = start.take() {
-                f(run_start, index);
-            }
-        } else if start.is_none() {
-            start = Some(index);
-        }
-    }
-    if let Some(run_start) = start {
-        f(run_start, history.len());
-    }
-}
-
-/// Adds the closed area polygon of samples `start..end` (all with a value) to
-/// `path`, between the `bounds` returned for each sample.
-fn add_area_run(
-    path: &NSBezierPath,
-    history: &History,
-    start: usize,
-    end: usize,
-    x0: f64,
-    height: f64,
-    bounds: impl Fn(Reading) -> (f64, f64),
-) {
-    let count = end.saturating_sub(start);
-    for (index, sample) in history.iter().enumerate().skip(start).take(count) {
-        let (_, top) = bounds(sample);
-        let x = x0 + index as f64;
-        let y = top * height;
-        if index == start {
-            path.moveToPoint(NSPoint::new(x, y));
-        } else {
-            path.lineToPoint(NSPoint::new(x, y));
-        }
-        path.lineToPoint(NSPoint::new(x + 1.0, y));
-    }
-    for index in (start..end).rev() {
-        let Some(sample) = history.get(index) else {
             continue;
-        };
-        let (bottom, _) = bounds(sample);
+        }
         let x = x0 + index as f64;
-        let y = bottom * height;
-        path.lineToPoint(NSPoint::new(x + 1.0, y));
-        path.lineToPoint(NSPoint::new(x, y));
+        if points.is_empty() && x > 0.0 {
+            points.push(SeriesPoint {
+                x: 0.0,
+                lower: 0.0,
+                upper: 0.0,
+                ink: sample.ink,
+            });
+            let ramp_start = (x - 1.0).max(0.0);
+            if ramp_start > 0.0 && ramp_start < x {
+                points.push(SeriesPoint {
+                    x: ramp_start,
+                    lower: 0.0,
+                    upper: 0.0,
+                    ink: sample.ink,
+                });
+            }
+        }
+        let (lower, upper) = bounds(sample);
+        points.push(SeriesPoint {
+            x,
+            lower,
+            upper,
+            ink: sample.ink,
+        });
     }
-    path.closePath();
+    if let Some(&last) = points.last()
+        && last.x < width
+    {
+        points.push(SeriesPoint { x: width, ..last });
+    }
+    points
 }
 
-/// Draws a per-sample coloured single-series graph, one path per palette ink.
-fn draw_per_sample(history: &History, spec: &GraphSpec, x0: f64, height: f64, max: f32) {
-    let len = history.len();
-    let last_ink = spec.inks.len().saturating_sub(1);
-    let ink_of = |index: usize| {
-        history
-            .get(index)
-            .filter(|sample| !sample.gap)
-            .map(|sample| usize::from(sample.ink).min(last_ink))
-    };
-    for (palette, &ink) in spec.inks.iter().enumerate() {
-        let path = NSBezierPath::bezierPath();
-        let mut any = false;
-        let mut start = 0;
-        while start < len {
-            if ink_of(start) != Some(palette) {
-                start += 1;
-                continue;
-            }
-            let mut end = start + 1;
-            while end < len && ink_of(end) == Some(palette) {
-                end += 1;
-            }
-            add_single_run(&path, history, start, end, x0, height, max);
-            any = true;
-            start = end;
-        }
-        if any {
-            fill(&path, ink, 1.0);
-        }
+/// Adds the closed area polygon between the upper and lower bounds of
+/// `points` to `path`.
+fn add_area_subpath(path: &NSBezierPath, points: &[SeriesPoint], height: f64) {
+    if points.len() < 2 {
+        return;
     }
-}
-
-/// Adds one closed area polygon for series 0 of samples `start..end` (all
-/// with a value) to `path`.
-fn add_single_run(
-    path: &NSBezierPath,
-    history: &History,
-    start: usize,
-    end: usize,
-    x0: f64,
-    height: f64,
-    max: f32,
-) {
-    let count = end.saturating_sub(start);
-    for (index, sample) in history.iter().enumerate().skip(start).take(count) {
-        let y = level(sample.values[0], max) * height;
-        let x = x0 + index as f64;
-        if index == start {
-            path.moveToPoint(NSPoint::new(x, y));
+    for (index, point) in points.iter().enumerate() {
+        let at = NSPoint::new(point.x, point.upper * height);
+        if index == 0 {
+            path.moveToPoint(at);
         } else {
-            path.lineToPoint(NSPoint::new(x, y));
+            path.lineToPoint(at);
         }
-        path.lineToPoint(NSPoint::new(x + 1.0, y));
     }
-    for index in (start..end).rev() {
-        let x = x0 + index as f64;
-        path.lineToPoint(NSPoint::new(x + 1.0, 0.0));
-        path.lineToPoint(NSPoint::new(x, 0.0));
+    for point in points.iter().rev() {
+        path.lineToPoint(NSPoint::new(point.x, point.lower * height));
     }
     path.closePath();
+}
+
+/// Adds a per-sample coloured polyline's area to `paths`, one path per
+/// palette ink. Each segment takes the ink of the sample at its left end;
+/// a gap bridge keeps the previous valid sample's ink until the next sample.
+fn add_colored_areas(paths: &mut [Retained<NSBezierPath>], points: &[SeriesPoint], height: f64) {
+    let Some(last_ink) = paths.len().checked_sub(1) else {
+        return;
+    };
+    if points.len() < 2 {
+        return;
+    }
+    let ink_of = |point: &SeriesPoint| usize::from(point.ink).min(last_ink);
+    let mut start = 0;
+    while start + 1 < points.len() {
+        let ink = ink_of(&points[start]);
+        let mut end = start + 1;
+        while end + 1 < points.len() && ink_of(&points[end]) == ink {
+            end += 1;
+        }
+        add_area_subpath(&paths[ink], &points[start..=end], height);
+        start = end;
+    }
 }
 
 fn ink_color(ink: Ink) -> Retained<NSColor> {
@@ -425,16 +433,121 @@ mod tests {
         assert_eq!(high, 1.0);
     }
 
+    fn points(history: &History, width: f64) -> Vec<SeriesPoint> {
+        series_points(history, width, |sample| (0.0, f64::from(sample.values[0])))
+    }
+
+    fn assert_points(actual: &[SeriesPoint], expected: &[(f64, f64, f64, u8)]) {
+        assert_eq!(actual.len(), expected.len(), "{actual:?}");
+        for (point, &(x, lower, upper, ink)) in actual.iter().zip(expected) {
+            assert!((point.x - x).abs() < 1e-6, "{point:?}");
+            assert!((point.lower - lower).abs() < 1e-6, "{point:?}");
+            assert!((point.upper - upper).abs() < 1e-6, "{point:?}");
+            assert_eq!(point.ink, ink, "{point:?}");
+        }
+    }
+
     #[test]
-    fn gaps_split_value_runs() {
+    fn history_starts_from_a_zero_baseline_and_holds_the_newest_sample() {
+        let mut history = History::with_capacity(10);
+        history.push(Reading::new(&[0.25], 0));
+        // One sample: flat zero from the left edge, one normal slope up to
+        // the first value, then the newest sample's column to the right edge.
+        assert_points(
+            &points(&history, 10.0),
+            &[
+                (0.0, 0.0, 0.0, 0),
+                (8.0, 0.0, 0.0, 0),
+                (9.0, 0.0, 0.25, 0),
+                (10.0, 0.0, 0.25, 0),
+            ],
+        );
+
+        history.push(Reading::new(&[0.5], 0));
+        assert_points(
+            &points(&history, 10.0),
+            &[
+                (0.0, 0.0, 0.0, 0),
+                (7.0, 0.0, 0.0, 0),
+                (8.0, 0.0, 0.25, 0),
+                (9.0, 0.0, 0.5, 0),
+                (10.0, 0.0, 0.5, 0),
+            ],
+        );
+
+        // Cleared on resume: the graph starts again from 0.
+        history.clear();
+        history.push(Reading::new(&[0.75], 0));
+        assert_points(
+            &points(&history, 10.0),
+            &[
+                (0.0, 0.0, 0.0, 0),
+                (8.0, 0.0, 0.0, 0),
+                (9.0, 0.0, 0.75, 0),
+                (10.0, 0.0, 0.75, 0),
+            ],
+        );
+    }
+
+    #[test]
+    fn gaps_are_bridged_and_the_newest_end_holds_the_last_value() {
         let mut history = History::with_capacity(5);
-        history.push(Reading::new(&[10.0], 0));
+        history.push(Reading::new(&[0.2], 0));
         history.push(Reading::no_value(0));
-        history.push(Reading::new(&[20.0], 0));
-        history.push(Reading::new(&[30.0], 0));
+        history.push(Reading::new(&[0.6], 0));
         history.push(Reading::no_value(0));
-        let mut runs = Vec::new();
-        for_each_run(&history, |start, end| runs.push((start, end)));
-        assert_eq!(runs, [(0, 1), (2, 4)]);
+        history.push(Reading::no_value(0));
+        let series = points(&history, 5.0);
+        // The middle gap adds no vertex: the direct segment from x=0 to
+        // x=2 is linear interpolation (0.4 at the gap's x=1 column).
+        // Trailing gaps and the newest column hold the last valid value.
+        assert_points(
+            &series,
+            &[(0.0, 0.0, 0.2, 0), (2.0, 0.0, 0.6, 0), (5.0, 0.0, 0.6, 0)],
+        );
+        let at_gap = series[0].upper + (series[1].upper - series[0].upper) * 0.5;
+        assert!((at_gap - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn leading_gaps_keep_the_zero_baseline_and_all_gaps_draw_nothing() {
+        let mut history = History::with_capacity(4);
+        history.push(Reading::no_value(0));
+        history.push(Reading::no_value(0));
+        history.push(Reading::new(&[0.5], 0));
+        assert_points(
+            &points(&history, 4.0),
+            &[
+                (0.0, 0.0, 0.0, 0),
+                (2.0, 0.0, 0.0, 0),
+                (3.0, 0.0, 0.5, 0),
+                (4.0, 0.0, 0.5, 0),
+            ],
+        );
+
+        let mut only_gaps = History::with_capacity(3);
+        only_gaps.push(Reading::no_value(0));
+        only_gaps.push(Reading::no_value(0));
+        assert!(points(&only_gaps, 3.0).is_empty());
+    }
+
+    #[test]
+    fn per_sample_inks_keep_their_columns_and_bridge_with_the_previous_ink() {
+        let mut history = History::with_capacity(4);
+        history.push(Reading::new(&[0.2], 1));
+        history.push(Reading::no_value(2));
+        history.push(Reading::new(&[0.6], 2));
+        // Leading baseline and ramp use the first valid sample's ink; the
+        // bridge and trailing hold use the last valid sample's ink.
+        let series = points(&history, 4.0);
+        assert_points(
+            &series,
+            &[
+                (0.0, 0.0, 0.0, 1),
+                (1.0, 0.0, 0.2, 1),
+                (3.0, 0.0, 0.6, 2),
+                (4.0, 0.0, 0.6, 2),
+            ],
+        );
     }
 }
