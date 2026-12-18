@@ -24,10 +24,11 @@ Only semantic `NSColor`s. They adapt to appearance, contrast settings and select
 | CPU graph: user | `NSColor.systemBlueColor` | CPU history graph, user share stacked at the bottom |
 | CPU graph: system | `NSColor.systemRedColor` | CPU history graph, system share stacked on top |
 | Memory graph: normal | `NSColor.systemGreenColor` | Memory pressure history graph, normal level |
-| Memory graph: warning | `NSColor.systemYellowColor` | Memory pressure history graph, warning level |
+| Memory graph: warning | `NSColor.systemOrangeColor` | Memory pressure history graph, warning level (orange instead of yellow, which has too little contrast on the light window background) |
 | Memory graph: critical | `NSColor.systemRedColor` | Memory pressure history graph, critical level |
+| Graph area | `NSColor.quaternaryLabelColor` fill, `NSColor.separatorColor` 1 pt border | Behind the series, so an empty or near-zero graph is still a visible graph |
 
-No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here. The graph colours are semantic system colours, so they resolve per appearance and Increase Contrast like the rest; the graphs redraw when the effective appearance changes.
+No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here. The graph colours and its area are semantic system colours, so they resolve per appearance and Increase Contrast like the rest; the graphs redraw when the effective appearance changes.
 
 ## Themes
 
@@ -184,11 +185,11 @@ The bottom panel below the table belongs to the view. Figure panels keep their l
 
 Each view lists its graphs, in priority order, in `View::graphs`; they are drawn to the right of the figure panels:
 
-- **CPU graph:** CPU load over time, 0–100 % of the machine, with user (`systemBlueColor`) stacked below system (`systemRedColor`).
-- **Memory graph:** memory used as a share of physical memory over time, filled from the bottom. Each sample has the colour of the system's pressure level at that sample: green normal, yellow warning, red critical. The level comes from the kernel's `kern.memorystatus_vm_pressure_level` sysctl, sampled with the memory figures.
+- **CPU graph:** CPU load over time, 0–100 % of the machine on a fixed scale, with user (`systemBlueColor`) stacked below system (`systemRedColor`).
+- **Memory graph:** memory pressure over time, the share of memory the system reports as under pressure (`100 - kern.memorystatus_level`, the free percentage `memory_pressure` reports), filled from the bottom on a fixed 0–100 scale. Each sample has the colour of the system's pressure level at that sample, from `kern.memorystatus_vm_pressure_level` sampled with the memory figures: green normal, orange warning, red critical. If `kern.memorystatus_level` is unavailable the sample is a gap rather than zero.
 - **All:** both graphs, sharing the available width; if both do not fit, only the CPU graph; when even one does not fit beside the three figure panels, no graph is shown. CPU and Memory each show their one graph.
-- **Component:** one `NSView` subclass (`src/app/graph.rs`) drawing with `NSBezierPath` from a fixed-size ring buffer (`src/history.rs`). It is generic over the number of series, stacked or overlaid drawing, one semantic colour per series, and an optional per-sample palette. The buffer keeps one sample per point of graph width; the newest sample is at the right edge and the graph scrolls one point per sample. The figure panels and graphs are laid out with frames in `src/app/window.rs`.
-- **Refresh:** one sample and at most one `setNeedsDisplay:` per refresh (every 2 s), only while the window can be seen. Nothing is drawn while the window is hidden, minimised or covered. History starts empty when the window becomes visible again, and a graph hidden for lack of width starts empty when it returns.
+- **Component:** one `NSView` subclass (`src/app/graph.rs`) drawing with `NSBezierPath` from a fixed-size ring buffer (`src/history.rs`). It is generic over the number of series, stacked or overlaid drawing, one semantic colour per series, an optional per-sample palette, and the vertical scale: `Fixed(max)` or `PeakOfHistory` (auto-scaled to the highest value in the visible history, the stacked sum or the largest overlaid series), so Disk and Network rates can reuse it. Readings store raw values in the scale's units plus an optional gap ("no value", such as the first sample after a pause): a gap keeps its place on the time axis, leaves its column blank and does not affect auto-scaling. The buffer keeps one sample per point of graph width; the newest sample is at the right edge and the graph scrolls one point per sample. The graph area is always filled with `quaternaryLabelColor` and outlined with a 1-point `separatorColor` border before the series, so an empty or near-zero graph is still visible. The figure panels and graphs are laid out with frames in `src/app/window.rs`.
+- **Refresh:** one point per timer sample (every 2 s) and at most one `setNeedsDisplay:` per sample, only while the window can be seen; the initial fill, resume, view switch and delayed refreshes update the figures without adding a point, and a CPU sample that only sets the baseline after a pause is skipped. Nothing is drawn while the window is hidden, minimised or covered. History starts empty when the window becomes visible again, and a graph hidden for lack of width starts empty when it returns.
 
 In every view that shows a process count (All's Counts panel and CPU's Processes panel), while a filter hides rows an indented **Hidden:** line appears under the count it belongs to; All's Apps line gains one when whole app groups are hidden. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The panels keep their labels and figures top-aligned as lines are added. The whole-machine figures stay as they are; the counts still total every row.
 
@@ -211,7 +212,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Read only the figures the visible view shows.
 - Check GitHub for a newer release only at launch (at most once a day) or from Check for Updates…, and download only after Update is clicked.
 - Say plainly when an update fails, and leave the installed app untouched.
-- Use semantic system colours for graph series; redraw a history graph once per sample, only while the window is visible.
+- Use semantic system colours for graph series and its area; redraw a history graph once per sample, only while the window is visible.
 
 ### Don't
 

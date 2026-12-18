@@ -69,8 +69,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
   Memory. Beside the figures, a history graph scrolls one point per sample:
-  CPU load with system and user stacked, and memory pressure coloured green,
-  yellow or red by the system's pressure level.
+  CPU load with system and user stacked, and memory pressure (the share the
+  system reports as under pressure) coloured green, orange or red by the
+  system's pressure level.
 
 ## Views
 
@@ -96,7 +97,8 @@ The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start empty when the window becomes visible again after being
 hidden. All shows both graphs when there is room, or only the CPU graph when
 the window is too narrow for both; no graph is drawn while the window is
-hidden, minimised or covered.
+hidden, minimised or covered. Their area stays outlined even with no samples
+or near-zero load.
 
 ## Light by design
 
@@ -105,7 +107,7 @@ A monitor should not show up in its own list.
 | | monirust | Activity Monitor |
 | --- | --- | --- |
 | Memory | **35–43 MB** | 164 MB |
-| CPU, window visible | **1.4–1.9 %** of one core | 2.6 % (in the background) |
+| CPU, window visible | **~2.2 %** of one core (debug build, graphs drawing) | 2.6 % (in the background) |
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
 <sub>Measured once on an Apple Silicon Mac with about 600 processes. Your
