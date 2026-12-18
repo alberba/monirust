@@ -269,6 +269,12 @@ fn build_outline(
     }
     // SAFETY: the menu's target, the controller, outlives the outline.
     unsafe { outline.setMenu(Some(&controller.context_menu(mtm))) };
+    // SAFETY: the controller outlives the outline, and `getInfo:` takes a
+    // single sender argument.
+    unsafe {
+        outline.setTarget(Some(controller));
+        outline.setDoubleAction(Some(sel!(getInfo:)));
+    }
     outline
 }
 

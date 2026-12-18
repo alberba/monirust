@@ -87,9 +87,11 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
         hide_apple.setTarget(Some(target));
     }
     view.addItem(&NSMenuItem::separatorItem(mtm));
+    add(&view, "Get Info", sel!(getInfo:), "i", mtm);
     let search = add(&view, "Search the Web", sel!(searchWeb:), "g", mtm);
     search
         .setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Shift);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
     let quit = add(&view, "Quit Process…", sel!(quitProcess:), "q", mtm);
     quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
     add(

@@ -248,6 +248,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
+| Get info on a process or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 | Update monirust | Click **Update Available** in the toolbar, or monirust › Check for Updates… |
@@ -271,6 +272,22 @@ hidden. Hidden rows stay hidden while searching.
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
 the processes that keep your session running.
+
+**Get Info** opens a sheet on the main window with four parts: identity and
+origin (name, PID, app, parent and responsible process, user, executable path,
+arguments, when it started and how long it has run), signature and provenance
+(who signed the executable, bundle identifier and version), live usage (% CPU,
+CPU time, memory and threads, updated every sample in every view) and actions:
+Show in Finder, Search the Web (in the default browser, leaving the sheet open;
+not on the macOS group), Copy every field as text, and Quit… (which opens the
+same confirmation as the toolbar and menu). On an app row the sheet describes
+the bundle: path, version, signature, number of processes and summed usage,
+matching the row's visible members and naming any members the hide option
+leaves out. Values are selectable; what macOS does not disclose, such as
+another user's arguments, shows "—". If the process or app exits while the
+sheet is open, it says so and keeps the last values readable. Only one sheet
+is open at a time: Get Info, the Quit commands and Help › What's New are
+disabled while any sheet is attached.
 
 ### Processes left behind by closed apps
 
