@@ -7,6 +7,7 @@ mod menu;
 mod prefs;
 mod quit;
 mod rows;
+mod updater;
 mod web;
 mod whats_new;
 mod window;
