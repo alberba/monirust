@@ -69,7 +69,7 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Notes bullet indent | 16 | From bullet to title and wrapped lines; sentence aligns with title |
 | Notes item gap | 8 | Between list entries |
 
-Window: 760 × 560 at first launch, minimum 480 × 300; size and position are remembered (`frameAutosaveName`). Each view remembers its own column widths and order, and its own sort; the selected view is remembered between launches.
+Window: 900 × 560 at first launch (wide enough for the centred view selector to show its three segments), minimum 480 × 300; size and position are remembered (`frameAutosaveName`). Each view remembers its own column widths and order, and its own sort; the selected view is remembered between launches.
 
 | Column | Used by | Width | Alignment | First click sorts |
 | --- | --- | --- | --- | --- |

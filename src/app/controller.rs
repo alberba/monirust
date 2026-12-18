@@ -1042,6 +1042,12 @@ impl Controller {
             .since_last_sample_ns()
             .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
         self.refresh_with(keep_rates);
+        if !keep_rates {
+            // That was a full sample: restart the timer so the next one
+            // measures a whole interval instead of what is left of it.
+            self.stop_timer();
+            self.start_timer();
+        }
     }
 
     fn refresh_with(&self, keep_rates: bool) {

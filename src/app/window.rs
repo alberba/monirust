@@ -80,7 +80,7 @@ fn center_toolbar_item(toolbar: &NSToolbar, identifier: &NSString) {
 }
 
 pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMarker) -> Ui {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 560.0));
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 560.0));
     // SAFETY: released-when-closed is turned off right below.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
