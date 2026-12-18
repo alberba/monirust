@@ -334,8 +334,12 @@ impl CurlPaths {
     }
 
     fn prepare(&self) -> std::io::Result<()> {
-        std::fs::write(&self.status, b"")?;
-        std::fs::write(&self.stderr, b"")?;
+        let prepared =
+            std::fs::write(&self.status, b"").and_then(|_| std::fs::write(&self.stderr, b""));
+        if let Err(error) = prepared {
+            self.cleanup();
+            return Err(error);
+        }
         let _ = std::fs::remove_file(&self.body);
         Ok(())
     }
@@ -1263,6 +1267,64 @@ mod tests {
         assert!(!paths.status.exists());
         assert!(!paths.stderr.exists());
         assert!(!paths.body.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_paths_prepare_failure_cleans_up_partial_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "monirust-curl-paths-failure-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let paths = CurlPaths {
+            body: dir.join("request.body"),
+            status: dir.join("request.status"),
+            stderr: dir.join("request.stderr"),
+        };
+        std::fs::write(&paths.body, b"stale body").expect("write stale body");
+        // `status` is written first, then writing `stderr` fails because it is
+        // a directory: preparation must remove the already-created status file
+        // and the stale body.
+        std::fs::create_dir_all(&paths.stderr).expect("make stderr a directory");
+        let error = paths.prepare().expect_err("stderr path is a directory");
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!paths.status.exists());
+        assert!(!paths.body.exists());
+        assert!(paths.stderr.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_clears_active_fetches_and_removes_their_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("monirust-shutdown-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let paths = CurlPaths {
+            body: dir.join("request.body"),
+            status: dir.join("request.status"),
+            stderr: dir.join("request.stderr"),
+        };
+        paths.prepare().expect("prepare temp files");
+        std::fs::write(&paths.body, b"body").expect("write body");
+        let check = paths.clone();
+        let runtime = Runtime::new();
+        runtime.fetch_tasks.borrow_mut().push(ActiveFetch {
+            id: 1,
+            // Not launched: shutdown still drops and cleans the stored fetch
+            // without signalling anything.
+            task: NSTask::new(),
+            paths,
+        });
+        *runtime.tool_task.borrow_mut() = Some(NSTask::new());
+        runtime.shutdown();
+        assert!(!check.status.exists());
+        assert!(!check.stderr.exists());
+        assert!(!check.body.exists());
+        assert!(runtime.fetch_tasks.borrow().is_empty());
+        assert!(runtime.tool_task.borrow().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
