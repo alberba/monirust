@@ -1,0 +1,112 @@
+//! Searching the web for a process or app by name, in the default browser.
+//!
+//! Only the row's displayed name is sent, never its path or arguments, and
+//! nothing leaves the machine until the user invokes the command.
+
+use std::fmt::Write;
+
+use objc2_app_kit::NSWorkspace;
+use objc2_foundation::{NSString, NSURL};
+
+use super::controller::Controller;
+use super::rows::Row;
+
+/// Google search URL for the quoted `name` followed by `macOS process`.
+pub fn search_url(name: &str) -> String {
+    let query = format!("\"{name}\" macOS process");
+    let mut url = String::from("https://www.google.com/search?q=");
+    for byte in query.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            url.push(byte as char);
+        } else {
+            let _ = write!(url, "%{byte:02X}");
+        }
+    }
+    url
+}
+
+/// Menu label for searching `name`.
+pub fn title(name: &str) -> String {
+    format!("Search the Web for “{name}”")
+}
+
+/// The name a row stands for: the app name of a group, the executable name
+/// of a process.
+pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
+    let state = controller.state();
+    match row {
+        Row::Group(id) => state.monitor.group(id).map(|group| group.name.clone()),
+        Row::Process(pid) => state
+            .monitor
+            .process(pid)
+            .map(|process| process.name.clone()),
+    }
+}
+
+/// Opens a web search for `name` in the default browser.
+pub fn open_name(name: &str) {
+    let Some(url) = NSURL::URLWithString(&NSString::from_str(&search_url(name))) else {
+        return;
+    };
+    NSWorkspace::sharedWorkspace().openURL(&url);
+}
+
+/// Opens a web search for `row` in the default browser.
+pub fn open_row(controller: &Controller, row: Row) {
+    if let Some(name) = row_name(controller, row) {
+        open_name(&name);
+    }
+}
+
+/// Opens a web search for the selected or right-clicked row.
+pub fn open_target(controller: &Controller) {
+    if let Some(row) = controller.target_row() {
+        open_row(controller, row);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_is_the_quoted_name_and_macos_process() {
+        assert_eq!(
+            search_url("Safari"),
+            "https://www.google.com/search?q=%22Safari%22%20macOS%20process"
+        );
+    }
+
+    #[test]
+    fn spaces_quotes_and_non_ascii_are_percent_encoded() {
+        assert_eq!(
+            search_url("Brave Browser Helper"),
+            "https://www.google.com/search?q=%22Brave%20Browser%20Helper%22%20macOS%20process"
+        );
+        assert_eq!(
+            search_url("say \"hi\""),
+            "https://www.google.com/search?q=%22say%20%22hi%22%22%20macOS%20process"
+        );
+        assert_eq!(
+            search_url("Éclair"),
+            "https://www.google.com/search?q=%22%C3%89clair%22%20macOS%20process"
+        );
+        assert_eq!(
+            search_url("日本語"),
+            "https://www.google.com/search?q=%22%E6%97%A5%E6%9C%AC%E8%AA%9E%22%20macOS%20process"
+        );
+    }
+
+    #[test]
+    fn url_delimiters_and_other_reserved_characters_are_encoded() {
+        assert_eq!(
+            search_url("a&b?c#d+e%f"),
+            "https://www.google.com/search?q=%22a%26b%3Fc%23d%2Be%25f%22%20macOS%20process"
+        );
+    }
+
+    #[test]
+    fn title_names_the_row() {
+        assert_eq!(title("Safari"), "Search the Web for “Safari”");
+    }
+}
