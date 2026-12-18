@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use monirust::format::{self, MISSING};
 use monirust::group::Kind;
-use monirust::monitor::{Column, Filter, Hidden, Monitor, Sort};
+use monirust::monitor::{Column, Filter, GroupFigures, Hidden, Monitor, Sort, TrackedGroup};
 
 use crate::json::Json;
 use crate::{SCHEMA_VERSION, kind_id, percent_json, token_and_time};
@@ -93,8 +93,18 @@ pub fn run(args: &[String]) -> i32 {
             let Some(group) = monitor.group(id) else {
                 continue;
             };
+            let Some(figures) = monitor.visible_group_figures(id, &options.filter, options.hidden)
+            else {
+                continue;
+            };
             let mut members = Vec::new();
-            monitor.visible_members(id, options.sort, &options.filter, &mut members);
+            monitor.visible_members_with_hidden(
+                id,
+                options.sort,
+                &options.filter,
+                options.hidden,
+                &mut members,
+            );
             let processes = members
                 .iter()
                 .filter_map(|&pid| monitor.process(pid))
@@ -119,10 +129,10 @@ pub fn run(args: &[String]) -> i32 {
                     "bundle",
                     Json::opt_string(group.key.bundle().map(str::to_owned)),
                 ),
-                ("process_count", Json::UInt(group.members.len() as u64)),
-                ("unreadable", Json::UInt(group.unreadable as u64)),
-                ("cpu_percent", percent_json(group.readable_cpu())),
-                ("memory_bytes", Json::opt_u64(group.readable_memory())),
+                ("process_count", Json::UInt(figures.members as u64)),
+                ("unreadable", Json::UInt(figures.unreadable as u64)),
+                ("cpu_percent", percent_json(figures.readable_cpu())),
+                ("memory_bytes", Json::opt_u64(figures.readable_memory())),
                 ("processes", Json::Array(processes)),
             ]));
         }
@@ -150,9 +160,19 @@ pub fn run(args: &[String]) -> i32 {
         let Some(group) = monitor.group(id) else {
             continue;
         };
-        print_group(group);
+        let Some(figures) = monitor.visible_group_figures(id, &options.filter, options.hidden)
+        else {
+            continue;
+        };
+        print_group(group, &figures);
         if options.expand {
-            monitor.visible_members(id, options.sort, &options.filter, &mut members);
+            monitor.visible_members_with_hidden(
+                id,
+                options.sort,
+                &options.filter,
+                options.hidden,
+                &mut members,
+            );
             for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
                 let label = format!("{:>6} {}", process.pid, process.name);
                 println!(
@@ -173,8 +193,8 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
-fn print_group(group: &monirust::monitor::TrackedGroup) {
-    let note = match (group.unreadable, group.kind()) {
+fn print_group(group: &TrackedGroup, figures: &GroupFigures) {
+    let note = match (figures.unreadable, group.kind()) {
         (0, Kind::App | Kind::Other) => String::new(),
         (0, Kind::System) => "  (system)".to_owned(),
         (hidden, _) => format!("  ({hidden} not readable without root)"),
@@ -182,9 +202,11 @@ fn print_group(group: &monirust::monitor::TrackedGroup) {
     println!(
         "{:<34} {:>5} {:>7} {:>10}{note}",
         truncate(&group.name, 34),
-        group.members.len(),
-        group.readable_cpu().map_or(MISSING.to_owned(), format::cpu),
-        group
+        figures.members,
+        figures
+            .readable_cpu()
+            .map_or(MISSING.to_owned(), format::cpu),
+        figures
             .readable_memory()
             .map_or(MISSING.to_owned(), format::memory),
     );
