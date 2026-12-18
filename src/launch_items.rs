@@ -162,10 +162,18 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
             .filter_map(Result::ok)
             .map(|entry| entry.path())
             .filter(|path| {
-                // Do not follow symlinks: a link in a launch directory pointing
-                // outside it (for example at a `/Library` plist) must not be
-                // classified as an item of the directory that contains the link.
-                std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+                // In the user's folder a symlink is skipped: a link there
+                // pointing elsewhere (for example at a `/Library` plist) must
+                // not become a user agent anyone may change. Root-owned
+                // folders follow links, since macOS ships Apple agents as
+                // links into its cryptexes; the item keeps the link's path.
+                let is_file = if scope == Scope::UserAgent {
+                    std::fs::symlink_metadata(path)
+                        .is_ok_and(|metadata| metadata.file_type().is_file())
+                } else {
+                    path.is_file()
+                };
+                is_file
                     && path
                         .extension()
                         .is_some_and(|extension| extension == "plist")
@@ -233,6 +241,14 @@ pub fn canonical_path(path: &Path) -> Option<PathBuf> {
         pending.push(current.file_name()?.to_os_string());
         current = current.parent()?;
     }
+}
+
+/// Whether `path` lies in one of the cryptexes macOS mounts for its own
+/// components (Safari's agents, for example): those items are Apple's.
+pub fn is_apple_cryptex(path: &str) -> bool {
+    ["/System/Volumes/Preboot/Cryptexes/", "/System/Cryptexes/"]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
 }
 
 /// Whether `reported` and `expected` name the same property list after
@@ -873,5 +889,35 @@ gui/501 = {
             parse_item_path("path = /some/file\n"),
             Some("/some/file".to_owned())
         );
+    }
+
+    #[test]
+    fn cryptex_paths_are_apple() {
+        assert!(is_apple_cryptex(
+            "/System/Volumes/Preboot/Cryptexes/App/System/Library/LaunchAgents/com.apple.webinspectord.plist"
+        ));
+        assert!(is_apple_cryptex("/System/Cryptexes/App/x.plist"));
+        assert!(!is_apple_cryptex("/System/Library/LaunchAgents/x.plist"));
+        assert!(!is_apple_cryptex("/Users/alice/System/Cryptexes/x.plist"));
+    }
+
+    #[test]
+    fn protected_folders_follow_symlinks_and_the_user_folder_does_not() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("monirust-links-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let target = root.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict><key>Label</key><string>com.example.linked</string>
+<key>Program</key><string>/usr/bin/true</string></dict></plist>"#;
+        std::fs::write(target.join("linked.plist"), plist).unwrap();
+        let user = root.join("home/Library/LaunchAgents");
+        std::fs::create_dir_all(&user).unwrap();
+        symlink(target.join("linked.plist"), user.join("linked.plist")).unwrap();
+        let home = root.join("home");
+        let found = discover_in(home.to_str().unwrap(), &[Scope::UserAgent]);
+        assert!(found.is_empty(), "a symlink in the user folder is skipped");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

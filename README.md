@@ -232,14 +232,17 @@ never needs root and never deletes files.
 `/Library/LaunchAgents` and `/Library/LaunchDaemons` (XML or binary, through
 CoreFoundation) and combines them with `launchctl` for loaded/running state and
 PID; `--all` adds Apple's items in `/System/Library/LaunchAgents` and
-`/System/Library/LaunchDaemons`. Symlinks in a launch directory are ignored, so
-a link pointing outside it does not become an item of that scope. It flags a
+`/System/Library/LaunchDaemons`. Symlinks in `~/Library/LaunchAgents` are
+ignored, so a link pointing elsewhere does not become a user agent; the
+root-owned folders follow them, because macOS ships some Apple agents (Safari's)
+as links into its cryptexes, and a job loaded from a cryptex counts as Apple's. It flags a
 program that is missing, unsigned, signed ad hoc, or in a temporary, Downloads
 or hidden directory, using the same reason IDs as `unknown`. The user's home
 directory comes from the user database (`getpwuid(getuid())`), not `$HOME`; if
 the canonicalised `~/Library/LaunchAgents` equals or lies inside
 `/System/Library`, `/Library` or another protected launch directory, the
-command refuses. `disable` and `enable` touch only the current user's agents in
+command refuses with reason `untrusted_home` (exit 3 or 4); if the home folder
+cannot be determined it stops with `home_unavailable` (exit 1). `disable` and `enable` touch only the current user's agents in
 `~/Library/LaunchAgents`, with `launchctl disable`/`enable` and
 `bootout`/`bootstrap`; no file is edited or deleted, and `enable` reverses
 `disable`. Machine-wide items in `/Library` and Apple's items in

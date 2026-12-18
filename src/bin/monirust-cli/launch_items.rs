@@ -53,8 +53,12 @@ agents in ~/Library/LaunchAgents can be changed; machine-wide items in
 codes, and so is a label that also exists in either protected scope even when
 a user plist uses it. The home directory comes from the user database
 (getpwuid(getuid())), not $HOME; if the user's LaunchAgents folder resolves
-inside /System/Library or /Library, the command refuses. Symlinks in a launch
-directory are ignored. Before changing a loaded job, `launchctl print
+inside /System/Library or /Library, the command refuses (reason
+untrusted_home, exit 3 or 4); if the home folder cannot be determined or
+resolved it stops with reason home_unavailable, exit 1. Symlinks in
+~/Library/LaunchAgents are ignored; in the root-owned folders they are followed
+(macOS ships some Apple agents as links into its cryptexes), and a job loaded
+from a cryptex counts as Apple's. Before changing a loaded job, `launchctl print
 gui/<uid>/<label>` must report the user's plist as its path (canonicalised);
 otherwise the change is refused with reason plist_mismatch. Disabling uses
 launchd's override database, so `enable` restores the item.
@@ -75,8 +79,8 @@ JSON (--json), schema_version 1:
                   override is already in place and how to roll it back, and
                   applied_commands lists the commands that took effect.
   On a usage error: schema_version, error \"usage\", message.
-  On an unsafe home directory: schema_version, error \"refused\", reason,
-  message.
+  On an unsafe or unavailable home directory: schema_version,
+  error \"refused\", reason (untrusted_home | home_unavailable), message.
 
 Exit codes:
   0  list succeeded, or every change was done (or previewed with --dry-run)
@@ -148,6 +152,9 @@ fn launchctl_output(args: &[&str]) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct HomeError {
     exit_code: i32,
+    /// `untrusted_home` when the folder resolves into a protected scope,
+    /// `home_unavailable` when it cannot be determined or resolved.
+    reason: &'static str,
     message: String,
 }
 
@@ -155,6 +162,7 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
     if home.is_empty() || !home.starts_with('/') {
         return Err(HomeError {
             exit_code: 1,
+            reason: "home_unavailable",
             message: "cannot determine the current user's home directory".to_owned(),
         });
     }
@@ -166,6 +174,7 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
     };
     let canonical = rules::canonical_path(Path::new(&dir)).ok_or_else(|| HomeError {
         exit_code: 1,
+        reason: "home_unavailable",
         message: format!("cannot resolve user LaunchAgents directory {dir}"),
     })?;
     if let Some(root) = rules::protected_root_containing(&canonical) {
@@ -176,6 +185,7 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
         };
         return Err(HomeError {
             exit_code,
+            reason: "untrusted_home",
             message: format!(
                 "refused: user LaunchAgents directory {} resolves inside protected scope {root}",
                 canonical.display()
@@ -188,6 +198,7 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
 fn current_home() -> Result<String, HomeError> {
     let home = sys::home_dir(sys::current_uid()).ok_or_else(|| HomeError {
         exit_code: 1,
+        reason: "home_unavailable",
         message: "cannot determine the current user's home directory from the user database"
             .to_owned(),
     })?;
@@ -200,7 +211,7 @@ fn home_refusal(json: bool, error: &HomeError) -> i32 {
         let output = Json::object([
             ("schema_version", Json::UInt(SCHEMA_VERSION)),
             ("error", Json::string("refused")),
-            ("reason", Json::string("untrusted_home")),
+            ("reason", Json::string(error.reason)),
             ("message", Json::string(&error.message)),
         ]);
         crate::print_json(&output);
@@ -735,6 +746,7 @@ fn loaded_mismatch_result(item: &LaunchItem, reported: Option<&str>, home: &str)
     if let Some(path) = reported {
         let protected = rules::scope_for_plist(path, home)
             .and_then(rules::refusal)
+            .or_else(|| rules::is_apple_cryptex(path).then_some(Refusal::Apple))
             .or_else(|| {
                 rules::canonical_path(Path::new(path)).and_then(|canonical| {
                     match rules::protected_root_containing(&canonical) {
@@ -843,8 +855,17 @@ pub fn find_for_process(pid: pid_t, ancestors: &[pid_t]) -> Option<FoundLaunchIt
         let Some(plist) = rules::parse_item_path(&output) else {
             continue;
         };
-        let Some(scope) = rules::scope_for_plist(&plist, &home) else {
-            continue;
+        let scope = match rules::scope_for_plist(&plist, &home) {
+            Some(scope) => scope,
+            // Apple agents shipped in a cryptex report the cryptex path.
+            None if rules::is_apple_cryptex(&plist) => {
+                if domain.starts_with("system") {
+                    Scope::SystemDaemon
+                } else {
+                    Scope::SystemAgent
+                }
+            }
+            None => continue,
         };
         return Some(FoundLaunchItem {
             label: label.clone(),
