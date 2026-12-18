@@ -576,6 +576,7 @@ define_class!(
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             self.persist_columns();
+            self.updater().shutdown();
         }
 
         #[unsafe(method(applicationDidHide:))]

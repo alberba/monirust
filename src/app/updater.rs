@@ -39,8 +39,20 @@ const MANUAL_COMMAND_HEIGHT: f64 = 58.0;
 const ACCESSORY_GAP: f64 = 12.0;
 /// Program used for HTTP requests, so the app loads no network stack itself.
 const CURL: &str = "/usr/bin/curl";
-/// Request timeout passed to curl, in seconds.
-const REQUEST_TIMEOUT_SECONDS: &str = "20";
+/// Connection timeout passed to curl, in seconds.
+const CURL_CONNECT_TIMEOUT_SECONDS: &str = "20";
+/// Total transfer budget, matching the old session's 120 s resource timeout.
+const CURL_MAX_TIME_SECONDS: &str = "120";
+/// Abort a transfer that stays below this speed for
+/// [`CURL_SPEED_TIME_SECONDS`], approximating the old 20 s inactivity timeout.
+const CURL_SPEED_LIMIT: &str = "1";
+const CURL_SPEED_TIME_SECONDS: &str = "20";
+
+struct ActiveFetch {
+    id: u64,
+    task: Retained<NSTask>,
+    paths: CurlPaths,
+}
 
 /// State the controller keeps for the update flow.
 pub struct Runtime {
@@ -51,7 +63,7 @@ pub struct Runtime {
     next_token: Cell<u64>,
     progress: RefCell<Option<Retained<NSWindow>>>,
     tool_task: RefCell<Option<Retained<NSTask>>>,
-    fetch_tasks: RefCell<Vec<(u64, Retained<NSTask>)>>,
+    fetch_tasks: RefCell<Vec<ActiveFetch>>,
     next_fetch: Cell<u64>,
 }
 
@@ -80,6 +92,23 @@ impl Runtime {
         let id = self.next_fetch.get().wrapping_add(1);
         self.next_fetch.set(id);
         id
+    }
+
+    /// Stops our own child processes and removes their temp files when the app
+    /// quits. Only tasks started by this updater are signalled.
+    pub fn shutdown(&self) {
+        let active: Vec<ActiveFetch> = self.fetch_tasks.borrow_mut().drain(..).collect();
+        for fetch in active {
+            if fetch.task.isRunning() {
+                fetch.task.terminate();
+            }
+            fetch.paths.cleanup();
+        }
+        if let Some(task) = self.tool_task.borrow_mut().take()
+            && task.isRunning()
+        {
+            task.terminate();
+        }
     }
 }
 
@@ -286,6 +315,7 @@ fn finish_check(controller: &Controller, manual: bool, result: Result<Vec<u8>, F
 
 /// Temporary files one curl request writes to before its termination
 /// handler reads them.
+#[derive(Clone)]
 struct CurlPaths {
     body: PathBuf,
     status: PathBuf,
@@ -317,11 +347,22 @@ impl CurlPaths {
     }
 }
 
-fn curl_arguments(url: &str, body_path: &str, timeout_seconds: &str) -> Vec<String> {
+fn curl_arguments(url: &str, body_path: &str) -> Vec<String> {
     vec![
+        "-q".to_string(),
         "-fsSL".to_string(),
+        "--connect-timeout".to_string(),
+        CURL_CONNECT_TIMEOUT_SECONDS.to_string(),
         "--max-time".to_string(),
-        timeout_seconds.to_string(),
+        CURL_MAX_TIME_SECONDS.to_string(),
+        "--speed-limit".to_string(),
+        CURL_SPEED_LIMIT.to_string(),
+        "--speed-time".to_string(),
+        CURL_SPEED_TIME_SECONDS.to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
         "-H".to_string(),
         "User-Agent: monirust".to_string(),
         "-H".to_string(),
@@ -405,6 +446,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
     let fetch_id = controller.updater().next_fetch_id();
     let paths = CurlPaths::new(fetch_id);
     if let Err(error) = paths.prepare() {
+        paths.cleanup();
         finish_request(
             controller,
             request,
@@ -416,7 +458,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
     }
     let task = NSTask::new();
     task.setExecutableURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(CURL))));
-    let arguments = curl_arguments(url, &path_argument(&paths.body), REQUEST_TIMEOUT_SECONDS);
+    let arguments = curl_arguments(url, &path_argument(&paths.body));
     let args: Vec<Retained<NSString>> = arguments
         .iter()
         .map(|argument| NSString::from_str(argument))
@@ -445,26 +487,22 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
         task.setStandardError(Some(as_any(&*stderr)));
     }
     let this = controller.retain();
-    let status_path = paths.status.clone();
-    let stderr_path = paths.stderr.clone();
-    let body_path = paths.body.clone();
+    let handler_paths = paths.clone();
     let handler = RcBlock::new(move |finished: NonNull<NSTask>| {
         // SAFETY: NSTask passes its live task to the termination handler.
         let status = unsafe { finished.as_ref().terminationStatus() };
-        let status_text = std::fs::read_to_string(&status_path).unwrap_or_default();
-        let stderr_text = std::fs::read_to_string(&stderr_path).unwrap_or_default();
-        let body = std::fs::read(&body_path).ok();
+        let status_text = std::fs::read_to_string(&handler_paths.status).unwrap_or_default();
+        let stderr_text = std::fs::read_to_string(&handler_paths.stderr).unwrap_or_default();
+        let body = std::fs::read(&handler_paths.body).ok();
         let result = interpret_curl(status, &status_text, &stderr_text, body);
-        let _ = std::fs::remove_file(&status_path);
-        let _ = std::fs::remove_file(&stderr_path);
-        let _ = std::fs::remove_file(&body_path);
+        handler_paths.cleanup();
         let result = RefCell::new(Some(result));
         let this = this.clone();
         let on_main = RcBlock::new(move || {
             this.updater()
                 .fetch_tasks
                 .borrow_mut()
-                .retain(|(id, _)| *id != fetch_id);
+                .retain(|fetch| fetch.id != fetch_id);
             if let Some(result) = result.borrow_mut().take() {
                 finish_request(&this, request, result);
             }
@@ -479,7 +517,11 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
             .updater()
             .fetch_tasks
             .borrow_mut()
-            .push((fetch_id, task)),
+            .push(ActiveFetch {
+                id: fetch_id,
+                task,
+                paths,
+            }),
         Err(error) => {
             paths.cleanup();
             let detail = format!("curl could not start: {}", error.localizedDescription());
@@ -1169,14 +1211,24 @@ mod tests {
         let args = curl_arguments(
             "https://api.github.com/repos/alberba/monirust/releases/latest",
             "/tmp/body",
-            "20",
         );
         assert_eq!(
             args,
             [
+                "-q",
                 "-fsSL",
-                "--max-time",
+                "--connect-timeout",
                 "20",
+                "--max-time",
+                "120",
+                "--speed-limit",
+                "1",
+                "--speed-time",
+                "20",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
                 "-H",
                 "User-Agent: monirust",
                 "-H",
@@ -1189,6 +1241,29 @@ mod tests {
                 "https://api.github.com/repos/alberba/monirust/releases/latest",
             ]
         );
+    }
+
+    #[test]
+    fn curl_paths_prepare_and_cleanup_remove_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("monirust-curl-paths-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let paths = CurlPaths {
+            body: dir.join("request.body"),
+            status: dir.join("request.status"),
+            stderr: dir.join("request.stderr"),
+        };
+        paths.prepare().expect("prepare temp files");
+        std::fs::write(&paths.body, b"body").expect("write body");
+        assert!(paths.status.exists());
+        assert!(paths.stderr.exists());
+        assert!(paths.body.exists());
+        paths.cleanup();
+        assert!(!paths.status.exists());
+        assert!(!paths.stderr.exists());
+        assert!(!paths.body.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
