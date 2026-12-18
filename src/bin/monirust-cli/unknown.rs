@@ -1,7 +1,7 @@
 //! `unknown`: processes outside apps and macOS, and suspicious apps.
 
 use monirust::group::Kind;
-use monirust::monitor::Monitor;
+use monirust::monitor::{Monitor, Needs};
 use monirust::signature::{Signature, SignatureCache};
 use monirust::sys;
 use monirust::unknown as rules;
@@ -91,7 +91,11 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut monitor = Monitor::new();
-    monitor.refresh();
+    let needs = Needs {
+        memory: true,
+        ..Needs::NONE
+    };
+    monitor.refresh(needs);
     let mut cache = SignatureCache::default();
     let mut processes = Vec::new();
     let mut apps = Vec::new();

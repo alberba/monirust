@@ -20,7 +20,7 @@ Only semantic `NSColor`s. They adapt to appearance, contrast settings and select
 | Text | `NSColor.labelColor` | Names and figures |
 | Secondary text | `NSColor.secondaryLabelColor` | Summary labels, and "—" for figures macOS does not disclose |
 | Selection | System accent, drawn by `NSTableRowView` | Selected row |
-| Toolbar and title bar | Unified window toolbar | Title, subtitle, quit button, filter control, search |
+| Toolbar and title bar | Unified window toolbar | Title, subtitle, quit button, view selector, filter control, search |
 
 No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here.
 
@@ -40,9 +40,10 @@ No hex values appear in the code. If a future element needs a colour that has no
 | Role | Font | Weight | Size | Where |
 | --- | --- | --- | --- | --- |
 | Window title and subtitle | System (title bar) | System | System | "monirust" / "All Processes by App" |
-| Column header | System (header cell) | Regular | System | Name, % CPU, Memory, Processes, PID |
+| Column header | System (header cell) | Regular | System | Name, % CPU, CPU Time, Threads, Memory, Compressed Memory, Processes, PID |
 | Row name | `systemFont` | Regular | `systemFontSize` (13 pt) | Group and process names |
-| Row figure | `monospacedDigitSystemFont` | Regular | 13 pt | % CPU, Memory, Processes, PID |
+| Row figure | `monospacedDigitSystemFont` | Regular | 13 pt | % CPU, CPU Time, Threads, Memory, Compressed Memory, Processes, PID |
+| View selector | System segmented control | System | System | All, CPU, Memory in the toolbar |
 | Summary label | `systemFont` | Regular | `smallSystemFontSize` (11 pt) | "System:", "Memory Used:"… |
 | Summary value | `monospacedDigitSystemFont` | Regular | 11 pt | The figures next to them |
 | Notes heading and item title | `systemFontOfSize_weight` | Semibold | 13 pt (`systemFontSize`) | Section labels and titles in sheets' notes lists |
@@ -60,23 +61,26 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Icon | 16 × 16 | Group icon in the name column |
 | Icon to text | 6 | Gap between icon and name |
 | Cell inset | 2 | Text inside numeric cells |
-| Summary bar height | 84 | Fits four lines of 11 pt text |
-| Summary padding | 12 vertical, 24 horizontal | Around the three panels |
+| Summary bar height | 84 | Fits four lines of 11 pt text; one panel centred, three spread left, centre and right |
+| Summary padding | 12 vertical, 24 horizontal | Around the panels |
 | Label to value | 12 | Inside each summary panel |
 | Search field | 180 preferred | Toolbar search item |
 | Notes list width | 400 fixed | Accessory view of What's New and update sheets |
 | Notes bullet indent | 16 | From bullet to title and wrapped lines; sentence aligns with title |
 | Notes item gap | 8 | Between list entries |
 
-Window: 760 × 560 at first launch, minimum 480 × 300; size and position are remembered (`frameAutosaveName`). Column widths and order are remembered too (`autosaveTableColumns`).
+Window: 900 × 560 at first launch (wide enough for the centred view selector to show its three segments), minimum 480 × 300; size and position are remembered (`frameAutosaveName`). Each view remembers its own column widths and order, and its own sort; the selected view is remembered between launches.
 
-| Column | Width | Alignment | First click sorts |
-| --- | --- | --- | --- |
-| Name | 280, min 120, absorbs window resizing | Left | A to Z |
-| % CPU | 64 | Right | Highest first |
-| Memory | 84 | Right | Highest first (default sort) |
-| Processes | 72 | Right | Highest first |
-| PID | 64 | Right | Highest first |
+| Column | Used by | Width | Alignment | First click sorts |
+| --- | --- | --- | --- | --- |
+| Name | All, CPU, Memory | 280, min 120, absorbs window resizing | Left | A to Z |
+| % CPU | All, CPU | 64 | Right | Highest first |
+| CPU Time | CPU | 88 | Right | Highest first |
+| Threads | CPU | 64 | Right | Highest first |
+| Memory | All, Memory | 84 | Right | Highest first |
+| Compressed Memory | Memory | 132 | Right | Highest first |
+| Processes | All, CPU, Memory | 72 | Right | Highest first |
+| PID | All, CPU, Memory | 64 | Right | Highest first |
 
 Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none.
 
@@ -84,14 +88,31 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ### Window and toolbar
 
-Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; flexible space; the filter control; the search field. Closing the window quits the app, so nothing keeps running in the background.
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button; when at least one visible process is abandoned, a second bordered button showing how many; a flexible space; the view selector (a system segmented control with All, CPU and Memory) centred in the window; a flexible space; the filter control and the search field. The selector is registered as the toolbar's centred item (`NSToolbar.centeredItemIdentifiers`, macOS 13+; the app falls back to the older single centred item on macOS 11 and 12), so it stays centred relative to the window instead of to the items beside it. When the toolbar is tight, AppKit collapses the selector to a compact All menu in place, still centred; at narrower widths items move into the overflow menu at the right, whose View entries select and check the current view. Closing the window quits the app, so nothing keeps running in the background.
+
+### Views
+
+Three views of the same processes, chosen from the toolbar's segmented control, View › All / CPU / Memory, or ⌘1, ⌘2 and ⌘3. The chosen view is remembered between launches, and each view remembers its own sort, column widths and order in the user defaults.
+
+| View | Columns | Bottom panel |
+| --- | --- | --- |
+| All | Name, % CPU, Memory, Processes, PID | CPU split; memory; processes and apps (today's window) |
+| CPU | Name, % CPU, CPU Time, Threads, Processes, PID | CPU split; threads; processes |
+| Memory | Name, Memory, Compressed Memory, Processes, PID | physical memory, memory used, cached files, swap used |
+
+- Adding a view is adding its columns, any panels it needs and one entry in `VIEWS`; the existing views do not change.
+- Switching views keeps the selection, expanded groups, scroll position and search. The outline's columns and sort descriptor are replaced in place, never reloaded.
+- Each view reads only the figures it shows: All reads exactly what it always did, CPU adds CPU Time, Threads and the machine thread count, Memory adds Compressed Memory and machine memory figures.
+- Group rows sum the readable members for every figure shown, as before; the sorting and displayed totals count only the members the visibility options leave in and ignore the search text.
+- Swap is a whole-machine figure in the Memory panel; macOS does not publish it per process.
+- Compressed Memory is per process where macOS lets monirust read it (through a task name port), and "—" elsewhere. If it cannot be read for any process, the column is left out.
 
 ### Process outline
 
-`NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column).
+`NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column). Its columns depend on the view (see Views).
 
-- **Group row:** disclosure triangle, icon, name, summed % CPU, summed memory, process count. PID is blank.
-- **Process row:** indented under its group, no icon, name, its own % CPU, memory and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
+- **Group row:** disclosure triangle, icon, name, summed % CPU, CPU Time, Threads, Memory, Compressed Memory, process count. PID is blank.
+- **Process row:** indented under its group, no icon, name, its own % CPU, CPU Time, Threads, Memory, Compressed Memory and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
 - **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
 - **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort. Only the text of loaded rows whose rounded figures changed is rewritten.
 
@@ -138,15 +159,17 @@ View › Quit Abandoned Processes…, and a toolbar button that appears only whi
 
 ### Summary bar
 
-Three panels below the table, spread evenly, labels in secondary text on the left and figures aligned right:
+The bottom panel below the table belongs to the view: one panel (centred) or three (spread left, centre and right), labels in secondary text on the left and figures aligned right:
 
-1. **CPU:** System, User, Idle, as percentages of the whole machine over the last interval.
-2. **Memory:** Physical Memory, Memory Used, Cached Files, Swap Used, computed as Activity Monitor does.
-3. **Counts:** Processes, Apps, and, while a filter hides rows, an indented **Hidden:** line under the count it belongs to. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The whole-machine figures stay as they are; the counts still total every row.
+1. **All:** CPU (System, User, Idle, as percentages of the whole machine over the last interval); Memory (Physical Memory, Memory Used, Cached Files, Swap Used, computed as Activity Monitor does); Counts (Processes, Apps).
+2. **CPU:** CPU split; Threads (running on the whole machine); Processes.
+3. **Memory:** Physical Memory, Memory Used, Cached Files, Swap Used.
+
+In every view that shows a process count (All's Counts panel and CPU's Processes panel), while a filter hides rows an indented **Hidden:** line appears under the count it belongs to; All's Apps line gains one when whole app groups are hidden. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The panels keep their labels and figures top-aligned as lines are added. The whole-machine figures stay as they are; the counts still total every row.
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…, Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout.
+monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory with ⌘1, ⌘2, ⌘3; separator; Hide macOS Processes, Hide Apple Apps; separator; Search the Web for “name” (⇧⌘G); Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
 
 ## Do and don't
 
@@ -155,16 +178,18 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 - Use semantic system colours and system fonts only; let AppKit handle appearance, contrast and selection.
 - Put figures in monospaced digits, aligned right, rounded to what is shown.
 - Show "—" when macOS does not disclose a figure; never show 0 for unknown.
-- Keep the user's place: selection, expanded groups and scroll position survive refreshes.
-- Name things as Activity Monitor does (% CPU, Memory, PID, Quit, Force Quit) so nothing needs learning.
+- Keep the user's place: selection, expanded groups and scroll position survive refreshes and view switches.
+- Name things as Activity Monitor does (% CPU, CPU Time, Memory, Compressed Memory, Threads, Processes, PID, Quit, Force Quit) so nothing needs learning.
 - Decide whether an app is Apple's from its code signature, not from where it is installed.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop sampling whenever the window cannot be seen.
+- Read only the figures the visible view shows.
 
 ### Don't
 
 - Add a brand colour, gradient, custom background or custom-drawn control to the window.
 - Animate row changes, add charts that redraw on every sample, or use any timer while hidden.
+- Sample figures no view shows, or read counters for one resource while another view is open.
 - Bold or colour rows to signal state; the table stays uniform.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
 
@@ -189,6 +214,7 @@ macOS only; no mobile layout. One window, two regions stacked: the outline fills
 | Value | Format | Example |
 | --- | --- | --- |
 | % CPU | One decimal; 100 is one full core, so busy apps exceed 100 | `12.3`, `245.0` |
+| CPU Time | `M:SS.ss` under an hour, `H:MM:SS.ss` from an hour; one hundredth of a second | `1:07.75`, `1:02:03.45` |
 | Memory below 1 MB | Whole KB | `976 KB` |
 | Memory below 1 GB | One decimal, MB | `412.5 MB` |
 | Memory from 1 GB | Two decimals, GB | `3.62 GB` |
@@ -203,6 +229,7 @@ Units are binary (1 GB = 1024 MB), as in Activity Monitor. The decimal separator
 | Name | From | Duration | Curve | Use |
 | --- | --- | --- | --- | --- |
 | Row changes | Data refresh | None | — | Rows are moved, inserted and removed without animation |
+| View switch | View selector, menu or shortcut | None | — | Columns and sort change in place; selection, expansion and scroll stay |
 | Disclosure | User click | System | System | Expanding and collapsing groups |
 | Sheet | Quit command | System | System | Confirmation and error sheets |
 | Sheet | Launch after an update, Help › What's New | System | System | What's New sheet |
@@ -215,11 +242,12 @@ Where each part of this reference lives in the code:
 
 | Part | File |
 | --- | --- |
-| Window, toolbar layout, summary bar | `src/app/window.rs` |
+| Window, toolbar layout, centred view selector, summary bar | `src/app/window.rs` |
 | Columns, cell views, row height, fonts | `src/app/cells.rs` |
-| Data source, refresh, search, sort, filters, toolbar items | `src/app/controller.rs` |
+| Data source, refresh, search, sort, filters, toolbar items, view switching | `src/app/controller.rs` |
 | Visibility filtering and hidden counts | `src/monitor.rs` |
 | Code-signature classification (Apple, Developer ID, App Store, ad hoc, unsigned) | `src/signature.rs` |
+| Remembered view, sort and column widths | `src/app/prefs.rs` |
 | Confirmation sheets and quitting | `src/app/quit.rs` |
 | Search the Web | `src/app/web.rs` |
 | What's New sheet and launch record | `src/app/whats_new.rs` |
@@ -228,5 +256,7 @@ Where each part of this reference lives in the code:
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
 | Bundle identifier resolution | `src/bundle.rs` |
 | Process environment and descriptor reads | `src/sys.rs` |
+| View definitions: columns, panels, sampling needs | `src/views.rs` |
+| Sampling and per-view figures | `src/monitor.rs`, `src/sys.rs` |
 | Number and age formats | `src/format.rs` |
 | App icon rendering | `examples/render_icon.rs`, `scripts/bundle.sh` |

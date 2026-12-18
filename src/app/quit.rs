@@ -298,7 +298,10 @@ fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
             name: process.name.clone(),
             app,
             reason,
-            memory: process.memory,
+            // Views without a Memory column do not read it; the sheet does.
+            memory: process
+                .memory
+                .or_else(|| sys::usage(process.pid).map(|usage| usage.footprint)),
         });
     }
     entries.sort_by(|a, b| {

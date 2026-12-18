@@ -5,7 +5,7 @@ use std::time::Duration;
 use monirust::candidates as rules;
 use monirust::format;
 use monirust::group::Kind;
-use monirust::monitor::Monitor;
+use monirust::monitor::{Monitor, Needs};
 use monirust::sys;
 
 use crate::json::Json;
@@ -79,9 +79,14 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut monitor = Monitor::new();
-    monitor.refresh();
+    let needs = Needs {
+        cpu: true,
+        memory: true,
+        ..Needs::NONE
+    };
+    monitor.refresh(needs);
     std::thread::sleep(Duration::from_secs(1));
-    monitor.refresh();
+    monitor.refresh(needs);
 
     let uid = sys::current_uid();
     let mut facts = Vec::new();

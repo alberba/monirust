@@ -62,8 +62,33 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 - **Spot what does not belong.** Anything that is not part of an app or of
   macOS gets a row of its own, named after its executable. Processes an app
   left running after it quit are marked **Abandoned** and can be quit together.
-- **The whole machine at a glance.** CPU split, memory used, cached files and
-  swap sit below the table.
+- **Look at one resource at a time.** All keeps today's table; CPU adds CPU
+  Time, Threads and the machine's thread count; Memory adds Compressed Memory
+  and the machine's memory figures. The whole machine stays below the table.
+- **The whole machine at a glance.** Each view has its own bottom panel: CPU
+  split, memory used, cached files and swap in All; CPU split, threads and
+  processes in CPU; physical memory, memory used, cached files and swap in
+  Memory.
+
+## Views
+
+The toolbar's All / CPU / Memory selector (also View › All / CPU / Memory,
+⌘1, ⌘2, ⌘3) shows the same processes in three ways. It sits centred in the
+toolbar as in Activity Monitor, collapsing to a compact menu or moving into
+the toolbar's overflow menu when the window is too narrow:
+
+| View | Columns | Bottom panel |
+| --- | --- | --- |
+| **All** | Name, % CPU, Memory, Processes, PID | System, User, Idle; Physical Memory, Memory Used, Cached Files, Swap Used; Processes, Apps |
+| **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes |
+| **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used |
+
+Group rows still sum their processes. Each view remembers its own sort, column
+widths and order, and the selected view is remembered between launches.
+Switching views keeps the selection, expanded groups, scroll position and
+search. The All view is today's window, and reads no figures a view does not
+show. Swap is a whole-machine figure; Compressed Memory is per process for
+your own processes and shows "—" for processes macOS does not disclose it for.
 
 ## Light by design
 
@@ -156,6 +181,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 
 | Action | How |
 | --- | --- |
+| Switch views | The centred All / CPU / Memory selector in the toolbar, or View › All / CPU / Memory (⌘1, ⌘2, ⌘3) |
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
@@ -349,9 +375,10 @@ carry. Rule 6 is where an unknown process stands out on its own row.
 ## Known limitations
 
 - **System processes show no figures.** monirust runs without root, and macOS
-  only exposes CPU and memory for your own processes. Processes owned by root
-  or other users are still listed and grouped, with "—" in the usage columns;
-  a group that mixes both shows the sum of the readable ones.
+  only exposes per-process CPU, CPU Time, Threads, memory and Compressed
+  Memory for your own processes. Processes owned by root or other users are
+  still listed and grouped, with "—" in the usage columns; a group that mixes
+  both shows the sum of the readable ones.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.

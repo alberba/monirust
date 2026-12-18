@@ -1,8 +1,12 @@
 //! Builds the main window: toolbar, process outline and summary bar.
 
-use objc2::MainThreadOnly;
+use std::cell::RefCell;
+
+use monirust::monitor::Sort;
+use monirust::views::{Panel, View};
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{NSObjectProtocol, ProtocolObject};
+use objc2::{MainThreadOnly, sel};
 use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox, NSBoxType, NSColor, NSFont,
     NSFontWeightRegular, NSOutlineView, NSScrollView, NSTableViewColumnAutoresizingStyle,
@@ -10,11 +14,13 @@ use objc2_app_kit::{
     NSToolbarDisplayMode, NSView, NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSPoint, NSRect, NSSize, NSSortDescriptor, NSString, ns_string,
+    MainThreadMarker, NSArray, NSPoint, NSRect, NSSet, NSSize, NSSortDescriptor, NSString,
+    ns_string,
 };
 
 use super::cells::{Col, ROW_HEIGHT};
 use super::controller::Controller;
+use super::prefs;
 
 /// Height of the summary bar below the table.
 const SUMMARY_HEIGHT: f64 = 84.0;
@@ -23,26 +29,25 @@ const SUMMARY_INSET_Y: f64 = 12.0;
 /// Between the labels and the figures of a summary panel.
 const SUMMARY_GAP: f64 = 12.0;
 
-pub struct Ui {
-    pub window: Retained<NSWindow>,
-    pub outline: Retained<NSOutlineView>,
-    /// Value columns of the summary panels: CPU, memory and counts.
-    pub summary: [Retained<NSTextField>; 3],
-    /// Labels of the counts panel; they gain lines while filters hide rows.
-    pub counts_label: Retained<NSTextField>,
+/// The summary panels of the current view and their value fields.
+pub struct SummaryBar {
+    pub root: Retained<NSView>,
+    pub values: Vec<Retained<NSTextField>>,
+    pub labels: Vec<Retained<NSTextField>>,
 }
 
-impl Ui {
-    /// Writes the labels and figures of the counts panel, keeping both
-    /// aligned at the top of the panel as the number of lines changes.
-    pub fn set_counts(&self, labels: &str, values: &str) {
-        let label = &self.counts_label;
+impl SummaryBar {
+    /// Writes the labels and figures of panel `index`, keeping both aligned
+    /// at the top of the panel as the number of lines changes.
+    pub fn set_lines(&self, index: usize, labels: &str, values: &str) {
+        let (Some(label), Some(value)) = (self.labels.get(index), self.values.get(index)) else {
+            return;
+        };
         label.setStringValue(&NSString::from_str(labels));
         label.sizeToFit();
         let size = label.frame().size;
         let panel_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
         label.setFrameOrigin(NSPoint::new(0.0, panel_height - size.height));
-        let value = &self.summary[2];
         let frame = value.frame();
         value.setFrame(NSRect::new(
             NSPoint::new(frame.origin.x, panel_height - size.height),
@@ -52,8 +57,30 @@ impl Ui {
     }
 }
 
-pub fn build(controller: &Controller, mtm: MainThreadMarker) -> Ui {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(760.0, 560.0));
+pub struct Ui {
+    pub window: Retained<NSWindow>,
+    pub outline: Retained<NSOutlineView>,
+    pub scroll: Retained<NSScrollView>,
+    pub content: Retained<NSView>,
+    /// Rebuilt when the view changes, since each view has its own panels.
+    pub summary: RefCell<SummaryBar>,
+}
+
+/// Centers `identifier` in the toolbar. `centeredItemIdentifiers` is macOS
+/// 13+; the app still runs on macOS 11 and 12, where the older single-item
+/// property (macOS 10.14+) does the same.
+fn center_toolbar_item(toolbar: &NSToolbar, identifier: &NSString) {
+    if toolbar.respondsToSelector(sel!(setCenteredItemIdentifiers:)) {
+        let identifiers = NSSet::setWithObject(identifier);
+        toolbar.setCenteredItemIdentifiers(&identifiers);
+    } else {
+        #[allow(deprecated)]
+        toolbar.setCenteredItemIdentifier(Some(identifier));
+    }
+}
+
+pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMarker) -> Ui {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 560.0));
     // SAFETY: released-when-closed is turned off right below.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
@@ -81,12 +108,13 @@ pub fn build(controller: &Controller, mtm: MainThreadMarker) -> Ui {
     toolbar.setDisplayMode(NSToolbarDisplayMode::IconOnly);
     window.setToolbarStyle(NSWindowToolbarStyle::Unified);
     window.setToolbar(Some(&toolbar));
+    center_toolbar_item(&toolbar, ns_string!("views"));
 
     let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
     let width = frame.size.width;
     let height = frame.size.height;
 
-    let outline = build_outline(controller, mtm);
+    let outline = build_outline(controller, view, sort, mtm);
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
         NSRect::new(
@@ -103,23 +131,41 @@ pub fn build(controller: &Controller, mtm: MainThreadMarker) -> Ui {
     scroll.setDocumentView(Some(&outline));
     content.addSubview(&scroll);
 
-    let (bar, summary, counts_label) = build_summary(width, mtm);
-    content.addSubview(&bar);
+    let summary = build_summary(width, view.panels, mtm);
+    content.addSubview(&summary.root);
 
     window.setContentView(Some(&content));
     window.setInitialFirstResponder(Some(&outline));
     Ui {
         window,
         outline,
-        summary,
-        counts_label,
+        scroll,
+        content,
+        summary: RefCell::new(summary),
     }
 }
 
-fn build_outline(controller: &Controller, mtm: MainThreadMarker) -> Retained<NSOutlineView> {
+/// Puts the summary panels of `panels` under the table, replacing the
+/// previous view's bar.
+pub fn replace_summary(ui: &Ui, panels: &[Panel], mtm: MainThreadMarker) {
+    let width = ui.content.frame().size.width;
+    let summary = build_summary(width, panels, mtm);
+    let old = ui.summary.replace(summary);
+    old.root.removeFromSuperview();
+    let root = ui.summary.borrow().root.clone();
+    ui.content.addSubview(&root);
+}
+
+fn build_outline(
+    controller: &Controller,
+    view: &View,
+    sort: Sort,
+    mtm: MainThreadMarker,
+) -> Retained<NSOutlineView> {
     let outline = NSOutlineView::new(mtm);
-    for col in Col::ALL {
+    for (col, width) in prefs::load_columns(view) {
         let column = col.make_column(mtm);
+        column.setWidth(width);
         outline.addTableColumn(&column);
         if col == Col::Name {
             // SAFETY: the column belongs to this outline.
@@ -135,11 +181,12 @@ fn build_outline(controller: &Controller, mtm: MainThreadMarker) -> Retained<NSO
     );
     outline.setAllowsMultipleSelection(false);
     outline.setAutoresizesOutlineColumn(false);
-    outline.setAutosaveName(Some(ns_string!("Processes")));
-    outline.setAutosaveTableColumns(true);
+    // Column widths, order and sort are remembered per view by `prefs`.
+    outline.setAutosaveTableColumns(false);
     // Set before the data source, so it does not trigger a refresh.
+    let col = Col::for_column(sort.column);
     let default =
-        NSSortDescriptor::sortDescriptorWithKey_ascending(Some(Col::Memory.identifier()), false);
+        NSSortDescriptor::sortDescriptorWithKey_ascending(Some(col.identifier()), sort.ascending);
     outline.setSortDescriptors(&NSArray::from_retained_slice(&[default]));
     // SAFETY: the controller outlives the outline view.
     unsafe {
@@ -151,17 +198,10 @@ fn build_outline(controller: &Controller, mtm: MainThreadMarker) -> Retained<NSO
     outline
 }
 
-/// The bar below the table: CPU split, memory and counts, as in Activity
-/// Monitor. Returns the bar, the three text fields that hold the values, and
-/// the labels of the counts panel.
-fn build_summary(
-    width: f64,
-    mtm: MainThreadMarker,
-) -> (
-    Retained<NSView>,
-    [Retained<NSTextField>; 3],
-    Retained<NSTextField>,
-) {
+/// The bar below the table: one panel per figure group of the current view.
+/// Returns the bar, a text field per panel that holds its values, and its
+/// labels (counts panels gain lines while filters hide rows).
+pub fn build_summary(width: f64, panels: &[Panel], mtm: MainThreadMarker) -> SummaryBar {
     let bar = NSView::initWithFrame(
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, SUMMARY_HEIGHT)),
@@ -186,19 +226,12 @@ fn build_summary(
     // Laid out with frames and autoresizing, like the rest of the window:
     // a single Auto Layout constraint would pull every table cell into the
     // layout engine, which costs CPU and memory on each refresh.
-    let panels = [
-        ("System:\nUser:\nIdle:", 64.0),
-        (
-            "Physical Memory:\nMemory Used:\nCached Files:\nSwap Used:",
-            76.0,
-        ),
-        ("Processes:\nApps:", 48.0),
-    ];
     let inner = width - 2.0 * SUMMARY_INSET_X;
-    let mut values = Vec::with_capacity(panels.len());
-    let mut labels_fields = Vec::with_capacity(panels.len());
-    for (index, (labels, value_width)) in panels.into_iter().enumerate() {
-        let label = multiline(labels, mtm);
+    let count = panels.len();
+    let mut values = Vec::with_capacity(count);
+    let mut labels_fields = Vec::with_capacity(count);
+    for (index, panel) in panels.iter().enumerate() {
+        let label = multiline(panel.labels(), mtm);
         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         label.sizeToFit();
         labels_fields.push(label.clone());
@@ -213,6 +246,7 @@ fn build_summary(
             size, weight,
         )));
 
+        let value_width = panel.value_width();
         let panel_width = label_size.width + SUMMARY_GAP + value_width;
         let panel_height = SUMMARY_HEIGHT - 2.0 * SUMMARY_INSET_Y;
         label.setFrameOrigin(NSPoint::new(0.0, panel_height - label_size.height));
@@ -223,19 +257,27 @@ fn build_summary(
             ),
             NSSize::new(value_width, label_size.height),
         ));
-        // First panel on the left, last on the right, the middle one centred;
-        // flexible margins keep them so as the window resizes.
-        let (x, mask) = match index {
-            0 => (SUMMARY_INSET_X, NSAutoresizingMaskOptions::ViewMaxXMargin),
-            1 => (
-                SUMMARY_INSET_X + (inner - panel_width) / 2.0,
+        // First panel on the left, last on the right; a single panel centred.
+        // Flexible margins keep them there as the window resizes.
+        let (x, mask) = if count == 1 {
+            (
+                SUMMARY_INSET_X + (inner - panel_width).max(0.0) / 2.0,
                 NSAutoresizingMaskOptions::ViewMinXMargin
                     | NSAutoresizingMaskOptions::ViewMaxXMargin,
-            ),
-            _ => (
+            )
+        } else if index == 0 {
+            (SUMMARY_INSET_X, NSAutoresizingMaskOptions::ViewMaxXMargin)
+        } else if index + 1 == count {
+            (
                 width - SUMMARY_INSET_X - panel_width,
                 NSAutoresizingMaskOptions::ViewMinXMargin,
-            ),
+            )
+        } else {
+            (
+                SUMMARY_INSET_X + (inner - panel_width) * index as f64 / (count - 1) as f64,
+                NSAutoresizingMaskOptions::ViewMinXMargin
+                    | NSAutoresizingMaskOptions::ViewMaxXMargin,
+            )
         };
         let panel = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -251,13 +293,11 @@ fn build_summary(
         values.push(value);
     }
 
-    let [cpu, memory, counts]: [Retained<NSTextField>; 3] = values
-        .try_into()
-        .unwrap_or_else(|_| unreachable!("three panels"));
-    let counts_label = labels_fields
-        .pop()
-        .unwrap_or_else(|| unreachable!("counts panel"));
-    (bar, [cpu, memory, counts], counts_label)
+    SummaryBar {
+        root: bar,
+        values,
+        labels: labels_fields,
+    }
 }
 
 fn multiline(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {

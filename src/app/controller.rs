@@ -18,10 +18,11 @@ use std::fmt::Write;
 use libc::pid_t;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
-use monirust::format::{Cpu, MISSING, Memory};
+use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Sort};
 use monirust::sys::{self, Identity};
+use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
@@ -31,18 +32,20 @@ use objc2_app_kit::{
     NSFontWeightRegular, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem,
     NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchField,
     NSSearchToolbarItem, NSTableCellView, NSTableColumn, NSTableRowView,
-    NSTableViewAnimationOptions, NSTableViewDataSource, NSTableViewDelegate, NSToolbar,
-    NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
-    NSToolbarItemValidation, NSView, NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
+    NSTableViewAnimationOptions, NSToolbar, NSToolbarDelegate,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemGroup,
+    NSToolbarItemGroupSelectionMode, NSToolbarItemValidation, NSView, NSWindowDelegate,
+    NSWindowOcclusionState, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSIndexSet, NSInteger, NSLocale, NSNotification, NSNumber,
-    NSObjectNSDelayedPerforming, NSRunLoop, NSRunLoopCommonModes, NSSize, NSSortDescriptor,
-    NSString, NSTimer, NSUserDefaults, ns_string,
+    NSObjectNSDelayedPerforming, NSPoint, NSRunLoop, NSRunLoopCommonModes, NSSize,
+    NSSortDescriptor, NSString, NSTimer, NSUserDefaults, ns_string,
 };
 
 use super::cells::Col;
 use super::ignored;
+use super::prefs;
 use super::quit;
 use super::rows::Row;
 use super::web;
@@ -56,6 +59,9 @@ const RESUME_DELAY: f64 = 0.2;
 /// `NSUserDefaults` keys of the two remembered visibility options.
 const HIDE_MACOS_KEY: &str = "HideMacOSProcesses";
 const HIDE_APPLE_KEY: &str = "HideAppleApps";
+/// A view switch samples at once; when the last sample is younger than this
+/// (half [`INTERVAL`], in nanoseconds), CPU rates keep their previous values.
+const MIN_RATE_INTERVAL_NS: u64 = 1_000_000_000;
 
 /// What a loaded row currently displays, so unchanged rows are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -64,7 +70,10 @@ struct Shown {
     /// column rewritten, not only the figures.
     identity: Option<Identity>,
     cpu: Option<Cpu>,
+    cpu_time: Option<CpuTime>,
+    threads: Option<u64>,
     memory: Option<Memory>,
+    compressed: Option<Memory>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -82,6 +91,7 @@ enum IconKey {
 
 pub struct State {
     pub monitor: Monitor,
+    view_index: usize,
     sort: Sort,
     filter: Filter,
     pub hidden: Hidden,
@@ -97,9 +107,13 @@ pub struct State {
     auto_expanded: Vec<GroupId>,
     /// Groups the user had expanded that a search has hidden for now.
     expansion: Expansion<GroupId>,
+    /// Outline state saved by a view switch while the window was hidden;
+    /// put back after the next refresh when it becomes visible.
+    pending_outline: Option<OutlineState>,
     decimal: char,
-    summary_text: [String; 3],
-    counts_labels: String,
+    /// Last labels and figures written to each panel of the current bar.
+    summary_text: Vec<String>,
+    summary_labels: Vec<String>,
     // Buffers reused on every refresh.
     text: String,
     next_groups: Vec<GroupId>,
@@ -129,6 +143,7 @@ impl State {
         monitor.set_ignored(ignored::load(&defaults));
         State {
             monitor,
+            view_index: 0,
             sort: Sort::default(),
             filter: Filter::default(),
             hidden,
@@ -139,9 +154,10 @@ impl State {
             icons: HashMap::new(),
             auto_expanded: Vec::new(),
             expansion: Expansion::default(),
+            pending_outline: None,
             decimal,
-            summary_text: Default::default(),
-            counts_labels: String::new(),
+            summary_text: Vec::new(),
+            summary_labels: Vec::new(),
             text: String::new(),
             next_groups: Vec::new(),
             next_members: Vec::new(),
@@ -168,6 +184,16 @@ impl State {
         }
     }
 
+    fn view(&self) -> &'static View {
+        &views::VIEWS[self.view_index]
+    }
+
+    fn reset_summary(&mut self) {
+        let count = self.view().panels.len();
+        self.summary_text = vec![String::new(); count];
+        self.summary_labels = vec![String::new(); count];
+    }
+
     fn shown(&self, row: Row) -> Shown {
         match row {
             Row::Group(id) => {
@@ -178,7 +204,10 @@ impl State {
                     Some(figures) => Shown {
                         identity: None,
                         cpu: figures.readable_cpu().map(Cpu::new),
+                        cpu_time: figures.readable_cpu_time().map(CpuTime::new),
+                        threads: figures.readable_threads(),
                         memory: figures.readable_memory().map(Memory::new),
+                        compressed: figures.readable_compressed().map(Memory::new),
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -190,7 +219,10 @@ impl State {
                 Some(process) => Shown {
                     identity: Some(process.identity),
                     cpu: process.cpu.map(Cpu::new),
+                    cpu_time: process.cpu_time.map(CpuTime::new),
+                    threads: process.threads.map(u64::from),
                     memory: process.memory.map(Memory::new),
+                    compressed: process.compressed.map(Memory::new),
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -233,6 +265,29 @@ impl State {
                 }
             },
             Col::Memory => match shown.memory {
+                Some(memory) => memory.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::CpuTime => match shown.cpu_time {
+                Some(time) => time.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::Threads => match shown.threads {
+                Some(threads) => {
+                    let _ = write!(out, "{threads}");
+                }
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::CompressedMemory => match shown.compressed {
                 Some(memory) => memory.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
@@ -312,10 +367,14 @@ pub struct Ivars {
     ui: OnceCell<Ui>,
     search: OnceCell<Retained<NSSearchField>>,
     filter_item: OnceCell<Retained<NSToolbarItem>>,
+    views: OnceCell<Retained<NSToolbarItemGroup>>,
     timer: RefCell<Option<Retained<NSTimer>>>,
     pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
     abandoned_item: RefCell<Option<Retained<NSToolbarItem>>>,
     abandoned_button: RefCell<Option<Retained<NSButton>>>,
+    /// True while the view's columns are being replaced, so delegate
+    /// callbacks and notifications of the change do not persist half a view.
+    syncing_view: Cell<bool>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
     samples: Cell<u64>,
@@ -366,6 +425,28 @@ define_class!(
         #[unsafe(method(quitProcess:))]
         fn quit_process(&self, _sender: Option<&AnyObject>) {
             quit::confirm(self);
+        }
+
+        #[unsafe(method(selectView:))]
+        fn select_view(&self, sender: Option<&AnyObject>) {
+            let Some(sender) = sender else {
+                return;
+            };
+            let index = if let Some(group) = sender.downcast_ref::<NSToolbarItemGroup>() {
+                group.selectedIndex()
+            } else if let Some(item) = sender.downcast_ref::<NSMenuItem>() {
+                item.tag()
+            } else if let Some(item) = sender.downcast_ref::<NSToolbarItem>() {
+                item.tag()
+            } else {
+                return;
+            };
+            let Ok(index) = usize::try_from(index) else {
+                return;
+            };
+            if index < views::VIEWS.len() {
+                self.set_view(index);
+            }
         }
 
         #[unsafe(method(toggleHideMacOS:))]
@@ -429,7 +510,17 @@ define_class!(
             // first install too.
             let previous_install = whats_new::previous_install();
             let mtm = self.mtm();
-            let ui = window::build(self, mtm);
+            prefs::migrate_legacy_columns();
+            let index = prefs::selected_view();
+            let view = &views::VIEWS[index];
+            let sort = prefs::load_sort(view);
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                state.view_index = index;
+                state.sort = sort;
+                state.reset_summary();
+            }
+            let ui = window::build(self, view, sort, mtm);
             let _ = self.ivars().ui.set(ui);
             // Fill the table before the window first appears.
             self.refresh();
@@ -449,6 +540,11 @@ define_class!(
         fn supports_secure_restorable_state(&self, _app: &NSApplication) -> bool {
             true
         }
+
+        #[unsafe(method(applicationWillTerminate:))]
+        fn will_terminate(&self, _notification: &NSNotification) {
+            self.persist_columns();
+        }
     }
 
     unsafe impl NSWindowDelegate for Controller {
@@ -462,6 +558,10 @@ define_class!(
                     // time hidden, so it is only a baseline.
                     self.ivars().state.borrow_mut().monitor.resume();
                     self.refresh();
+                    let pending = self.ivars().state.borrow_mut().pending_outline.take();
+                    if let Some(saved) = pending {
+                        self.restore_outline(saved);
+                    }
                     self.refresh_after(RESUME_DELAY);
                     self.start_timer();
                 }
@@ -469,9 +569,12 @@ define_class!(
                 self.stop_timer();
             }
         }
-    }
 
-    unsafe impl NSTableViewDataSource for Controller {}
+        #[unsafe(method(windowDidEndLiveResize:))]
+        fn did_end_live_resize(&self, _notification: &NSNotification) {
+            self.persist_columns();
+        }
+    }
 
     unsafe impl NSOutlineViewDataSource for Controller {
         #[unsafe(method(outlineView:numberOfChildrenOfItem:))]
@@ -535,16 +638,25 @@ define_class!(
 
         #[unsafe(method(outlineView:sortDescriptorsDidChange:))]
         fn sort_changed(&self, outline: &NSOutlineView, _old: &NSArray<NSSortDescriptor>) {
+            if self.ivars().syncing_view.get() {
+                return;
+            }
             let Some(descriptor) = outline.sortDescriptors().firstObject() else {
                 return;
             };
             let Some(col) = descriptor.key().and_then(|key| Col::from_identifier(&key)) else {
                 return;
             };
-            self.ivars().state.borrow_mut().sort = Sort {
+            let sort = Sort {
                 column: col.sort_column(),
                 ascending: descriptor.ascending(),
             };
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                state.sort = sort;
+                let key = state.view().key;
+                prefs::save_sort(key, sort);
+            }
             autoreleasepool(|_| {
                 self.sync_rows();
                 self.update_cells();
@@ -553,8 +665,6 @@ define_class!(
     }
 
     unsafe impl NSControlTextEditingDelegate for Controller {}
-
-    unsafe impl NSTableViewDelegate for Controller {}
 
     unsafe impl NSOutlineViewDelegate for Controller {
         #[unsafe(method_id(outlineView:viewForTableColumn:item:))]
@@ -565,6 +675,22 @@ define_class!(
             item: &AnyObject,
         ) -> Option<Retained<NSView>> {
             self.cell_view(outline, column, item)
+        }
+
+        #[unsafe(method(outlineViewColumnDidResize:))]
+        fn column_did_resize(&self, _notification: &NSNotification) {
+            // During a live window resize the Name column absorbs every frame,
+            // so wait for `windowDidEndLiveResize:` to save its final width.
+            if !self.window_in_live_resize() {
+                self.persist_columns();
+            }
+        }
+
+        #[unsafe(method(outlineViewColumnDidMove:))]
+        fn column_did_move(&self, _notification: &NSNotification) {
+            if !self.window_in_live_resize() {
+                self.persist_columns();
+            }
         }
     }
 
@@ -613,6 +739,53 @@ define_class!(
                 *self.ivars().abandoned_button.borrow_mut() = Some(button);
                 *self.ivars().abandoned_item.borrow_mut() = Some(item.clone());
                 Some(item)
+            } else if identifier.isEqualToString(ns_string!("views")) {
+                let titles: Vec<Retained<NSString>> = views::VIEWS
+                    .iter()
+                    .map(|view| NSString::from_str(view.title))
+                    .collect();
+                let titles = NSArray::from_retained_slice(&titles);
+                // SAFETY: `selectView:` takes the group as its sender.
+                let group = unsafe {
+                    NSToolbarItemGroup::groupWithItemIdentifier_titles_selectionMode_labels_target_action(
+                        identifier,
+                        &titles,
+                        NSToolbarItemGroupSelectionMode::SelectOne,
+                        None,
+                        Some(self),
+                        Some(sel!(selectView:)),
+                        mtm,
+                    )
+                };
+                group.setLabel(ns_string!("View"));
+                group.setPaletteLabel(ns_string!("View"));
+                group.setToolTip(Some(ns_string!("Switch view")));
+                group.setSelectedIndex(self.state().view_index as NSInteger);
+                // Each subitem and its menu form carry their view index, so
+                // an overflow menu item sent to `selectView:` picks its view.
+                let subitems = group.subitems();
+                for (index, subitem) in subitems.iter().enumerate() {
+                    let Some(view) = views::VIEWS.get(index) else {
+                        continue;
+                    };
+                    let tag = index as NSInteger;
+                    subitem.setTag(tag);
+                    // SAFETY: `selectView:` takes one sender argument.
+                    let menu_item = unsafe {
+                        NSMenuItem::initWithTitle_action_keyEquivalent(
+                            NSMenuItem::alloc(mtm),
+                            &NSString::from_str(view.title),
+                            Some(sel!(selectView:)),
+                            &NSString::from_str(""),
+                        )
+                    };
+                    menu_item.setTag(tag);
+                    // SAFETY: the controller outlives the menu item.
+                    unsafe { menu_item.setTarget(Some(self)) };
+                    subitem.setMenuFormRepresentation(Some(&menu_item));
+                }
+                let _ = self.ivars().views.set(group.clone());
+                Some(Retained::into_super(group))
             } else if identifier.isEqualToString(ns_string!("search")) {
                 let item = NSSearchToolbarItem::initWithItemIdentifier(
                     NSSearchToolbarItem::alloc(mtm),
@@ -679,6 +852,15 @@ define_class!(
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> bool {
             match item.action() {
+                Some(action) if action == sel!(selectView:) => {
+                    let current = self.state().view_index as NSInteger;
+                    item.setState(if item.tag() == current {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
                 Some(action) if action == sel!(toggleHideMacOS:) => {
                     let hidden = self.state().hidden.macos;
                     item.setState(if hidden {
@@ -763,10 +945,12 @@ impl Controller {
             ui: OnceCell::new(),
             search: OnceCell::new(),
             filter_item: OnceCell::new(),
+            views: OnceCell::new(),
             timer: RefCell::new(None),
             pending_abandoned: RefCell::new(None),
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
+            syncing_view: Cell::new(false),
             samples: Cell::new(0),
             steps: Cell::new(0),
             rewritten: Cell::new(0),
@@ -844,11 +1028,42 @@ impl Controller {
 
     /// Samples and brings the window up to date.
     pub fn refresh(&self) {
+        self.refresh_with(false);
+    }
+
+    /// Samples for a view switch. When the last sample is younger than half
+    /// the refresh interval, measuring new rates over a few milliseconds would
+    /// make % CPU and the machine CPU shares jump, so they keep their previous
+    /// values and the next timer sample measures a full interval.
+    fn refresh_for_switch(&self) {
+        let keep_rates = self
+            .state()
+            .monitor
+            .since_last_sample_ns()
+            .is_some_and(|age| age < MIN_RATE_INTERVAL_NS);
+        self.refresh_with(keep_rates);
+        if !keep_rates {
+            // That was a full sample: restart the timer so the next one
+            // measures a whole interval instead of what is left of it.
+            self.stop_timer();
+            self.start_timer();
+        }
+    }
+
+    fn refresh_with(&self, keep_rates: bool) {
         autoreleasepool(|_| {
             let started = std::time::Instant::now();
             self.ivars().steps.set(0);
             self.ivars().rewritten.set(0);
-            self.ivars().state.borrow_mut().monitor.refresh();
+            let needs = self.state().view().needs();
+            {
+                let mut state = self.ivars().state.borrow_mut();
+                if keep_rates {
+                    state.monitor.refresh_keeping_rates(needs);
+                } else {
+                    state.monitor.refresh(needs);
+                }
+            }
             let sampled = started.elapsed();
             self.sync_rows();
             self.update_cells();
@@ -1211,7 +1426,18 @@ impl Controller {
         outline.enumerateAvailableRowViewsUsingBlock(&collect);
         let rows = rows.into_inner();
 
-        let columns = Col::ALL.map(|col| outline.columnWithIdentifier(col.identifier()));
+        let columns: Vec<(Col, NSInteger)> = {
+            let state = self.state();
+            state
+                .view()
+                .columns
+                .iter()
+                .map(|&column| {
+                    let col = Col::for_column(column);
+                    (col, outline.columnWithIdentifier(col.identifier()))
+                })
+                .collect()
+        };
         for &(index, row) in &rows {
             let (before, now) = {
                 let state = self.state();
@@ -1227,7 +1453,7 @@ impl Controller {
             let name_changed = before.is_none_or(|before| {
                 before.abandoned != now.abandoned || before.abandoned_age != now.abandoned_age
             });
-            for (col, &column) in Col::ALL.iter().zip(&columns) {
+            for &(col, column) in &columns {
                 if column < 0 {
                     continue;
                 }
@@ -1244,7 +1470,7 @@ impl Controller {
                 else {
                     continue;
                 };
-                fill(&cell, *col, row, &mut self.ivars().state.borrow_mut());
+                fill(&cell, col, row, &mut self.ivars().state.borrow_mut());
             }
             self.ivars().state.borrow_mut().shown.insert(row, now);
             self.ivars().rewritten.set(self.ivars().rewritten.get() + 1);
@@ -1256,73 +1482,36 @@ impl Controller {
         let mut guard = self.ivars().state.borrow_mut();
         let state = &mut *guard;
         let summary = *state.monitor.summary();
-        let decimal = state.decimal;
-        let mut texts: [String; 3] = Default::default();
-        let percent = |out: &mut String, value: f32| {
-            let _ = write!(out, "{value:.2}");
-            if decimal != '.' {
-                *out = out.replace('.', &decimal.to_string());
-            }
-            out.push_str(" %");
+        let counts = Counts {
+            processes: state.monitor.process_count(),
+            apps: state.monitor.app_count(),
         };
-        let mut line = String::new();
-        for (index, value) in [summary.cpu_system, summary.cpu_user, summary.cpu_idle]
-            .into_iter()
-            .enumerate()
-        {
-            line.clear();
-            percent(&mut line, value);
-            if index > 0 {
-                texts[0].push('\n');
-            }
-            texts[0].push_str(&line);
-        }
-        let memory = summary.memory;
-        for (index, bytes) in [
-            memory.physical,
-            memory.used,
-            memory.cached,
-            memory.swap_used,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if index > 0 {
-                texts[1].push('\n');
-            }
-            Memory::new(bytes).write(&mut texts[1], decimal);
-        }
-        let total_processes = state.monitor.process_count();
-        let apps = state.monitor.app_count();
         let hidden = state.monitor.hidden_counts(state.hidden);
-        let mut labels = String::from("Processes:");
-        let mut counts = total_processes.to_string();
-        if hidden.processes > 0 {
-            labels.push_str("\n  Hidden:");
-            let _ = write!(counts, "\n{}", hidden.processes);
-        }
-        labels.push_str("\nApps:");
-        let _ = write!(counts, "\n{apps}");
-        if hidden.apps > 0 {
-            labels.push_str("\n  Hidden:");
-            let _ = write!(counts, "\n{}", hidden.apps);
-        }
-
-        let ui = self.ui();
-        for ((field, text), last) in ui.summary[..2]
+        let decimal = state.decimal;
+        let lines: Vec<(String, String)> = state
+            .view()
+            .panels
             .iter()
-            .zip(&texts[..2])
-            .zip(&mut state.summary_text[..2])
-        {
-            if *last != *text {
-                field.setStringValue(&NSString::from_str(text));
-                last.clone_from(text);
-            }
+            .map(|panel| panel.lines(&summary, counts, hidden, decimal))
+            .collect();
+        let ui = self.ui();
+        let bar = ui.summary.borrow();
+        if state.summary_text.len() != bar.values.len() {
+            state.reset_summary();
         }
-        if state.summary_text[2] != counts || state.counts_labels != labels {
-            ui.set_counts(&labels, &counts);
-            state.summary_text[2].clone_from(&counts);
-            state.counts_labels = labels;
+        for (index, (field, (labels, text))) in bar.values.iter().zip(&lines).enumerate() {
+            if state.summary_text[index] == *text && state.summary_labels[index] == *labels {
+                continue;
+            }
+            bar.set_lines(index, labels, text);
+            let color = if text == MISSING {
+                NSColor::secondaryLabelColor()
+            } else {
+                NSColor::labelColor()
+            };
+            field.setTextColor(Some(&color));
+            state.summary_text[index].clone_from(text);
+            state.summary_labels[index].clone_from(labels);
         }
     }
 
@@ -1391,6 +1580,229 @@ impl Controller {
         Some(Retained::into_super(cell))
     }
 
+    /// Switches to the view at `index`: saves the current sort and column
+    /// widths, applies the new view's columns and sort, and samples the
+    /// figures it shows. Selection, expanded groups, scroll position and
+    /// search stay as they were.
+    fn set_view(&self, index: usize) {
+        let current = self.state().view_index;
+        if index == current || index >= views::VIEWS.len() {
+            self.sync_view_controls();
+            return;
+        }
+        let old_needs = views::VIEWS[current].needs();
+        let view = &views::VIEWS[index];
+        let new_needs = view.needs();
+        // Same check as `tick:`: sampling runs only while the timer is on, so
+        // a switch while the window is occluded waits until it is shown.
+        let sampling = self.ivars().timer.borrow().is_some();
+        self.persist_columns();
+        let columns = prefs::load_columns(view);
+        let sort = prefs::load_sort(view);
+        let saved = self.capture_outline();
+        prefs::save_selected_view(view.key);
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.view_index = index;
+            state.sort = sort;
+            state.shown.clear();
+            state.reset_summary();
+            if !sampling && state.pending_outline.is_none() {
+                state.pending_outline = Some(saved.clone());
+            }
+        }
+        self.sync_view_controls();
+        self.apply_view_columns(&columns, sort);
+        window::replace_summary(self.ui(), view.panels, self.mtm());
+        if !sampling {
+            return;
+        }
+        self.refresh_for_switch();
+        self.restore_outline(saved);
+        if !old_needs.system_cpu && new_needs.system_cpu {
+            // The first machine CPU sample after another view is only a
+            // baseline; take a fresh interval shortly after.
+            self.refresh_after(RESUME_DELAY);
+        }
+    }
+
+    /// Keeps the toolbar selector on the current view.
+    fn sync_view_controls(&self) {
+        let Some(group) = self.ivars().views.get() else {
+            return;
+        };
+        let index = self.state().view_index as NSInteger;
+        if group.selectedIndex() != index {
+            group.setSelectedIndex(index);
+        }
+    }
+
+    /// Whether the window is in a live resize drag; false before it exists.
+    fn window_in_live_resize(&self) -> bool {
+        self.ivars()
+            .ui
+            .get()
+            .is_some_and(|ui| ui.window.inLiveResize())
+    }
+
+    /// Saves the current view's column widths and order.
+    fn persist_columns(&self) {
+        if self.ivars().syncing_view.get() {
+            return;
+        }
+        let Some(ui) = self.ivars().ui.get() else {
+            return;
+        };
+        let columns: Vec<(Col, f64)> = ui
+            .outline
+            .tableColumns()
+            .iter()
+            .filter_map(|column| {
+                let identifier = column.identifier();
+                let col = Col::from_identifier(&identifier)?;
+                Some((col, column.width()))
+            })
+            .collect();
+        if columns.is_empty() {
+            return;
+        }
+        prefs::save_columns(self.state().view().key, &columns);
+    }
+
+    /// Replaces the outline's columns with `columns` and its sort descriptor
+    /// with `sort`, without letting those changes trigger a refresh.
+    fn apply_view_columns(&self, columns: &[(Col, f64)], sort: Sort) {
+        let ui = self.ui();
+        let outline = &ui.outline;
+        let mtm = self.mtm();
+        let syncing = self.ivars().syncing_view.replace(true);
+        let old = outline.tableColumns().to_vec();
+        // NSOutlineView never lets its outline column be removed: every view
+        // has a Name column, so keep that one and reuse it.
+        let name_column = old.iter().find(|column| {
+            let identifier = column.identifier();
+            Col::from_identifier(&identifier) == Some(Col::Name)
+        });
+        for column in &old {
+            if name_column.is_some_and(|name| std::ptr::eq(&**name, &**column)) {
+                continue;
+            }
+            outline.removeTableColumn(column);
+        }
+        let name_index = columns
+            .iter()
+            .position(|(col, _)| *col == Col::Name)
+            .unwrap_or(0);
+        let name_width = columns
+            .iter()
+            .find(|(col, _)| *col == Col::Name)
+            .map_or(Col::Name.width(), |&(_, width)| width);
+        let name_column = match name_column {
+            Some(column) => {
+                column.setWidth(name_width);
+                column.clone()
+            }
+            None => {
+                let column = Col::Name.make_column(mtm);
+                column.setWidth(name_width);
+                outline.addTableColumn(&column);
+                // SAFETY: the column belongs to this outline.
+                unsafe { outline.setOutlineTableColumn(Some(&column)) };
+                column
+            }
+        };
+        for &(col, width) in columns {
+            if col == Col::Name {
+                continue;
+            }
+            let column = col.make_column(mtm);
+            column.setWidth(width);
+            outline.addTableColumn(&column);
+        }
+        // The Name column was the outline column and stayed at the front;
+        // move it to the saved order's position.
+        if name_index > 0 {
+            let identifier = name_column.identifier();
+            let current = outline.columnWithIdentifier(&identifier);
+            if current >= 0 {
+                outline.moveColumn_toColumn(current, name_index as NSInteger);
+            }
+        }
+        let col = Col::for_column(sort.column);
+        let descriptor = NSSortDescriptor::sortDescriptorWithKey_ascending(
+            Some(col.identifier()),
+            sort.ascending,
+        );
+        outline.setSortDescriptors(&NSArray::from_retained_slice(&[descriptor]));
+        self.ivars().syncing_view.set(syncing);
+    }
+
+    /// Remembers what the outline shows before its columns and order change.
+    fn capture_outline(&self) -> OutlineState {
+        let ui = self.ui();
+        let outline = &ui.outline;
+        let selected = {
+            let row = outline.selectedRow();
+            if row >= 0 {
+                outline
+                    .itemAtRow(row)
+                    .and_then(|item| Row::from_item(&item))
+            } else {
+                None
+            }
+        };
+        let mut expanded = Vec::new();
+        for row in 0..outline.numberOfRows() {
+            let Some(item) = outline.itemAtRow(row) else {
+                continue;
+            };
+            if let Some(Row::Group(id)) = Row::from_item(&item) {
+                // SAFETY: the item belongs to this outline.
+                if unsafe { outline.isItemExpanded(Some(&item)) } {
+                    expanded.push(id);
+                }
+            }
+        }
+        let scroll = ui.scroll.contentView().bounds().origin;
+        OutlineState {
+            selected,
+            expanded,
+            scroll,
+        }
+    }
+
+    /// Puts back the selection, expanded groups and scroll position after a
+    /// view switch.
+    fn restore_outline(&self, saved: OutlineState) {
+        let ui = self.ui();
+        let outline = &ui.outline;
+        for id in saved.expanded {
+            let item = self.state().items.get(&Row::Group(id)).cloned();
+            let Some(item) = item else {
+                continue;
+            };
+            // SAFETY: the item belongs to this outline.
+            let row = unsafe { outline.rowForItem(Some(&item)) };
+            // SAFETY: as above.
+            if row >= 0 && !unsafe { outline.isItemExpanded(Some(&item)) } {
+                // SAFETY: as above.
+                unsafe { outline.expandItem(Some(&item)) };
+            }
+        }
+        if let Some(row) = saved.selected {
+            let item = self.ivars().state.borrow_mut().item(row);
+            // SAFETY: the item belongs to this outline.
+            let index = unsafe { outline.rowForItem(Some(&item)) };
+            if index >= 0 {
+                let indexes = NSIndexSet::indexSetWithIndex(index as usize);
+                outline.selectRowIndexes_byExtendingSelection(&indexes, false);
+            }
+        }
+        let clip = ui.scroll.contentView();
+        clip.scrollToPoint(saved.scroll);
+        ui.scroll.reflectScrolledClipView(&clip);
+    }
+
     /// The row a row command (Quit, Search the Web) applies to: the
     /// right-clicked row, else the selected one.
     pub fn target_row(&self) -> Option<Row> {
@@ -1410,6 +1822,14 @@ impl Controller {
     }
 }
 
+/// What the outline shows that must survive a view switch.
+#[derive(Clone)]
+struct OutlineState {
+    selected: Option<Row>,
+    expanded: Vec<GroupId>,
+    scroll: NSPoint,
+}
+
 /// Width of the toolbar's search field, in points.
 const SEARCH_WIDTH: f64 = 180.0;
 
@@ -1418,6 +1838,8 @@ fn toolbar_items() -> Retained<NSArray<NSString>> {
     let space = unsafe { NSToolbarFlexibleSpaceItemIdentifier };
     NSArray::from_slice(&[
         ns_string!("quit"),
+        space,
+        ns_string!("views"),
         space,
         ns_string!("filter"),
         ns_string!("search"),
@@ -1443,6 +1865,7 @@ fn allowed_toolbar_items() -> Retained<NSArray<NSString>> {
         ns_string!("quit"),
         ns_string!("quitAbandoned"),
         space,
+        ns_string!("views"),
         ns_string!("filter"),
         ns_string!("search"),
     ])

@@ -6,7 +6,7 @@ use std::time::Duration;
 use libc::pid_t;
 use monirust::format::{self, MISSING};
 use monirust::group;
-use monirust::monitor::Monitor;
+use monirust::monitor::{Monitor, Needs};
 use monirust::signature::{self, Signature};
 use monirust::sys;
 
@@ -117,9 +117,14 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let mut monitor = Monitor::new();
-    monitor.refresh();
+    let needs = Needs {
+        cpu: true,
+        memory: true,
+        ..Needs::NONE
+    };
+    monitor.refresh(needs);
     std::thread::sleep(Duration::from_secs(1));
-    monitor.refresh();
+    monitor.refresh(needs);
 
     let info = match sys::short_info(pid) {
         Some(info) if info.start_ns == initial.start_ns && target.matches(&info) => info,

@@ -284,7 +284,7 @@ fn quit_group_stops_matching_process_and_dry_run_stops_nothing() {
     // even when detached. Only test the named-group path when this process is
     // in a group of its own.
     let mut monitor = monirust::monitor::Monitor::new();
-    monitor.refresh();
+    monitor.refresh(monirust::monitor::Needs::NONE);
     let group_name = monitor
         .processes()
         .find(|tracked| tracked.pid == process.pid)
@@ -444,7 +444,7 @@ fn inspect_missing_process_is_an_error_in_json() {
 #[test]
 fn group_containing_the_caller_or_an_ancestor_is_refused_whole() {
     let mut monitor = monirust::monitor::Monitor::new();
-    monitor.refresh();
+    monitor.refresh(monirust::monitor::Needs::NONE);
     let own_pid = std::process::id() as pid_t;
     let group_name = monitor
         .process(own_pid)
