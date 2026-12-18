@@ -112,7 +112,7 @@ SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q)
 `NSAlert` as a window sheet, warning style. Buttons, in order: **Quit** (default, Return), **Force Quit**, **Cancel** (Escape).
 
 - Title: `Quit “Safari” and its 12 processes?` or `Quit “node” (PID 4242)?`
-- Body: what Quit does (asks the app or process to close as it normally would), what Force Quit does (stops it at once, unsaved changes are lost), and how many processes belong to another user and will keep running.
+- Body: what Quit does (asks the app or process to close as it normally would), what Force Quit does (stops it at once, unsaved changes are lost), and how many processes belong to another user and will keep running. A group row stands for the whole app: quitting it also quits members that Hide Apple Apps keeps out of the table, and the body says how many.
 - If some processes refuse for lack of rights, a second sheet says how many and why.
 
 ### Summary bar

@@ -75,7 +75,7 @@ pub struct State {
     pub monitor: Monitor,
     sort: Sort,
     filter: Filter,
-    hidden: Hidden,
+    pub hidden: Hidden,
     /// Groups as the outline currently shows them, in order.
     root: Vec<GroupId>,
     /// Processes as the outline currently shows them, for each group whose
