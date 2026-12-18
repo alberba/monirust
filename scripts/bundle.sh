@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds target/release/monirust.app: the window binary wrapped in an app
-# bundle, so macOS shows it with its own name and icon in the Dock.
+# bundle, plus monirust-cli inside Contents/MacOS, so macOS shows it with its
+# own name and icon in the Dock and the CLI ships with the app.
 #
 # Usage: scripts/bundle.sh
 # Needs only the Rust toolchain and the tools that ship with macOS.
@@ -18,21 +19,27 @@ iconset=target/release/AppIcon.iconset
 
 if [ "${MONIRUST_UNIVERSAL:-}" = 1 ]; then
 	for target in aarch64-apple-darwin x86_64-apple-darwin; do
-		cargo build --locked --release --bin monirust --target "$target"
+		cargo build --locked --release --bin monirust --bin monirust-cli --target "$target"
 	done
 	binary=target/release/monirust-universal
 	lipo -create -output "$binary" \
 		target/aarch64-apple-darwin/release/monirust \
 		target/x86_64-apple-darwin/release/monirust
+	cli=target/release/monirust-cli-universal
+	lipo -create -output "$cli" \
+		target/aarch64-apple-darwin/release/monirust-cli \
+		target/x86_64-apple-darwin/release/monirust-cli
 else
-	cargo build --locked --release --bin monirust
+	cargo build --locked --release --bin monirust --bin monirust-cli
 	binary=target/release/monirust
+	cli=target/release/monirust-cli
 fi
 cargo run --locked --release --quiet --example render_icon -- assets/icon.svg "$iconset"
 
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/monirust"
+cp "$cli" "$app/Contents/MacOS/monirust-cli"
 iconutil --convert icns --output "$app/Contents/Resources/AppIcon.icns" "$iconset"
 rm -rf "$iconset"
 
@@ -80,6 +87,7 @@ plutil -lint "$app/Contents/Info.plist" > /dev/null
 
 # Ad hoc signature: seals the bundle so macOS accepts it on this Mac. It is
 # not a Developer ID signature; see the README for downloaded copies.
+codesign --force --sign - "$app/Contents/MacOS/monirust-cli"
 codesign --force --sign - "$app"
 
 echo "Built $app"

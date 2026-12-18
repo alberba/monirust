@@ -487,6 +487,16 @@ impl Monitor {
         self.processes.get(&pid)
     }
 
+    /// Every tracked process, in no particular order.
+    pub fn processes(&self) -> impl Iterator<Item = &TrackedProcess> {
+        self.processes.values()
+    }
+
+    /// Every tracked group, in no particular order.
+    pub fn groups(&self) -> impl Iterator<Item = &TrackedGroup> {
+        self.groups.values()
+    }
+
     /// Whether the group's own name passes `filter`, as opposed to only
     /// some of its processes.
     pub fn group_name_matches(&self, id: GroupId, filter: &Filter) -> bool {

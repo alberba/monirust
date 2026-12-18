@@ -18,6 +18,8 @@ cask "monirust" do
   depends_on :macos
 
   app "monirust.app"
+  # CLI inside the app bundle.
+  binary "#{appdir}/monirust.app/Contents/MacOS/monirust-cli"
 
   # The app has an ad hoc signature, not a Developer ID, so Gatekeeper would
   # refuse to open it while it carries the quarantine Homebrew puts on every

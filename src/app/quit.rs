@@ -9,10 +9,10 @@ use libc::pid_t;
 use monirust::group::Kind;
 use monirust::monitor::{Filter, Sort};
 use monirust::sys::{self, Identity, SignalError};
+use monirust::terminate::ask_app_to_quit;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle,
-    NSApplicationActivationPolicy, NSModalResponse, NSRunningApplication,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSModalResponse,
 };
 use objc2_foundation::{NSObjectNSDelayedPerforming, NSString, ns_string};
 
@@ -237,20 +237,6 @@ fn perform(target: &Target, force: bool) -> usize {
                 .filter(|&&(pid, identity)| denied(sys::signal(pid, identity, signal)))
                 .count()
         }
-    }
-}
-
-/// Sends a regular app the same quit request as its Quit menu item, so it
-/// can ask to save documents. `false` if the process is not such an app.
-fn ask_app_to_quit(pid: pid_t, identity: Identity) -> bool {
-    if sys::identity(pid) != Some(identity) {
-        return false;
-    }
-    match NSRunningApplication::runningApplicationWithProcessIdentifier(pid) {
-        Some(app) if app.activationPolicy() == NSApplicationActivationPolicy::Regular => {
-            app.terminate()
-        }
-        _ => false,
     }
 }
 
