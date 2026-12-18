@@ -77,8 +77,8 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 
 The toolbar's All / CPU / Memory selector (also View › All / CPU / Memory,
 ⌘1, ⌘2, ⌘3) shows the same processes in three ways. It sits centred in the
-toolbar as in Activity Monitor, collapsing to a compact menu or moving into
-the toolbar's overflow menu when the window is too narrow:
+toolbar as in Activity Monitor, moving into the toolbar's overflow menu when
+the window is too narrow:
 
 | View | Columns | Bottom panel |
 | --- | --- | --- |
@@ -115,7 +115,9 @@ A monitor should not show up in its own list.
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
 <sub>Measured once on an Apple Silicon Mac running a release build with about 600 processes. Your
-numbers will differ.</sub>
+numbers will differ. The figure is the main process. macOS services that AppKit starts on the app's
+behalf, and that therefore show in its group, are not included: `MTLCompilerService` (the Metal
+shader compiler), the Safari AutoFill helper started by search fields, and `SetStoreUpdateService`.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
   web view, no GUI toolkit, no threads of its own.

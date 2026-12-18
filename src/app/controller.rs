@@ -27,15 +27,15 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSApplicationDelegate, NSBezelStyle, NSButton, NSCellImagePosition, NSColor,
-    NSControlStateValueOff, NSControlStateValueOn, NSControlTextEditingDelegate, NSFont,
-    NSFontWeightRegular, NSImage, NSMenu, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem,
-    NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchField,
-    NSSearchToolbarItem, NSTableCellView, NSTableColumn, NSTableRowView,
+    NSAccessibility, NSApplication, NSApplicationDelegate, NSBezelStyle, NSButton,
+    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
+    NSControlTextEditingDelegate, NSFont, NSFontWeightRegular, NSImage, NSMenu, NSMenuItem,
+    NSMenuItemValidation, NSMenuToolbarItem, NSOutlineView, NSOutlineViewDataSource,
+    NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem, NSSegmentSwitchTracking,
+    NSSegmentedControl, NSTableCellView, NSTableColumn, NSTableRowView,
     NSTableViewAnimationOptions, NSToolbar, NSToolbarDelegate,
-    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemGroup,
-    NSToolbarItemGroupSelectionMode, NSToolbarItemValidation, NSView, NSWindowDelegate,
-    NSWindowOcclusionState, NSWorkspace,
+    NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem, NSToolbarItemValidation, NSView,
+    NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSIndexSet, NSInteger, NSLocale, NSNotification, NSNumber,
@@ -63,6 +63,9 @@ const HIDE_APPLE_KEY: &str = "HideAppleApps";
 /// A view switch samples at once; when the last sample is younger than this
 /// (half [`INTERVAL`], in nanoseconds), CPU rates keep their previous values.
 const MIN_RATE_INTERVAL_NS: u64 = 1_000_000_000;
+/// Equal width of each view-selector segment, matching the old group item so
+/// the centred selector keeps its size.
+const VIEW_SEGMENT_WIDTH: f64 = 200.0 / 3.0;
 
 /// What a loaded row currently displays, so unchanged rows are skipped.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -368,7 +371,7 @@ pub struct Ivars {
     ui: OnceCell<Ui>,
     search: OnceCell<Retained<NSSearchField>>,
     filter_item: OnceCell<Retained<NSToolbarItem>>,
-    views: OnceCell<Retained<NSToolbarItemGroup>>,
+    views: OnceCell<Retained<NSSegmentedControl>>,
     updater: updater::Runtime,
     timer: RefCell<Option<Retained<NSTimer>>>,
     pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
@@ -445,8 +448,8 @@ define_class!(
             let Some(sender) = sender else {
                 return;
             };
-            let index = if let Some(group) = sender.downcast_ref::<NSToolbarItemGroup>() {
-                group.selectedIndex()
+            let index = if let Some(control) = sender.downcast_ref::<NSSegmentedControl>() {
+                control.selectedSegment()
             } else if let Some(item) = sender.downcast_ref::<NSMenuItem>() {
                 item.tag()
             } else if let Some(item) = sender.downcast_ref::<NSToolbarItem>() {
@@ -788,47 +791,48 @@ define_class!(
                     .map(|view| NSString::from_str(view.title))
                     .collect();
                 let titles = NSArray::from_retained_slice(&titles);
-                // SAFETY: `selectView:` takes the group as its sender.
-                let group = unsafe {
-                    NSToolbarItemGroup::groupWithItemIdentifier_titles_selectionMode_labels_target_action(
-                        identifier,
+                // SAFETY: `selectView:` takes the segmented control as its sender.
+                let control = unsafe {
+                    NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
                         &titles,
-                        NSToolbarItemGroupSelectionMode::SelectOne,
-                        None,
+                        NSSegmentSwitchTracking::SelectOne,
                         Some(self),
                         Some(sel!(selectView:)),
                         mtm,
                     )
                 };
-                group.setLabel(ns_string!("View"));
-                group.setPaletteLabel(ns_string!("View"));
-                group.setToolTip(Some(ns_string!("Switch view")));
-                group.setSelectedIndex(self.state().view_index as NSInteger);
-                // Each subitem and its menu form carry their view index, so
-                // an overflow menu item sent to `selectView:` picks its view.
-                let subitems = group.subitems();
-                for (index, subitem) in subitems.iter().enumerate() {
-                    let Some(view) = views::VIEWS.get(index) else {
-                        continue;
-                    };
-                    let tag = index as NSInteger;
-                    subitem.setTag(tag);
-                    // SAFETY: `selectView:` takes one sender argument.
-                    let menu_item = unsafe {
-                        NSMenuItem::initWithTitle_action_keyEquivalent(
-                            NSMenuItem::alloc(mtm),
-                            &NSString::from_str(view.title),
-                            Some(sel!(selectView:)),
-                            &NSString::from_str(""),
-                        )
-                    };
-                    menu_item.setTag(tag);
+                control.setSelectedSegment(self.state().view_index as NSInteger);
+                // Match the equal segment widths of the toolbar item group
+                // this replaces, so the selector keeps its size and position.
+                for segment in 0..titles.count() {
+                    control.setWidth_forSegment(VIEW_SEGMENT_WIDTH, segment as NSInteger);
+                }
+                control.setToolTip(Some(ns_string!("Switch view")));
+                control.setAccessibilityLabel(Some(ns_string!("View")));
+                let item =
+                    NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
+                item.setLabel(ns_string!("View"));
+                item.setPaletteLabel(ns_string!("View"));
+                item.setToolTip(Some(ns_string!("Switch view")));
+                item.setView(Some(&control));
+                // A plain toolbar item has one menu form for the overflow
+                // menu: a View submenu whose entries carry each view index,
+                // so `selectView:` and menu validation work as in the View
+                // menu.
+                let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("View"));
+                for (index, view) in views::VIEWS.iter().enumerate() {
+                    let menu_item = filter_menu_item(mtm, view.title, sel!(selectView:));
+                    menu_item.setTag(index as NSInteger);
                     // SAFETY: the controller outlives the menu item.
                     unsafe { menu_item.setTarget(Some(self)) };
-                    subitem.setMenuFormRepresentation(Some(&menu_item));
+                    submenu.addItem(&menu_item);
                 }
-                let _ = self.ivars().views.set(group.clone());
-                Some(Retained::into_super(group))
+                let menu_form = NSMenuItem::new(mtm);
+                menu_form.setTitle(ns_string!("View"));
+                menu_form.setSubmenu(Some(&submenu));
+                item.setMenuFormRepresentation(Some(&menu_form));
+                let _ = self.ivars().views.set(control);
+                Some(item)
             } else if identifier.isEqualToString(ns_string!("update")) {
                 Some(updater::toolbar_item(self, mtm))
             } else if identifier.isEqualToString(ns_string!("search")) {
@@ -1726,12 +1730,12 @@ impl Controller {
 
     /// Keeps the toolbar selector on the current view.
     fn sync_view_controls(&self) {
-        let Some(group) = self.ivars().views.get() else {
+        let Some(control) = self.ivars().views.get() else {
             return;
         };
         let index = self.state().view_index as NSInteger;
-        if group.selectedIndex() != index {
-            group.setSelectedIndex(index);
+        if control.selectedSegment() != index {
+            control.setSelectedSegment(index);
         }
     }
 
