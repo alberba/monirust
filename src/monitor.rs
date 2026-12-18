@@ -2167,6 +2167,59 @@ mod tests {
     }
 
     #[test]
+    fn network_columns_sort_groups_and_processes() {
+        let mut monitor = fake_monitor();
+        for (pid, sent, received, sent_rate, received_rate) in [
+            (4, 10, 20, 1.0, 2.0),
+            (6, 300, 400, 30.0, 40.0),
+            (8, 800, 600, 80.0, 60.0),
+            (9, 500, 900, 50.0, 70.0),
+            (10, 100, 100, 10.0, 10.0),
+        ] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.network_sent = Some(sent);
+            process.network_received = Some(received);
+            process.network_sent_rate = Some(sent_rate);
+            process.network_received_rate = Some(received_rate);
+        }
+        let mut ids = Vec::new();
+        let sort = |column| Sort {
+            column,
+            ascending: false,
+        };
+        monitor.visible_groups(
+            sort(Column::ReceivedRate),
+            &Filter::default(),
+            Hidden::default(),
+            &mut ids,
+        );
+        let names: Vec<_> = ids
+            .iter()
+            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["Brave Browser", "Safari", "Terminal", "node", "macOS"]
+        );
+        monitor.visible_groups(
+            sort(Column::ReceivedBytes),
+            &Filter::default(),
+            Hidden::default(),
+            &mut ids,
+        );
+        let names: Vec<_> = ids
+            .iter()
+            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .collect();
+        assert_eq!(names[..3], ["Brave Browser", "Safari", "Terminal"]);
+        // Processes inside Terminal sort by the same network figures; the
+        // unreadable members sort below the readable ones.
+        let mut members = Vec::new();
+        monitor.visible_members(2, sort(Column::SentBytes), &Filter::default(), &mut members);
+        assert_eq!(members, [6, 4, 7, 5]);
+    }
+
+    #[test]
     fn network_machine_rates_reset_after_a_pause() {
         let mut monitor = Monitor::new();
         monitor.sample_network(false, false, 1_000_000_000);

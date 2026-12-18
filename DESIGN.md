@@ -92,8 +92,8 @@ Window: 900 × 560 at first launch (wide enough for the centred view selector to
 | Threads | CPU | 64 | Right | Highest first |
 | Memory | All, Memory | 84 | Right | Highest first |
 | Compressed Memory | Memory | 132 | Right | Highest first |
-| Sent Bytes | Network | 92 | Right | Highest first |
-| Received Bytes | Network | 98 | Right | Highest first |
+| Sent Bytes | Network | 88 | Right | Highest first |
+| Received Bytes | Network | 110 | Right | Highest first |
 | Sent/s | Network | 72 | Right | Highest first |
 | Received/s | Network | 80 | Right | Highest first |
 | Processes | All, CPU, Memory, Network | 72 | Right | Highest first |
