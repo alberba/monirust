@@ -1,10 +1,10 @@
 //! Update checks and the in-place update flow.
 //!
-//! Requests go through `NSURLSession` on the main queue's operation queue:
-//! the completion handlers run on the main thread while the network work does
-//! not block it. Unpacking uses `/usr/bin/ditto` through `NSTask` for the same
-//! reason. The only automatic request is the single check at launch, at most
-//! once every 24 hours; nothing is downloaded without a click.
+//! Requests run `/usr/bin/curl` through `NSTask` off the main thread, and
+//! their completion handlers return to the main queue, so the network work
+//! does not block the window. Unpacking uses `/usr/bin/ditto` through `NSTask`
+//! for the same reason. The only automatic request is the single check at
+//! launch, at most once every 24 hours; nothing is downloaded without a click.
 
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -22,10 +22,9 @@ use objc2_app_kit::{
     NSWindowStyleMask, NSWorkspace, NSWorkspaceOpenConfiguration,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSHTTPURLResponse,
-    NSJSONReadingOptions, NSJSONSerialization, NSMutableURLRequest, NSNumber, NSOperationQueue,
-    NSPoint, NSRect, NSSize, NSString, NSTask, NSURL, NSURLRequestCachePolicy, NSURLResponse,
-    NSURLSession, NSURLSessionConfiguration, NSUserDefaults, ns_string,
+    MainThreadMarker, NSArray, NSData, NSDictionary, NSError, NSFileHandle, NSJSONReadingOptions,
+    NSJSONSerialization, NSNumber, NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSTask,
+    NSURL, NSUserDefaults, ns_string,
 };
 
 use monirust::release_notes;
@@ -38,6 +37,22 @@ const AUTO_KEY: &str = "CheckForUpdatesAutomatically";
 const LAST_CHECKED_KEY: &str = "UpdateLastChecked";
 const MANUAL_COMMAND_HEIGHT: f64 = 58.0;
 const ACCESSORY_GAP: f64 = 12.0;
+/// Program used for HTTP requests, so the app loads no network stack itself.
+const CURL: &str = "/usr/bin/curl";
+/// Connection timeout passed to curl, in seconds.
+const CURL_CONNECT_TIMEOUT_SECONDS: &str = "20";
+/// Total transfer budget, matching the old session's 120 s resource timeout.
+const CURL_MAX_TIME_SECONDS: &str = "120";
+/// Abort a transfer that stays below this speed for
+/// [`CURL_SPEED_TIME_SECONDS`], approximating the old 20 s inactivity timeout.
+const CURL_SPEED_LIMIT: &str = "1";
+const CURL_SPEED_TIME_SECONDS: &str = "20";
+
+struct ActiveFetch {
+    id: u64,
+    task: Retained<NSTask>,
+    paths: CurlPaths,
+}
 
 /// State the controller keeps for the update flow.
 pub struct Runtime {
@@ -48,7 +63,8 @@ pub struct Runtime {
     next_token: Cell<u64>,
     progress: RefCell<Option<Retained<NSWindow>>>,
     tool_task: RefCell<Option<Retained<NSTask>>>,
-    session: RefCell<Option<Retained<NSURLSession>>>,
+    fetch_tasks: RefCell<Vec<ActiveFetch>>,
+    next_fetch: Cell<u64>,
 }
 
 impl Runtime {
@@ -61,34 +77,38 @@ impl Runtime {
             next_token: Cell::new(0),
             progress: RefCell::new(None),
             tool_task: RefCell::new(None),
-            session: RefCell::new(None),
+            fetch_tasks: RefCell::new(Vec::new()),
+            next_fetch: Cell::new(0),
         }
-    }
-
-    fn session(&self) -> Retained<NSURLSession> {
-        if let Some(session) = self.session.borrow().as_ref() {
-            return session.clone();
-        }
-        let configuration = NSURLSessionConfiguration::ephemeralSessionConfiguration();
-        configuration.setRequestCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
-        configuration.setTimeoutIntervalForRequest(20.0);
-        configuration.setTimeoutIntervalForResource(120.0);
-        // SAFETY: the completion handlers run on the main queue.
-        let session = unsafe {
-            NSURLSession::sessionWithConfiguration_delegate_delegateQueue(
-                &configuration,
-                None,
-                Some(&NSOperationQueue::mainQueue()),
-            )
-        };
-        *self.session.borrow_mut() = Some(session.clone());
-        session
     }
 
     fn next_token(&self) -> u64 {
         let token = self.next_token.get().wrapping_add(1);
         self.next_token.set(token);
         token
+    }
+
+    fn next_fetch_id(&self) -> u64 {
+        let id = self.next_fetch.get().wrapping_add(1);
+        self.next_fetch.set(id);
+        id
+    }
+
+    /// Stops our own child processes and removes their temp files when the app
+    /// quits. Only tasks started by this updater are signalled.
+    pub fn shutdown(&self) {
+        let active: Vec<ActiveFetch> = self.fetch_tasks.borrow_mut().drain(..).collect();
+        for fetch in active {
+            if fetch.task.isRunning() {
+                fetch.task.terminate();
+            }
+            fetch.paths.cleanup();
+        }
+        if let Some(task) = self.tool_task.borrow_mut().take()
+            && task.isRunning()
+        {
+            task.terminate();
+        }
     }
 }
 
@@ -128,6 +148,7 @@ impl Tool {
     }
 }
 
+#[derive(Debug)]
 enum FetchError {
     Network(String),
     Http(isize),
@@ -292,68 +313,225 @@ fn finish_check(controller: &Controller, manual: bool, result: Result<Vec<u8>, F
     }
 }
 
+/// Temporary files one curl request writes to before its termination
+/// handler reads them.
+#[derive(Clone)]
+struct CurlPaths {
+    body: PathBuf,
+    status: PathBuf,
+    stderr: PathBuf,
+}
+
+impl CurlPaths {
+    fn new(id: u64) -> Self {
+        let base = format!("monirust-fetch-{}-{id}", std::process::id());
+        let dir = std::env::temp_dir();
+        Self {
+            body: dir.join(format!("{base}.body")),
+            status: dir.join(format!("{base}.status")),
+            stderr: dir.join(format!("{base}.stderr")),
+        }
+    }
+
+    fn prepare(&self) -> std::io::Result<()> {
+        let prepared =
+            std::fs::write(&self.status, b"").and_then(|_| std::fs::write(&self.stderr, b""));
+        if let Err(error) = prepared {
+            self.cleanup();
+            return Err(error);
+        }
+        let _ = std::fs::remove_file(&self.body);
+        Ok(())
+    }
+
+    fn cleanup(&self) {
+        let _ = std::fs::remove_file(&self.status);
+        let _ = std::fs::remove_file(&self.stderr);
+        let _ = std::fs::remove_file(&self.body);
+    }
+}
+
+fn curl_arguments(url: &str, body_path: &str) -> Vec<String> {
+    vec![
+        "-q".to_string(),
+        "-fsSL".to_string(),
+        "--connect-timeout".to_string(),
+        CURL_CONNECT_TIMEOUT_SECONDS.to_string(),
+        "--max-time".to_string(),
+        CURL_MAX_TIME_SECONDS.to_string(),
+        "--speed-limit".to_string(),
+        CURL_SPEED_LIMIT.to_string(),
+        "--speed-time".to_string(),
+        CURL_SPEED_TIME_SECONDS.to_string(),
+        "--proto".to_string(),
+        "=https".to_string(),
+        "--proto-redir".to_string(),
+        "=https".to_string(),
+        "-H".to_string(),
+        "User-Agent: monirust".to_string(),
+        "-H".to_string(),
+        "Accept: */*".to_string(),
+        "-o".to_string(),
+        body_path.to_string(),
+        "-w".to_string(),
+        "%{http_code}".to_string(),
+        "--".to_string(),
+        url.to_string(),
+    ]
+}
+
+fn parse_curl_status(text: &str) -> Option<isize> {
+    let text = text.trim();
+    if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    text.parse().ok()
+}
+
+fn curl_failure_detail(stderr: &str, exit_status: i32) -> String {
+    let detail = stderr.trim();
+    if detail.is_empty() {
+        format!("curl exited with status {exit_status}")
+    } else {
+        detail.to_string()
+    }
+}
+
+fn interpret_curl(
+    exit_status: i32,
+    status_text: &str,
+    stderr: &str,
+    body: Option<Vec<u8>>,
+) -> Result<Vec<u8>, FetchError> {
+    let Some(status) = parse_curl_status(status_text) else {
+        if exit_status != 0 {
+            return Err(FetchError::Network(curl_failure_detail(
+                stderr,
+                exit_status,
+            )));
+        }
+        return Err(FetchError::Invalid("GitHub sent an unexpected response."));
+    };
+    if status == 0 {
+        if exit_status != 0 {
+            return Err(FetchError::Network(curl_failure_detail(
+                stderr,
+                exit_status,
+            )));
+        }
+        return Err(FetchError::Invalid("GitHub did not answer."));
+    }
+    if status != 200 {
+        return Err(FetchError::Http(status));
+    }
+    if exit_status != 0 {
+        return Err(FetchError::Network(curl_failure_detail(
+            stderr,
+            exit_status,
+        )));
+    }
+    body.ok_or(FetchError::Invalid("GitHub sent no data."))
+}
+
+fn as_any<T>(value: &T) -> &AnyObject {
+    // SAFETY: Objective-C objects share the same root layout.
+    unsafe { &*(value as *const T).cast::<AnyObject>() }
+}
+
 fn start_get(controller: &Controller, url: &str, request: Request) {
-    let Some(ns_url) = NSURL::URLWithString(&NSString::from_str(url)) else {
+    if NSURL::URLWithString(&NSString::from_str(url)).is_none() {
         finish_request(
             controller,
             request,
             Err(FetchError::Invalid("The request address is not valid.")),
         );
         return;
+    }
+    let fetch_id = controller.updater().next_fetch_id();
+    let paths = CurlPaths::new(fetch_id);
+    if let Err(error) = paths.prepare() {
+        paths.cleanup();
+        finish_request(
+            controller,
+            request,
+            Err(FetchError::Network(format!(
+                "The request could not be prepared: {error}"
+            ))),
+        );
+        return;
+    }
+    let task = NSTask::new();
+    task.setExecutableURL(Some(&NSURL::fileURLWithPath(&NSString::from_str(CURL))));
+    let arguments = curl_arguments(url, &path_argument(&paths.body));
+    let args: Vec<Retained<NSString>> = arguments
+        .iter()
+        .map(|argument| NSString::from_str(argument))
+        .collect();
+    task.setArguments(Some(&NSArray::from_retained_slice(&args)));
+    let stdout = NSFileHandle::fileHandleForWritingAtPath(&NSString::from_str(&path_argument(
+        &paths.status,
+    )));
+    let stderr = NSFileHandle::fileHandleForWritingAtPath(&NSString::from_str(&path_argument(
+        &paths.stderr,
+    )));
+    let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
+        paths.cleanup();
+        finish_request(
+            controller,
+            request,
+            Err(FetchError::Network(
+                "curl output could not be opened.".to_string(),
+            )),
+        );
+        return;
     };
-    let http_request = NSMutableURLRequest::requestWithURL(&ns_url);
-    http_request.setHTTPMethod(ns_string!("GET"));
-    http_request
-        .setValue_forHTTPHeaderField(Some(ns_string!("monirust")), ns_string!("User-Agent"));
-    http_request.setCachePolicy(NSURLRequestCachePolicy::ReloadIgnoringLocalCacheData);
-    http_request.setTimeoutInterval(20.0);
-    http_request.setHTTPShouldHandleCookies(false);
-    let session = controller.updater().session();
+    // SAFETY: NSFileHandle is the object NSTask expects for stdout/stderr.
+    unsafe {
+        task.setStandardOutput(Some(as_any(&*stdout)));
+        task.setStandardError(Some(as_any(&*stderr)));
+    }
     let this = controller.retain();
-    let completion = RcBlock::new(
-        move |data: *mut NSData, response: *mut NSURLResponse, error: *mut NSError| {
-            let result = response_bytes(data, response, error);
-            finish_request(&this, request, result);
-        },
-    );
-    // SAFETY: the completion handler runs on the main queue; the session is
-    // kept alive by `Runtime`.
-    let task = unsafe { session.dataTaskWithRequest_completionHandler(&http_request, &completion) };
-    task.resume();
-}
-
-fn response_bytes(
-    data: *mut NSData,
-    response: *mut NSURLResponse,
-    error: *mut NSError,
-) -> Result<Vec<u8>, FetchError> {
-    if let Some(error) = unsafe { error.as_ref() } {
-        return Err(FetchError::Network(
-            error.localizedDescription().to_string(),
-        ));
+    let handler_paths = paths.clone();
+    let handler = RcBlock::new(move |finished: NonNull<NSTask>| {
+        // SAFETY: NSTask passes its live task to the termination handler.
+        let status = unsafe { finished.as_ref().terminationStatus() };
+        let status_text = std::fs::read_to_string(&handler_paths.status).unwrap_or_default();
+        let stderr_text = std::fs::read_to_string(&handler_paths.stderr).unwrap_or_default();
+        let body = std::fs::read(&handler_paths.body).ok();
+        let result = interpret_curl(status, &status_text, &stderr_text, body);
+        handler_paths.cleanup();
+        let result = RefCell::new(Some(result));
+        let this = this.clone();
+        let on_main = RcBlock::new(move || {
+            this.updater()
+                .fetch_tasks
+                .borrow_mut()
+                .retain(|fetch| fetch.id != fetch_id);
+            if let Some(result) = result.borrow_mut().take() {
+                finish_request(&this, request, result);
+            }
+        });
+        // SAFETY: the block is copied by the queue and runs on the main queue.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&on_main) };
+    });
+    // SAFETY: the handler is copied by the task and called when it exits.
+    unsafe { task.setTerminationHandler(Some(&handler)) };
+    match task.launchAndReturnError() {
+        Ok(()) => controller
+            .updater()
+            .fetch_tasks
+            .borrow_mut()
+            .push(ActiveFetch {
+                id: fetch_id,
+                task,
+                paths,
+            }),
+        Err(error) => {
+            paths.cleanup();
+            let detail = format!("curl could not start: {}", error.localizedDescription());
+            finish_request(controller, request, Err(FetchError::Network(detail)));
+        }
     }
-    let Some(response) = (unsafe { response.as_ref() }) else {
-        return Err(FetchError::Invalid("GitHub did not answer."));
-    };
-    // SAFETY: NSHTTPURLResponse is the concrete response for HTTP requests.
-    let object: &AnyObject = unsafe { &*(response as *const NSURLResponse).cast::<AnyObject>() };
-    let Some(http) = object.downcast_ref::<NSHTTPURLResponse>() else {
-        return Err(FetchError::Invalid("GitHub sent an unexpected response."));
-    };
-    let status = http.statusCode();
-    if status != 200 {
-        return Err(FetchError::Http(status));
-    }
-    let Some(data) = (unsafe { data.as_ref() }) else {
-        return Err(FetchError::Invalid("GitHub sent no data."));
-    };
-    let mut bytes = vec![0u8; data.length()];
-    if !bytes.is_empty() {
-        let buffer = NonNull::new(bytes.as_mut_ptr().cast()).expect("a non-empty buffer");
-        // SAFETY: `buffer` is valid for `bytes.len()` bytes.
-        unsafe { data.getBytes_length(buffer, bytes.len()) };
-    }
-    Ok(bytes)
 }
 
 fn finish_request(controller: &Controller, request: Request, result: Result<Vec<u8>, FetchError>) {
@@ -1026,4 +1204,234 @@ fn present_update_failure(controller: &Controller, message: &str) {
         "The update could not be installed",
         message,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_arguments_use_safe_arguments_and_keep_headers() {
+        let args = curl_arguments(
+            "https://api.github.com/repos/alberba/monirust/releases/latest",
+            "/tmp/body",
+        );
+        assert_eq!(
+            args,
+            [
+                "-q",
+                "-fsSL",
+                "--connect-timeout",
+                "20",
+                "--max-time",
+                "120",
+                "--speed-limit",
+                "1",
+                "--speed-time",
+                "20",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "-H",
+                "User-Agent: monirust",
+                "-H",
+                "Accept: */*",
+                "-o",
+                "/tmp/body",
+                "-w",
+                "%{http_code}",
+                "--",
+                "https://api.github.com/repos/alberba/monirust/releases/latest",
+            ]
+        );
+    }
+
+    #[test]
+    fn curl_paths_prepare_and_cleanup_remove_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("monirust-curl-paths-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let paths = CurlPaths {
+            body: dir.join("request.body"),
+            status: dir.join("request.status"),
+            stderr: dir.join("request.stderr"),
+        };
+        paths.prepare().expect("prepare temp files");
+        std::fs::write(&paths.body, b"body").expect("write body");
+        assert!(paths.status.exists());
+        assert!(paths.stderr.exists());
+        assert!(paths.body.exists());
+        paths.cleanup();
+        assert!(!paths.status.exists());
+        assert!(!paths.stderr.exists());
+        assert!(!paths.body.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_paths_prepare_failure_cleans_up_partial_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "monirust-curl-paths-failure-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let paths = CurlPaths {
+            body: dir.join("request.body"),
+            status: dir.join("request.status"),
+            stderr: dir.join("request.stderr"),
+        };
+        std::fs::write(&paths.body, b"stale body").expect("write stale body");
+        // `status` is written first, then writing `stderr` fails because it is
+        // a directory: preparation must remove the already-created status file
+        // and the stale body.
+        std::fs::create_dir_all(&paths.stderr).expect("make stderr a directory");
+        let error = paths.prepare().expect_err("stderr path is a directory");
+        assert_ne!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!paths.status.exists());
+        assert!(!paths.body.exists());
+        assert!(paths.stderr.is_dir());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_clears_active_fetches_and_removes_their_temp_files() {
+        let dir =
+            std::env::temp_dir().join(format!("monirust-shutdown-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create test dir");
+        let paths = CurlPaths {
+            body: dir.join("request.body"),
+            status: dir.join("request.status"),
+            stderr: dir.join("request.stderr"),
+        };
+        paths.prepare().expect("prepare temp files");
+        std::fs::write(&paths.body, b"body").expect("write body");
+        let check = paths.clone();
+        let runtime = Runtime::new();
+        runtime.fetch_tasks.borrow_mut().push(ActiveFetch {
+            id: 1,
+            // Not launched: shutdown still drops and cleans the stored fetch
+            // without signalling anything.
+            task: NSTask::new(),
+            paths,
+        });
+        *runtime.tool_task.borrow_mut() = Some(NSTask::new());
+        runtime.shutdown();
+        assert!(!check.status.exists());
+        assert!(!check.stderr.exists());
+        assert!(!check.body.exists());
+        assert!(runtime.fetch_tasks.borrow().is_empty());
+        assert!(runtime.tool_task.borrow().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn curl_http_failures_keep_their_messages() {
+        let refused = FetchError::Http(403).message();
+        assert_eq!(
+            refused,
+            "GitHub refused the request (HTTP 403), most likely because its limit on requests \
+             without an account was reached. Try again later."
+        );
+        assert_eq!(
+            interpret_curl(
+                22,
+                "403",
+                "curl: (22) The requested URL returned error: 403",
+                None
+            )
+            .unwrap_err()
+            .message(),
+            refused
+        );
+        assert_eq!(
+            interpret_curl(
+                22,
+                "429",
+                "curl: (22) The requested URL returned error: 429",
+                None
+            )
+            .unwrap_err()
+            .message(),
+            "GitHub refused the request (HTTP 429), most likely because its limit on requests \
+             without an account was reached. Try again later."
+        );
+        assert_eq!(
+            interpret_curl(
+                22,
+                "404",
+                "curl: (22) The requested URL returned error: 404",
+                None
+            )
+            .unwrap_err()
+            .message(),
+            "GitHub has no published release at that address (HTTP 404)."
+        );
+        assert_eq!(
+            interpret_curl(
+                22,
+                "500",
+                "curl: (22) The requested URL returned error: 500",
+                None
+            )
+            .unwrap_err()
+            .message(),
+            "GitHub answered with HTTP 500."
+        );
+    }
+
+    #[test]
+    fn curl_network_failures_stay_network_errors() {
+        let error = interpret_curl(
+            6,
+            "000",
+            "curl: (6) Could not resolve host: api.github.com\n",
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.message(),
+            "The request to GitHub failed: curl: (6) Could not resolve host: api.github.com"
+        );
+        let empty = interpret_curl(28, "", "", None).unwrap_err();
+        assert_eq!(
+            empty.message(),
+            "The request to GitHub failed: curl exited with status 28"
+        );
+    }
+
+    #[test]
+    fn curl_success_returns_the_body_and_checks_the_status() {
+        let body = b"{\"tag_name\":\"v0.2.0\"}".to_vec();
+        assert_eq!(
+            interpret_curl(0, "200\n", "", Some(body.clone())).unwrap(),
+            body
+        );
+        assert_eq!(
+            interpret_curl(0, "200", "", None).unwrap_err().message(),
+            "GitHub sent no data."
+        );
+        assert_eq!(
+            interpret_curl(0, "000", "", None).unwrap_err().message(),
+            "GitHub did not answer."
+        );
+        assert_eq!(
+            interpret_curl(0, "not-a-code", "", None)
+                .unwrap_err()
+                .message(),
+            "GitHub sent an unexpected response."
+        );
+        assert_eq!(
+            interpret_curl(18, "200", "curl: (18) transfer closed", Some(vec![1]))
+                .unwrap_err()
+                .message(),
+            "The request to GitHub failed: curl: (18) transfer closed"
+        );
+        assert_eq!(parse_curl_status(" 204 "), Some(204));
+        assert_eq!(parse_curl_status(""), None);
+        assert_eq!(parse_curl_status("200\n"), Some(200));
+    }
 }

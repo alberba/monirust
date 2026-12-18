@@ -4,14 +4,19 @@
 //! The sheet only presents the notes carried by the app; nothing is fetched
 //! from the network and nothing runs while the window is hidden.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{AnyThread, MainThreadOnly};
 use objc2_app_kit::{
     NSAlert, NSAlertStyle, NSBorderType, NSColor, NSControlSize, NSFont, NSFontAttributeName,
     NSFontWeightSemibold, NSForegroundColorAttributeName, NSLineBreakMode, NSLinkAttributeName,
-    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScrollView, NSScroller,
-    NSScrollerStyle, NSTextAlignment, NSTextTab, NSTextTabOptionKey, NSTextView, NSView, NSWindow,
+    NSModalResponse, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSScrollView,
+    NSScroller, NSScrollerStyle, NSTextAlignment, NSTextTab, NSTextTabOptionKey, NSTextView,
+    NSView, NSWindow,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDictionary, NSMutableAttributedString, NSPoint, NSRange, NSRect,
@@ -98,8 +103,19 @@ pub fn present(window: &NSWindow, mtm: MainThreadMarker, version: &str, notes: &
     let view = notes_view(mtm, notes, max_height);
     alert.setAccessoryView(Some(&view));
     alert.addButtonWithTitle(ns_string!("OK"));
-    alert.beginSheetModalForWindow_completionHandler(window, None);
-    scroll_to_top(&view);
+    // Hold the alert and its accessory view only until the sheet ends, then
+    // drop our references in the completion handler so nothing outlives it.
+    let held = Rc::new(RefCell::new(Some((alert, view))));
+    let release = Rc::clone(&held);
+    let handler = RcBlock::new(move |_: NSModalResponse| {
+        let _ = release.borrow_mut().take();
+    });
+    {
+        let hold = held.borrow();
+        let (alert, view) = hold.as_ref().expect("just stored");
+        alert.beginSheetModalForWindow_completionHandler(window, Some(&handler));
+        scroll_to_top(view);
+    }
 }
 
 /// Shows the top of a notes view from [`notes_view`]. Call right after
