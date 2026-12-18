@@ -5,6 +5,7 @@ mod controller;
 mod menu;
 mod quit;
 mod rows;
+mod updater;
 mod web;
 mod whats_new;
 mod window;

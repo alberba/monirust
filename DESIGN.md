@@ -84,7 +84,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ### Window and toolbar
 
-Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button, flexible space, the filter control, the search field. Closing the window quits the app, so nothing keeps running in the background.
+Titled, closable, miniaturizable, resizable window with a unified toolbar. Title "monirust", subtitle "All Processes by App". Toolbar, left to right: the quit button, flexible space, the filter control, the Update Available item when one exists, the search field. Closing the window quits the app, so nothing keeps running in the background.
 
 ### Process outline
 
@@ -128,6 +128,12 @@ View › Search the Web for “name” (⇧⌘G) and the row's context menu, abo
 
 `NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. The informative text is empty; the body is a non-editable, selectable `NSTextView` accessory view 400 pt wide, its height fitting the content and scrolling only when taller than 60% of the window height. Each note is one list entry: a typographic `•` in `secondaryLabelColor`, the short title in semibold system font, and its sentence in regular system font in `secondaryLabelColor` on the line below, aligned with the title at a 16 pt hanging indent and wrapped the same way, with 8 pt between entries. Generic Markdown release bodies use the same list: `#`/`##` headings become semibold section labels, `*`/`-` bullets keep `**bold**` and clickable `[text](url)` or bare links, and auto-generated GitHub `by @user in <url>` fragments are dropped cleanly; `**Full Changelog**: <url>` becomes a "Full Changelog" link. All colours are semantic, so light, dark and Increase Contrast follow the system. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
 
+### Update notice and sheet
+
+When a stable release newer than the running version exists, a discreet **Update Available** item (`arrow.down.circle`, label and tooltip "Update Available") appears in the toolbar next to the search field. Clicking it opens an informational sheet: message "monirust {version} is available", its informative text empty, and the release's notes rendered through the same `whats_new::notes_view` list used by What's New (generic Markdown: `#`/`##` headings as semibold section labels, `*`/`-` bullets, `**bold**` spans, clickable links, and GitHub's auto-generated `by @user in <url>` fragments dropped cleanly; `**Full Changelog**: <url>` becomes a link). An empty release body says "A new version is ready to download." Buttons are **Update** (default) and **Not Now**.
+
+Clicking **Update** replaces the sheet with a small sheet showing a spinning progress indicator and "Updating monirust to {version}" while the release's `monirust.zip` and `monirust.zip.sha256` are downloaded, the SHA-256 is verified, the app is unpacked with `ditto` and the installed bundle is swapped. On any failure the progress sheet closes and a warning sheet says what went wrong; the installed app is left untouched. If the app is not running from a writable `.app` bundle, such as under `cargo run`, the sheet has a single **OK** button and the same notes list is stacked above the install command in a selectable monospaced field (400 pt wide, 12 pt apart, the list scrolling sooner so the combined accessory stays within about 60% of the window height) instead of **Update**.
+
 ### Summary bar
 
 Three panels below the table, spread evenly, labels in secondary text on the left and figures aligned right:
@@ -138,7 +144,7 @@ Three panels below the table, spread evenly, labels in secondary text on the lef
 
 ### Menu bar
 
-monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout.
+monirust (About, Check for Updates…, Check for Updates Automatically, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (Hide macOS Processes, Hide Apple Apps, Search the Web for “name”, Quit Process…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout.
 
 ## Do and don't
 
@@ -152,6 +158,8 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 - Decide whether an app is Apple's from its code signature, not from where it is installed.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop sampling whenever the window cannot be seen.
+- Check GitHub for a newer release only at launch (at most once a day) or from Check for Updates…, and download only after Update is clicked.
+- Say plainly when an update fails, and leave the installed app untouched.
 
 ### Don't
 
@@ -159,16 +167,17 @@ monirust (About, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo,
 - Animate row changes, add charts that redraw on every sample, or use any timer while hidden.
 - Bold or colour rows to signal state; the table stays uniform.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
+- Send any identifier of the user or machine, or make a request while the window is hidden beyond the single launch check.
 
 ## Surfaces and elevation
 
-From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation, error and What's New sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → confirmation, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
 
 ## Iconography
 
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Process rows:** no icon; indentation marks them.
-- **Toolbar:** SF Symbols only (`xmark.octagon`, `line.horizontal.3.decrease.circle` / `.fill` for the filter control), rendered by the toolbar in the system style.
+- **Toolbar:** SF Symbols only (`xmark.octagon` for quit, `line.horizontal.3.decrease.circle` / `.fill` for the filter control, `arrow.down.circle` for Update Available), rendered by the toolbar in the system style.
 - **Notes lists:** a typographic `•` in `secondaryLabelColor` for each entry; no SF Symbol.
 - **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
 
@@ -196,7 +205,7 @@ Units are binary (1 GB = 1024 MB), as in Activity Monitor. The decimal separator
 | --- | --- | --- | --- | --- |
 | Row changes | Data refresh | None | — | Rows are moved, inserted and removed without animation |
 | Disclosure | User click | System | System | Expanding and collapsing groups |
-| Sheet | Quit command | System | System | Confirmation and error sheets |
+| Sheet | Quit command, update | System | System | Confirmation, error and update sheets |
 | Sheet | Launch after an update, Help › What's New | System | System | What's New sheet |
 
 Everything that moves is drawn by AppKit, which already honours Reduce Motion. Keyboard focus uses the system focus ring.
@@ -216,6 +225,8 @@ Where each part of this reference lives in the code:
 | Search the Web | `src/app/web.rs` |
 | What's New sheet and launch record | `src/app/whats_new.rs` |
 | Release notes parsing and launch rule | `src/release_notes.rs`, `release-notes/README.md` |
+| Version comparison, checksum and bundle swap | `src/update.rs` |
+| Update check, sheet and in-place install | `src/app/updater.rs` |
 | Menu bar | `src/app/menu.rs` |
 | Number formats | `src/format.rs` |
 | App icon rendering | `examples/render_icon.rs`, `scripts/bundle.sh` |
