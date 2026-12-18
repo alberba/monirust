@@ -134,8 +134,8 @@ impl GraphView {
         label.setHidden(false);
         if label.stringValue().to_string() != text {
             label.setStringValue(&NSString::from_str(&text));
-            label.sizeToFit();
         }
+        label.sizeToFit();
         self.place_peak_label();
     }
 
