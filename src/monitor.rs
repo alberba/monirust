@@ -14,7 +14,7 @@ use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::group::{self, Key, Kind, Process};
 use crate::signature::{Signature, SignatureCache};
-use crate::sys::{self, CpuTicks, Identity, MemoryPressure, MemoryStats};
+use crate::sys::{self, CpuTicks, DiskStats, Identity, MemoryPressure, MemoryStats};
 
 /// Stable for the life of a group; never reused.
 pub type GroupId = u64;
@@ -53,8 +53,20 @@ pub struct TrackedProcess {
     /// Compressed memory in bytes, when the current view shows it and macOS
     /// lets monirust read it.
     pub compressed: Option<u64>,
+    /// Cumulative bytes read from storage since the process started, when the
+    /// current view shows disk figures and the kernel discloses them.
+    pub bytes_read: Option<u64>,
+    /// Cumulative bytes written to storage since the process started.
+    pub bytes_written: Option<u64>,
+    /// Bytes read per second over the last interval.
+    pub read_rate: Option<f32>,
+    /// Bytes written per second over the last interval.
+    pub write_rate: Option<f32>,
     /// Cumulative CPU time at the last sample.
     cpu_ns: u64,
+    /// Cumulative disk bytes at the last sample.
+    disk_bytes_read: u64,
+    disk_bytes_written: u64,
     /// Whether the kernel lets monirust read this process's usage at all.
     readable: bool,
     /// Sample in which the process was last seen.
@@ -107,6 +119,10 @@ pub struct TrackedGroup {
     pub threads: u64,
     pub memory: u64,
     pub compressed: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub read_rate: f32,
+    pub write_rate: f32,
     /// Members whose usage the kernel would not disclose.
     pub unreadable: usize,
     /// Members with a CPU figure for the last interval.
@@ -115,6 +131,10 @@ pub struct TrackedGroup {
     cpu_time_readable: usize,
     threads_readable: usize,
     compressed_readable: usize,
+    bytes_read_readable: usize,
+    bytes_written_readable: usize,
+    read_rate_measured: usize,
+    write_rate_measured: usize,
     lowest_pid: pid_t,
 }
 
@@ -148,6 +168,40 @@ impl TrackedGroup {
     pub fn readable_compressed(&self) -> Option<u64> {
         (self.compressed_readable > 0).then_some(self.compressed)
     }
+
+    /// `None` when no member's bytes read are readable.
+    pub fn readable_bytes_read(&self) -> Option<u64> {
+        (self.bytes_read_readable > 0).then_some(self.bytes_read)
+    }
+
+    /// `None` when no member's bytes written are readable.
+    pub fn readable_bytes_written(&self) -> Option<u64> {
+        (self.bytes_written_readable > 0).then_some(self.bytes_written)
+    }
+
+    /// `None` when no member has a read rate for the last interval.
+    pub fn readable_read_rate(&self) -> Option<f32> {
+        (self.read_rate_measured > 0).then_some(self.read_rate)
+    }
+
+    /// `None` when no member has a write rate for the last interval.
+    pub fn readable_write_rate(&self) -> Option<f32> {
+        (self.write_rate_measured > 0).then_some(self.write_rate)
+    }
+}
+
+/// Whole-machine disk figures: bytes since boot and bytes per second over
+/// the last full sample interval.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DiskSummary {
+    /// Bytes read since boot, when IOKit provides block-storage statistics.
+    pub bytes_read: Option<u64>,
+    /// Bytes written since boot, when IOKit provides block-storage statistics.
+    pub bytes_written: Option<u64>,
+    /// Bytes read per second over the last full interval.
+    pub read_rate: Option<f32>,
+    /// Bytes written per second over the last full interval.
+    pub write_rate: Option<f32>,
 }
 
 /// Machine-wide figures for the summary bar.
@@ -170,6 +224,8 @@ pub struct Summary {
     pub fresh: Needs,
     /// Threads running on the whole machine, when the view shows them.
     pub threads: Option<u64>,
+    /// Whole-machine disk figures, when the view shows them.
+    pub disk: DiskSummary,
 }
 
 /// Figures a view displays. [`Monitor::refresh`] reads only these.
@@ -191,6 +247,12 @@ pub struct Needs {
     pub system_memory: bool,
     /// Whole-machine thread count.
     pub system_threads: bool,
+    /// Per-process bytes read and written and their rates (from the usage
+    /// read).
+    pub disk: bool,
+    /// Whole-machine disk totals and rates from IOKit block-storage
+    /// statistics.
+    pub system_disk: bool,
 }
 
 impl Needs {
@@ -203,6 +265,8 @@ impl Needs {
         system_cpu: false,
         system_memory: false,
         system_threads: false,
+        disk: false,
+        system_disk: false,
     };
 
     pub const fn union(self, other: Self) -> Self {
@@ -215,12 +279,14 @@ impl Needs {
             system_cpu: self.system_cpu || other.system_cpu,
             system_memory: self.system_memory || other.system_memory,
             system_threads: self.system_threads || other.system_threads,
+            disk: self.disk || other.disk,
+            system_disk: self.system_disk || other.system_disk,
         }
     }
 
     /// Whether any per-process figure comes from `proc_pid_rusage`.
     pub fn reads_usage(self) -> bool {
-        self.cpu || self.cpu_time || self.memory
+        self.cpu || self.cpu_time || self.memory || self.disk
     }
 
     /// Whether every figure set in `required` is also set in `self`.
@@ -233,6 +299,8 @@ impl Needs {
             && (!required.system_cpu || self.system_cpu)
             && (!required.system_memory || self.system_memory)
             && (!required.system_threads || self.system_threads)
+            && (!required.disk || self.disk)
+            && (!required.system_disk || self.system_disk)
     }
 }
 
@@ -244,6 +312,10 @@ pub enum Column {
     Threads,
     Memory,
     CompressedMemory,
+    BytesWritten,
+    BytesRead,
+    WriteRate,
+    ReadRate,
     Processes,
     Pid,
 }
@@ -333,11 +405,19 @@ pub struct GroupFigures {
     pub threads: u64,
     pub memory: u64,
     pub compressed: u64,
+    pub bytes_read: u64,
+    pub bytes_written: u64,
+    pub read_rate: f32,
+    pub write_rate: f32,
     measured: usize,
     memory_readable: usize,
     cpu_time_readable: usize,
     threads_readable: usize,
     compressed_readable: usize,
+    bytes_read_readable: usize,
+    bytes_written_readable: usize,
+    read_rate_measured: usize,
+    write_rate_measured: usize,
     lowest_pid: pid_t,
 }
 
@@ -366,6 +446,26 @@ impl GroupFigures {
     pub fn readable_compressed(&self) -> Option<u64> {
         (self.compressed_readable > 0).then_some(self.compressed)
     }
+
+    /// `None` when no visible member's bytes read are readable.
+    pub fn readable_bytes_read(&self) -> Option<u64> {
+        (self.bytes_read_readable > 0).then_some(self.bytes_read)
+    }
+
+    /// `None` when no visible member's bytes written are readable.
+    pub fn readable_bytes_written(&self) -> Option<u64> {
+        (self.bytes_written_readable > 0).then_some(self.bytes_written)
+    }
+
+    /// `None` when no visible member has a read rate for the last interval.
+    pub fn readable_read_rate(&self) -> Option<f32> {
+        (self.read_rate_measured > 0).then_some(self.read_rate)
+    }
+
+    /// `None` when no visible member has a write rate for the last interval.
+    pub fn readable_write_rate(&self) -> Option<f32> {
+        (self.write_rate_measured > 0).then_some(self.write_rate)
+    }
 }
 
 /// A newcomer's state, kept apart from the [`Process`] used to group it.
@@ -375,6 +475,12 @@ struct Fresh {
     cpu_time: Option<u64>,
     threads: Option<u32>,
     compressed: Option<u64>,
+    bytes_read: Option<u64>,
+    bytes_written: Option<u64>,
+    read_rate: Option<f32>,
+    write_rate: Option<f32>,
+    disk_bytes_read: u64,
+    disk_bytes_written: u64,
     readable: bool,
     ppid: pid_t,
     started_ns: u64,
@@ -404,6 +510,13 @@ pub struct Monitor {
     /// Whether the previous sample read per-process usage, so the first one
     /// after a gap can set a baseline instead of measuring over the gap.
     reads_usage_last: bool,
+    /// Whole-machine disk totals at the last sample that read them.
+    disk_totals: Option<DiskStats>,
+    /// Whether the previous sample read whole-machine disk totals.
+    disk_sampled_last: bool,
+    /// Whether the previous sample read per-process disk counters, so the
+    /// first Disk sample after another view (or at launch) is only a baseline.
+    disk_usage_last: bool,
     summary: Summary,
     /// Signatures of app bundles, read at most once per bundle.
     signatures: RefCell<SignatureCache>,
@@ -461,7 +574,11 @@ impl Monitor {
         // pause marked with `resume`) only sets a fresh CPU baseline.
         let gap = self.generation > 0 && reads_usage && !self.reads_usage_last;
         let baseline = std::mem::take(&mut self.resuming) || gap;
+        // Disk counters are read only in the Disk view, so its first sample
+        // after launch, a pause or another view only sets a baseline.
+        let disk_baseline = baseline || !self.disk_usage_last;
         self.reads_usage_last = reads_usage;
+        self.disk_usage_last = needs.disk;
         self.generation += 1;
         let generation = self.generation;
         let now = sys::now_ns();
@@ -477,7 +594,15 @@ impl Monitor {
                 Some(process) if process.identity == identity => {
                     process.seen = generation;
                     if process.readable && reads_usage {
-                        update_usage(process, now, self.sampled_at, baseline, keep_rates, needs);
+                        update_usage(
+                            process,
+                            now,
+                            self.sampled_at,
+                            baseline,
+                            disk_baseline,
+                            keep_rates,
+                            needs,
+                        );
                     } else if !reads_usage {
                         clear_process_figures(process);
                     }
@@ -487,7 +612,7 @@ impl Monitor {
                 Some(_) => self.forget(pid),
                 None => {}
             }
-            self.discover(pid, identity, now, baseline, needs);
+            self.discover(pid, identity, now, baseline, disk_baseline, needs);
         }
 
         let groups = &mut self.groups;
@@ -505,7 +630,7 @@ impl Monitor {
         self.by_key.retain(|_, id| groups.contains_key(id));
         self.add_up();
         self.summary.fresh = Needs::NONE;
-        self.sample_system(baseline, needs, keep_rates);
+        self.sample_system(now, baseline, needs, keep_rates);
         self.sampled_at = now;
         self.retain_signatures();
     }
@@ -533,7 +658,15 @@ impl Monitor {
     }
 
     /// Reads what does not change for a newly seen process.
-    fn discover(&mut self, pid: pid_t, identity: Identity, now: u64, baseline: bool, needs: Needs) {
+    fn discover(
+        &mut self,
+        pid: pid_t,
+        identity: Identity,
+        now: u64,
+        baseline: bool,
+        disk_baseline: bool,
+        needs: Needs,
+    ) {
         let Some(info) = sys::short_info(pid) else {
             return;
         };
@@ -544,7 +677,10 @@ impl Monitor {
             .and_then(|path| path.rsplit('/').next())
             .filter(|file| !file.is_empty())
             .map_or(info.name, str::to_owned);
-        let usage = needs.reads_usage().then(|| sys::usage(pid)).flatten();
+        let usage = needs
+            .reads_usage()
+            .then(|| sys::usage(pid, needs.disk))
+            .flatten();
         let started_ns = usage.as_ref().map_or(0, |usage| usage.start_ns);
         // Only a failed real read shows the process is unreadable; a view
         // that does not read usage leaves it to be read when one does.
@@ -572,6 +708,17 @@ impl Monitor {
             .as_ref()
             .filter(|_| needs.memory)
             .map(|usage| usage.footprint);
+        let disk = usage.as_ref().and_then(|usage| usage.disk);
+        let disk_bytes_read = disk.map_or(0, |disk| disk.bytes_read);
+        let disk_bytes_written = disk.map_or(0, |disk| disk.bytes_written);
+        let bytes_read = disk.map(|disk| disk.bytes_read);
+        let bytes_written = disk.map(|disk| disk.bytes_written);
+        let read_rate = disk
+            .filter(|_| !disk_baseline)
+            .map(|disk| bytes_per_second(disk.bytes_read, now.saturating_sub(started_ns)));
+        let write_rate = disk
+            .filter(|_| !disk_baseline)
+            .map(|disk| bytes_per_second(disk.bytes_written, now.saturating_sub(started_ns)));
         // Only read the argument/environment block for processes that may
         // need attribution (not already in an app bundle) or may be
         // abandoned (already parented by launchd), and only for our user.
@@ -596,6 +743,12 @@ impl Monitor {
             cpu_time,
             threads,
             compressed,
+            bytes_read,
+            bytes_written,
+            read_rate,
+            write_rate,
+            disk_bytes_read,
+            disk_bytes_written,
             readable,
             ppid: info.ppid,
             started_ns,
@@ -643,6 +796,12 @@ impl Monitor {
                 cpu_time,
                 threads,
                 compressed,
+                bytes_read,
+                bytes_written,
+                read_rate,
+                write_rate,
+                disk_bytes_read,
+                disk_bytes_written,
                 readable,
                 ppid,
                 started_ns,
@@ -670,12 +829,20 @@ impl Monitor {
                             threads: 0,
                             memory: 0,
                             compressed: 0,
+                            bytes_read: 0,
+                            bytes_written: 0,
+                            read_rate: 0.0,
+                            write_rate: 0.0,
                             unreadable: 0,
                             measured: 0,
                             memory_readable: 0,
                             cpu_time_readable: 0,
                             threads_readable: 0,
                             compressed_readable: 0,
+                            bytes_read_readable: 0,
+                            bytes_written_readable: 0,
+                            read_rate_measured: 0,
+                            write_rate_measured: 0,
                             lowest_pid: 0,
                         },
                     );
@@ -704,7 +871,13 @@ impl Monitor {
                     started_ns,
                     abandoned: false,
                     compressed,
+                    bytes_read,
+                    bytes_written,
+                    read_rate,
+                    write_rate,
                     cpu_ns,
+                    disk_bytes_read,
+                    disk_bytes_written,
                     readable,
                     seen: self.generation,
                     ppid,
@@ -828,12 +1001,20 @@ impl Monitor {
             group.threads = 0;
             group.memory = 0;
             group.compressed = 0;
+            group.bytes_read = 0;
+            group.bytes_written = 0;
+            group.read_rate = 0.0;
+            group.write_rate = 0.0;
             group.unreadable = 0;
             group.measured = 0;
             group.memory_readable = 0;
             group.cpu_time_readable = 0;
             group.threads_readable = 0;
             group.compressed_readable = 0;
+            group.bytes_read_readable = 0;
+            group.bytes_written_readable = 0;
+            group.read_rate_measured = 0;
+            group.write_rate_measured = 0;
             group.lowest_pid = pid_t::MAX;
         }
         for process in self.processes.values() {
@@ -863,11 +1044,27 @@ impl Monitor {
                 group.compressed += compressed;
                 group.compressed_readable += 1;
             }
+            if let Some(bytes) = process.bytes_read {
+                group.bytes_read = group.bytes_read.saturating_add(bytes);
+                group.bytes_read_readable += 1;
+            }
+            if let Some(bytes) = process.bytes_written {
+                group.bytes_written = group.bytes_written.saturating_add(bytes);
+                group.bytes_written_readable += 1;
+            }
+            if let Some(rate) = process.read_rate {
+                group.read_rate += rate;
+                group.read_rate_measured += 1;
+            }
+            if let Some(rate) = process.write_rate {
+                group.write_rate += rate;
+                group.write_rate_measured += 1;
+            }
             group.lowest_pid = group.lowest_pid.min(process.pid);
         }
     }
 
-    fn sample_system(&mut self, baseline: bool, needs: Needs, keep_rates: bool) {
+    fn sample_system(&mut self, now: u64, baseline: bool, needs: Needs, keep_rates: bool) {
         self.summary.fresh.system_cpu = false;
         if needs.system_cpu {
             if let Some(ticks) = sys::cpu_ticks() {
@@ -914,6 +1111,49 @@ impl Monitor {
         }
         if needs.system_memory {
             self.sample_memory();
+        }
+        self.summary.fresh.system_disk = false;
+        if needs.system_disk {
+            match sys::disk_stats() {
+                Some(stats) => {
+                    self.summary.disk.bytes_read = Some(stats.bytes_read);
+                    self.summary.disk.bytes_written = Some(stats.bytes_written);
+                    let contiguous = self.disk_totals.is_some() && self.disk_sampled_last;
+                    if keep_rates && contiguous {
+                        // Keep the rates shown before the switch; the next
+                        // sample measures from these totals.
+                        self.disk_totals = Some(stats);
+                    } else if baseline || !contiguous {
+                        // Only a baseline: the rates show nothing instead of
+                        // averaging over the pause or the time another view
+                        // was shown.
+                        self.summary.disk.read_rate = None;
+                        self.summary.disk.write_rate = None;
+                        self.disk_totals = Some(stats);
+                    } else {
+                        let before = self.disk_totals.unwrap_or_default();
+                        let elapsed = now.saturating_sub(self.sampled_at);
+                        self.summary.disk.read_rate = Some(bytes_per_second(
+                            stats.bytes_read.saturating_sub(before.bytes_read),
+                            elapsed,
+                        ));
+                        self.summary.disk.write_rate = Some(bytes_per_second(
+                            stats.bytes_written.saturating_sub(before.bytes_written),
+                            elapsed,
+                        ));
+                        self.summary.fresh.system_disk = elapsed > 0;
+                        self.disk_totals = Some(stats);
+                    }
+                    self.disk_sampled_last = true;
+                }
+                None => {
+                    self.summary.disk = DiskSummary::default();
+                    self.disk_totals = None;
+                    self.disk_sampled_last = true;
+                }
+            }
+        } else {
+            self.disk_sampled_last = false;
         }
     }
 
@@ -1209,6 +1449,22 @@ impl Monitor {
                 figures.compressed += compressed;
                 figures.compressed_readable += 1;
             }
+            if let Some(bytes) = process.bytes_read {
+                figures.bytes_read = figures.bytes_read.saturating_add(bytes);
+                figures.bytes_read_readable += 1;
+            }
+            if let Some(bytes) = process.bytes_written {
+                figures.bytes_written = figures.bytes_written.saturating_add(bytes);
+                figures.bytes_written_readable += 1;
+            }
+            if let Some(rate) = process.read_rate {
+                figures.read_rate += rate;
+                figures.read_rate_measured += 1;
+            }
+            if let Some(rate) = process.write_rate {
+                figures.write_rate += rate;
+                figures.write_rate_measured += 1;
+            }
             figures.lowest_pid = figures.lowest_pid.min(pid);
         }
         figures
@@ -1287,6 +1543,10 @@ fn clear_process_figures(process: &mut TrackedProcess) {
     process.threads = None;
     process.memory = None;
     process.compressed = None;
+    process.bytes_read = None;
+    process.bytes_written = None;
+    process.read_rate = None;
+    process.write_rate = None;
 }
 
 fn update_usage(
@@ -1294,15 +1554,17 @@ fn update_usage(
     now: u64,
     sampled_at: u64,
     baseline: bool,
+    disk_baseline: bool,
     keep_rates: bool,
     needs: Needs,
 ) {
-    match sys::usage(process.pid) {
+    match sys::usage(process.pid, needs.disk) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
+            let elapsed = now.saturating_sub(since);
             let spent = usage.cpu_ns.saturating_sub(process.cpu_ns);
             process.cpu = match (needs.cpu, baseline, keep_rates) {
-                (true, false, false) => Some(rate(spent, now.saturating_sub(since))),
+                (true, false, false) => Some(rate(spent, elapsed)),
                 (true, false, true) => process.cpu,
                 _ => None,
             };
@@ -1313,6 +1575,34 @@ fn update_usage(
                 .compressed
                 .then(|| sys::compressed(process.pid))
                 .flatten();
+            match usage.disk {
+                Some(disk) => {
+                    let read = disk.bytes_read.saturating_sub(process.disk_bytes_read);
+                    let written = disk
+                        .bytes_written
+                        .saturating_sub(process.disk_bytes_written);
+                    process.read_rate = match (disk_baseline, keep_rates) {
+                        (false, false) => Some(bytes_per_second(read, elapsed)),
+                        (false, true) => process.read_rate,
+                        (true, _) => None,
+                    };
+                    process.write_rate = match (disk_baseline, keep_rates) {
+                        (false, false) => Some(bytes_per_second(written, elapsed)),
+                        (false, true) => process.write_rate,
+                        (true, _) => None,
+                    };
+                    process.bytes_read = Some(disk.bytes_read);
+                    process.bytes_written = Some(disk.bytes_written);
+                    process.disk_bytes_read = disk.bytes_read;
+                    process.disk_bytes_written = disk.bytes_written;
+                }
+                None => {
+                    process.bytes_read = None;
+                    process.bytes_written = None;
+                    process.read_rate = None;
+                    process.write_rate = None;
+                }
+            }
             process.cpu_ns = usage.cpu_ns;
         }
         None => {
@@ -1329,6 +1619,14 @@ fn rate(spent_ns: u64, elapsed_ns: u64) -> f32 {
         return 0.0;
     }
     (spent_ns as f64 / elapsed_ns as f64 * 100.0) as f32
+}
+
+/// Bytes transferred over wall time elapsed, in bytes per second.
+fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> f32 {
+    if elapsed_ns == 0 {
+        return 0.0;
+    }
+    (bytes as f64 * 1_000_000_000.0 / elapsed_ns as f64) as f32
 }
 
 fn detach(groups: &mut HashMap<GroupId, TrackedGroup>, id: GroupId, pid: pid_t) {
@@ -1348,6 +1646,10 @@ fn compare_names(a: &str, b: &str) -> Ordering {
 
 /// Unreadable figures sort below every readable one.
 fn compare_cpu(a: Option<f32>, b: Option<f32>) -> Ordering {
+    a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
+}
+
+fn compare_rate(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
 }
 
@@ -1381,6 +1683,20 @@ fn compare_groups(
         Column::CompressedMemory => a_figures
             .readable_compressed()
             .cmp(&b_figures.readable_compressed()),
+        Column::BytesWritten => a_figures
+            .readable_bytes_written()
+            .cmp(&b_figures.readable_bytes_written()),
+        Column::BytesRead => a_figures
+            .readable_bytes_read()
+            .cmp(&b_figures.readable_bytes_read()),
+        Column::WriteRate => compare_rate(
+            a_figures.readable_write_rate(),
+            b_figures.readable_write_rate(),
+        ),
+        Column::ReadRate => compare_rate(
+            a_figures.readable_read_rate(),
+            b_figures.readable_read_rate(),
+        ),
         Column::Processes => a_figures.members.cmp(&b_figures.members),
         Column::Pid => a_figures.lowest_pid.cmp(&b_figures.lowest_pid),
     };
@@ -1398,6 +1714,10 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
         Column::Threads => a.threads.cmp(&b.threads),
         Column::Memory => a.memory.cmp(&b.memory),
         Column::CompressedMemory => a.compressed.cmp(&b.compressed),
+        Column::BytesWritten => a.bytes_written.cmp(&b.bytes_written),
+        Column::BytesRead => a.bytes_read.cmp(&b.bytes_read),
+        Column::WriteRate => compare_rate(a.write_rate, b.write_rate),
+        Column::ReadRate => compare_rate(a.read_rate, b.read_rate),
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
@@ -1785,10 +2105,23 @@ mod tests {
         assert!(me.readable);
         assert_eq!(me.cpu, None, "the first read after the gap is a baseline");
         assert!(me.memory.is_some_and(|memory| memory > 0));
+        // The process may share a group with other processes (for example
+        // when launched from an app with a bundle identifier), so compare the
+        // group's count with its own unreadable members rather than assuming
+        // the group holds only this process.
+        let group = monitor.group(me.group).expect("group exists");
+        let unreadable = group
+            .members
+            .iter()
+            .filter(|&&member| {
+                monitor
+                    .process(member)
+                    .is_some_and(|process| !process.readable)
+            })
+            .count();
         assert_eq!(
-            monitor.group(me.group).unwrap().unreadable,
-            0,
-            "own process is readable"
+            group.unreadable, unreadable,
+            "own process is readable and the group counts only unreadable members"
         );
 
         // The next sample measures a real interval with a sane CPU figure.
@@ -1804,6 +2137,197 @@ mod tests {
             "CPU {cpu}% is not a sane share of {cores} cores"
         );
         assert!(me.memory.is_some_and(|memory| memory > 0));
+    }
+
+    const DISK_NEEDS: Needs = Needs {
+        disk: true,
+        system_disk: true,
+        ..Needs::NONE
+    };
+
+    #[test]
+    fn disk_view_reads_only_disk_figures() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        // A view without usage first, so the first Disk sample is a baseline
+        // for per-process rates.
+        monitor.refresh(Needs {
+            system_memory: true,
+            ..Needs::NONE
+        });
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert!(me.bytes_read.is_some());
+        assert!(me.bytes_written.is_some());
+        assert_eq!(me.read_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.write_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.cpu, None);
+        assert_eq!(me.cpu_time, None);
+        assert_eq!(me.threads, None);
+        assert_eq!(me.memory, None);
+        assert_eq!(me.compressed, None);
+        let summary = *monitor.summary();
+        assert!(summary.disk.bytes_read.is_some());
+        assert!(summary.disk.bytes_written.is_some());
+        assert_eq!(summary.disk.read_rate, None);
+        assert_eq!(summary.disk.write_rate, None);
+        assert!(!summary.fresh.system_disk);
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_bytes_written().is_some());
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next sample measures rates over the interval.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        let summary = *monitor.summary();
+        assert!(summary.disk.read_rate.is_some());
+        assert!(summary.disk.write_rate.is_some());
+        assert!(summary.fresh.system_disk);
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_write_rate().is_some());
+        assert!(group.readable_read_rate().is_some());
+
+        // Other views do not show disk figures and do not read them.
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert_eq!(me.bytes_read, None);
+        assert_eq!(me.bytes_written, None);
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+        assert!(me.memory.is_some() && me.cpu.is_some());
+        assert!(!monitor.summary().fresh.system_disk);
+    }
+
+    #[test]
+    fn switching_from_all_to_disk_takes_a_process_baseline() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(ALL_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert!(me.cpu.is_some() && me.memory.is_some());
+        assert_eq!(me.bytes_read, None);
+        assert_eq!(me.bytes_written, None);
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+
+        // All reads usage for CPU and memory, but not the disk counters;
+        // the first Disk sample over a full interval is still a baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(me.bytes_read.is_some());
+        assert!(me.bytes_written.is_some());
+        assert_eq!(me.read_rate, None, "baseline sample shows no rate");
+        assert_eq!(me.write_rate, None, "baseline sample shows no rate");
+        let group = monitor.group(me.group).expect("own group");
+        assert!(group.readable_bytes_written().is_some());
+        assert_eq!(group.readable_read_rate(), None);
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next Disk sample measures rates from the baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+
+        // Back in All the counters stop; returning to Disk is a baseline
+        // again rather than a rate spanning the time All was shown.
+        monitor.refresh(ALL_NEEDS);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert_eq!(me.read_rate, None);
+        assert_eq!(me.write_rate, None);
+    }
+
+    #[test]
+    fn disk_rates_show_nothing_after_a_pause() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(DISK_NEEDS);
+        assert_eq!(
+            monitor.process(pid).unwrap().write_rate,
+            None,
+            "launching in Disk only sets the baseline"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        assert!(monitor.summary().fresh.system_disk);
+
+        monitor.resume();
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        assert_eq!(me.read_rate, None, "no average over the pause");
+        assert_eq!(me.write_rate, None, "no average over the pause");
+        assert!(me.bytes_read.is_some() && me.bytes_written.is_some());
+        let summary = *monitor.summary();
+        assert_eq!(summary.disk.read_rate, None);
+        assert_eq!(summary.disk.write_rate, None);
+        assert!(summary.disk.bytes_read.is_some());
+        assert!(summary.disk.bytes_written.is_some());
+        assert!(!summary.fresh.system_disk);
+        let group = monitor.group(me.group).expect("own group");
+        assert_eq!(group.readable_read_rate(), None);
+        assert_eq!(group.readable_write_rate(), None);
+
+        // The next sample measures from the baseline.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("still tracked");
+        assert!(
+            me.read_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(
+            me.write_rate
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        );
+        assert!(monitor.summary().fresh.system_disk);
+    }
+
+    #[test]
+    fn process_disk_rates_follow_written_bytes() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        monitor.refresh(DISK_NEEDS);
+        monitor.refresh(DISK_NEEDS);
+        let before = monitor
+            .process(pid)
+            .and_then(|process| process.bytes_written)
+            .expect("cumulative written bytes");
+        let path = std::env::temp_dir().join(format!("monirust-test-rate-{}", pid));
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&path).expect("temp file");
+            file.write_all(&[0x5a; 1024 * 1024]).expect("write");
+            file.sync_all().expect("sync");
+        }
+        let _ = std::fs::remove_file(&path);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        monitor.refresh(DISK_NEEDS);
+        let me = monitor.process(pid).expect("own process");
+        let after = me.bytes_written.expect("cumulative written bytes");
+        assert!(after > before, "bytes written grow after a file write");
+        let rate = me.write_rate.expect("write rate after an interval");
+        assert!(rate.is_finite() && rate > 0.0, "write rate {rate}");
+        assert_eq!(bytes_per_second(5_000_000, 1_000_000_000), 5_000_000.0);
+        assert_eq!(bytes_per_second(1024, 0), 0.0);
     }
 
     #[test]
@@ -1968,12 +2492,20 @@ mod tests {
                 threads: 0,
                 memory: 0,
                 compressed: 0,
+                bytes_read: 0,
+                bytes_written: 0,
+                read_rate: 0.0,
+                write_rate: 0.0,
                 unreadable: 0,
                 measured: 0,
                 memory_readable: 0,
                 cpu_time_readable: 0,
                 threads_readable: 0,
                 compressed_readable: 0,
+                bytes_read_readable: 0,
+                bytes_written_readable: 0,
+                read_rate_measured: 0,
+                write_rate_measured: 0,
                 lowest_pid: 0,
             },
         );
@@ -2010,7 +2542,13 @@ mod tests {
                 started_ns: 0,
                 abandoned: false,
                 compressed: None,
+                bytes_read: None,
+                bytes_written: None,
+                read_rate: None,
+                write_rate: None,
                 cpu_ns: 0,
+                disk_bytes_read: 0,
+                disk_bytes_written: 0,
                 readable: memory.is_some(),
                 seen: 0,
                 ppid: 0,
@@ -2315,6 +2853,103 @@ mod tests {
                 "{column:?}: {values:?}"
             );
         }
+    }
+
+    #[test]
+    fn disk_columns_sum_visible_members_and_sort() {
+        let mut monitor = fake_monitor();
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        // Hidden Apple members of Terminal (4, 5) have huge disk figures;
+        // visible members (6, 7) add up to 300 written, 100 read, 30.0 used
+        // and 5.0 read per second. Brave Browser (9) has 500, 400, 25.0 and
+        // 6.0. If sorting or sums saw the hidden members, Terminal would sort
+        // above Brave on every column.
+        for (pid, written, read, write_rate, read_rate) in [
+            (4, 10_000, 10_000, 1_000.0, 1_000.0),
+            (5, 10_000, 10_000, 1_000.0, 1_000.0),
+            (6, 100, 40, 10.0, 2.0),
+            (7, 200, 60, 20.0, 3.0),
+            (9, 500, 400, 25.0, 6.0),
+        ] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.bytes_written = Some(written);
+            process.bytes_read = Some(read);
+            process.write_rate = Some(write_rate);
+            process.read_rate = Some(read_rate);
+        }
+        let terminal = monitor
+            .visible_group_figures(2, &Filter::default(), apple)
+            .expect("Terminal stays visible");
+        assert_eq!(terminal.readable_bytes_written(), Some(300));
+        assert_eq!(terminal.readable_bytes_read(), Some(100));
+        assert_eq!(terminal.readable_write_rate(), Some(30.0));
+        assert_eq!(terminal.readable_read_rate(), Some(5.0));
+        let brave = monitor
+            .visible_group_figures(4, &Filter::default(), apple)
+            .expect("Brave Browser stays visible");
+        assert_eq!(brave.readable_bytes_written(), Some(500));
+        assert_eq!(brave.readable_bytes_read(), Some(400));
+        assert_eq!(brave.readable_write_rate(), Some(25.0));
+        assert_eq!(brave.readable_read_rate(), Some(6.0));
+
+        for (column, expected) in [
+            (Column::BytesWritten, ["Brave Browser", "Terminal"]),
+            (Column::BytesRead, ["Brave Browser", "Terminal"]),
+            (Column::WriteRate, ["Terminal", "Brave Browser"]),
+            (Column::ReadRate, ["Brave Browser", "Terminal"]),
+        ] {
+            let mut groups = Vec::new();
+            monitor.visible_groups(
+                Sort {
+                    column,
+                    ascending: false,
+                },
+                &Filter::default(),
+                apple,
+                &mut groups,
+            );
+            let names: Vec<_> = groups
+                .iter()
+                .map(|&id| monitor.group(id).unwrap().name.as_str())
+                .collect();
+            assert_eq!(&names[..2], expected, "{column:?}");
+            let values: Vec<_> = groups
+                .iter()
+                .map(|&id| {
+                    let figures = monitor
+                        .visible_group_figures(id, &Filter::default(), apple)
+                        .unwrap();
+                    match column {
+                        Column::BytesWritten => figures.readable_bytes_written().map(|v| v as f32),
+                        Column::BytesRead => figures.readable_bytes_read().map(|v| v as f32),
+                        Column::WriteRate => figures.readable_write_rate(),
+                        Column::ReadRate => figures.readable_read_rate(),
+                        _ => unreachable!(),
+                    }
+                    .unwrap_or(-1.0)
+                })
+                .collect();
+            assert!(
+                values.windows(2).all(|pair| pair[0] >= pair[1]),
+                "{column:?}: {values:?}"
+            );
+        }
+
+        let mut members = Vec::new();
+        monitor.visible_members_with_hidden(
+            2,
+            Sort {
+                column: Column::WriteRate,
+                ascending: false,
+            },
+            &Filter::default(),
+            apple,
+            &mut members,
+        );
+        assert_eq!(members, [7, 6]);
     }
 
     #[test]

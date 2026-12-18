@@ -6,7 +6,7 @@
 //! its [`Column`]s, any new [`Panel`]s and one entry here; the existing views
 //! stay as they are.
 
-use crate::format::{MISSING, Memory};
+use crate::format::{MISSING, Memory, Rate};
 use crate::history::{GraphSpec, Ink, Mode, Reading, Scale};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
 
@@ -23,6 +23,8 @@ pub enum Panel {
     Threads,
     /// Number of processes.
     Processes,
+    /// Whole-machine data read and written, per second and since boot.
+    Disk,
 }
 
 impl Panel {
@@ -34,6 +36,7 @@ impl Panel {
             Panel::Counts => "Processes:\nApps:",
             Panel::Threads => "Threads:",
             Panel::Processes => "Processes:",
+            Panel::Disk => "Data Read/s:\nData Written/s:\nData Read:\nData Written:",
         }
     }
 
@@ -45,6 +48,7 @@ impl Panel {
             Panel::Counts => 48.0,
             Panel::Threads => 48.0,
             Panel::Processes => 48.0,
+            Panel::Disk => 76.0,
         }
     }
 
@@ -61,6 +65,10 @@ impl Panel {
             },
             Panel::Threads => Needs {
                 system_threads: true,
+                ..Needs::NONE
+            },
+            Panel::Disk => Needs {
+                system_disk: true,
                 ..Needs::NONE
             },
             Panel::Counts | Panel::Processes => Needs::NONE,
@@ -114,6 +122,25 @@ impl Panel {
             },
             Panel::Processes => {
                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{}", counts.processes));
+            }
+            Panel::Disk => {
+                let disk = summary.disk;
+                for (index, rate) in [disk.read_rate, disk.write_rate].into_iter().enumerate() {
+                    if index > 0 {
+                        out.push('\n');
+                    }
+                    match rate {
+                        Some(rate) => Rate::new(rate).write(&mut out, decimal),
+                        None => out.push_str(MISSING),
+                    }
+                }
+                for bytes in [disk.bytes_read, disk.bytes_written] {
+                    out.push('\n');
+                    match bytes {
+                        Some(bytes) => Memory::new(bytes).write(&mut out, decimal),
+                        None => out.push_str(MISSING),
+                    }
+                }
             }
         }
         out
@@ -181,6 +208,9 @@ pub enum GraphKind {
     /// under pressure (`100 - kern.memorystatus_level`), coloured by the
     /// system's pressure level.
     Memory,
+    /// Machine block-storage throughput over time: bytes read and written
+    /// per second, stacked.
+    Disk,
 }
 
 impl GraphKind {
@@ -202,6 +232,16 @@ impl GraphKind {
                 per_sample_ink: true,
                 scale: Scale::Fixed(100.0),
                 unit: crate::format::percent,
+            },
+            GraphKind::Disk => GraphSpec {
+                mode: Mode::Stacked,
+                series: 2,
+                inks: &[Ink::Blue, Ink::Orange],
+                per_sample_ink: false,
+                scale: Scale::PeakOfHistory {
+                    floor: 1024.0 * 1024.0,
+                },
+                unit: crate::format::rate,
             },
         }
     }
@@ -233,6 +273,16 @@ impl GraphKind {
                     None => Reading::no_value(ink),
                 }
             }
+            GraphKind::Disk => {
+                if fresh
+                    && let (Some(read), Some(write)) =
+                        (summary.disk.read_rate, summary.disk.write_rate)
+                {
+                    Reading::new(&[read, write], 0)
+                } else {
+                    Reading::no_value(0)
+                }
+            }
         }
     }
 
@@ -245,6 +295,10 @@ impl GraphKind {
             },
             GraphKind::Memory => Needs {
                 system_memory: true,
+                ..Needs::NONE
+            },
+            GraphKind::Disk => Needs {
+                system_disk: true,
                 ..Needs::NONE
             },
         }
@@ -314,6 +368,12 @@ impl Column {
                 compressed: true,
                 ..Needs::NONE
             },
+            Column::BytesWritten | Column::BytesRead | Column::WriteRate | Column::ReadRate => {
+                Needs {
+                    disk: true,
+                    ..Needs::NONE
+                }
+            }
         }
     }
 }
@@ -379,8 +439,31 @@ pub const MEMORY: View = View {
     graphs: &[GraphKind::Memory],
 };
 
+/// Disk-focused view with bytes read and written since start, their rates,
+/// and whole-machine block-storage figures.
+pub const DISK: View = View {
+    key: "disk",
+    title: "Disk",
+    shortcut: "4",
+    columns: &[
+        Column::Name,
+        Column::BytesWritten,
+        Column::BytesRead,
+        Column::WriteRate,
+        Column::ReadRate,
+        Column::Processes,
+        Column::Pid,
+    ],
+    default_sort: Sort {
+        column: Column::WriteRate,
+        ascending: false,
+    },
+    panels: &[Panel::Disk],
+    graphs: &[GraphKind::Disk],
+};
+
 /// Every view, in toolbar and View menu order.
-pub const VIEWS: &[View] = &[ALL, CPU, MEMORY];
+pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK];
 
 /// Index of the view with `key`, if it is one this build knows about.
 pub fn find(key: &str) -> Option<usize> {
@@ -404,14 +487,16 @@ fn write_percent(out: &mut String, value: f32, decimal: char) -> std::fmt::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::DiskSummary;
     use crate::sys::MemoryStats;
 
     #[test]
-    fn views_match_the_three_tables() {
-        assert_eq!(VIEWS.len(), 3);
+    fn views_match_the_four_tables() {
+        assert_eq!(VIEWS.len(), 4);
         assert_eq!(ALL.title, "All");
         assert_eq!(CPU.title, "CPU");
         assert_eq!(MEMORY.title, "Memory");
+        assert_eq!(DISK.title, "Disk");
         assert_eq!(
             ALL.columns,
             &[
@@ -443,12 +528,26 @@ mod tests {
                 Column::Pid,
             ]
         );
+        assert_eq!(
+            DISK.columns,
+            &[
+                Column::Name,
+                Column::BytesWritten,
+                Column::BytesRead,
+                Column::WriteRate,
+                Column::ReadRate,
+                Column::Processes,
+                Column::Pid,
+            ]
+        );
         assert_eq!(ALL.panels, &[Panel::Cpu, Panel::Memory, Panel::Counts]);
         assert_eq!(CPU.panels, &[Panel::Cpu, Panel::Threads, Panel::Processes]);
         assert_eq!(MEMORY.panels, &[Panel::Memory]);
+        assert_eq!(DISK.panels, &[Panel::Disk]);
         assert_eq!(ALL.graphs, &[GraphKind::Cpu, GraphKind::Memory]);
         assert_eq!(CPU.graphs, &[GraphKind::Cpu]);
         assert_eq!(MEMORY.graphs, &[GraphKind::Memory]);
+        assert_eq!(DISK.graphs, &[GraphKind::Disk]);
     }
 
     #[test]
@@ -465,6 +564,19 @@ mod tests {
         assert_eq!(memory.inks, &[Ink::Green, Ink::Orange, Ink::Red]);
         assert!(memory.per_sample_ink);
         assert_eq!(memory.scale, Scale::Fixed(100.0));
+
+        let disk = GraphKind::Disk.spec();
+        assert_eq!(disk.mode, Mode::Stacked);
+        assert_eq!(disk.series, 2);
+        assert_eq!(disk.inks, &[Ink::Blue, Ink::Orange]);
+        assert!(!disk.per_sample_ink);
+        assert_eq!(
+            disk.scale,
+            Scale::PeakOfHistory {
+                floor: 1024.0 * 1024.0
+            }
+        );
+        assert_eq!((disk.unit)(1024.0, '.'), "1.0 KB/s");
     }
 
     #[test]
@@ -472,6 +584,7 @@ mod tests {
         let fresh = Needs {
             system_cpu: true,
             system_memory: true,
+            system_disk: true,
             ..Needs::NONE
         };
         let summary = Summary {
@@ -488,6 +601,12 @@ mod tests {
             pressure_free_percent: Some(30.0),
             fresh,
             threads: None,
+            disk: DiskSummary {
+                bytes_read: Some(2_000),
+                bytes_written: Some(4_000),
+                read_rate: Some(100.0),
+                write_rate: Some(200.0),
+            },
         };
         let cpu = GraphKind::Cpu.reading(&summary);
         assert_eq!(&cpu.values[..2], &[25.0, 10.0]);
@@ -508,26 +627,47 @@ mod tests {
         assert!(missing.gap, "an unavailable sysctl is a gap, not zero");
         assert_eq!(missing.ink, 0);
 
+        let disk = GraphKind::Disk.reading(&summary);
+        assert_eq!(&disk.values[..2], &[100.0, 200.0]);
+        assert!(!disk.gap);
+        assert_eq!(disk.ink, 0);
+        let mut missing_disk = summary;
+        missing_disk.disk.write_rate = None;
+        assert!(GraphKind::Disk.reading(&missing_disk).gap);
+
         // A source without a fresh reading becomes a gap, never a stale or
         // zero point. The other graph in the same view still has its value.
         let stale_cpu = Summary {
             fresh: Needs {
                 system_memory: true,
+                system_disk: true,
                 ..Needs::NONE
             },
             ..summary
         };
         assert!(GraphKind::Cpu.reading(&stale_cpu).gap);
         assert!(!GraphKind::Memory.reading(&stale_cpu).gap);
+        assert!(!GraphKind::Disk.reading(&stale_cpu).gap);
         let stale_memory = Summary {
             fresh: Needs {
                 system_cpu: true,
+                system_disk: true,
                 ..Needs::NONE
             },
             ..summary
         };
         assert!(!GraphKind::Cpu.reading(&stale_memory).gap);
         assert!(GraphKind::Memory.reading(&stale_memory).gap);
+        let stale_disk = Summary {
+            fresh: Needs {
+                system_cpu: true,
+                system_memory: true,
+                ..Needs::NONE
+            },
+            ..summary
+        };
+        assert!(GraphKind::Disk.reading(&stale_disk).gap);
+        assert!(!GraphKind::Cpu.reading(&stale_disk).gap);
     }
 
     #[test]
@@ -551,6 +691,7 @@ mod tests {
             pressure_free_percent: Some(60.0),
             fresh: fresh_both,
             threads: None,
+            disk: DiskSummary::default(),
         };
         let missed_cpu = Summary {
             fresh: Needs {
@@ -598,6 +739,7 @@ mod tests {
             assert!(!view.default_sort.ascending);
         }
         assert_eq!(find("cpu"), Some(1));
+        assert_eq!(find("disk"), Some(3));
         assert_eq!(find("missing"), None);
     }
 
@@ -607,11 +749,20 @@ mod tests {
         // Exactly today's sampling: per-process CPU and memory, machine CPU
         // and memory, and nothing that needs an extra call.
         assert!(all.cpu && all.memory && all.system_cpu && all.system_memory);
-        assert!(!all.cpu_time && !all.threads && !all.compressed && !all.system_threads);
+        assert!(
+            !all.cpu_time
+                && !all.threads
+                && !all.compressed
+                && !all.system_threads
+                && !all.disk
+                && !all.system_disk
+        );
 
         let cpu = CPU.needs();
         assert!(cpu.cpu && cpu.cpu_time && cpu.threads && cpu.system_cpu && cpu.system_threads);
-        assert!(!cpu.memory && !cpu.compressed && !cpu.system_memory);
+        assert!(
+            !cpu.memory && !cpu.compressed && !cpu.system_memory && !cpu.disk && !cpu.system_disk
+        );
 
         let memory = MEMORY.needs();
         assert!(memory.memory && memory.compressed && memory.system_memory);
@@ -621,6 +772,21 @@ mod tests {
                 && !memory.threads
                 && !memory.system_cpu
                 && !memory.system_threads
+                && !memory.disk
+                && !memory.system_disk
+        );
+
+        let disk = DISK.needs();
+        assert!(disk.disk && disk.system_disk);
+        assert!(
+            !disk.cpu
+                && !disk.cpu_time
+                && !disk.threads
+                && !disk.memory
+                && !disk.compressed
+                && !disk.system_cpu
+                && !disk.system_memory
+                && !disk.system_threads
         );
     }
 
@@ -640,6 +806,12 @@ mod tests {
             pressure_free_percent: Some(50.0),
             fresh: Needs::NONE,
             threads: Some(4110),
+            disk: DiskSummary {
+                bytes_read: Some(3 * 1024 * 1024 * 1024),
+                bytes_written: Some(512 * 1024 * 1024),
+                read_rate: Some(1.2 * 1024.0 * 1024.0),
+                write_rate: Some(512.4),
+            },
         };
         let counts = Counts {
             processes: 661,
@@ -659,9 +831,34 @@ mod tests {
         assert_eq!(Panel::Counts.value(&summary, counts, '.'), "661\n24");
         assert_eq!(Panel::Threads.value(&summary, counts, '.'), "4110");
         assert_eq!(Panel::Processes.value(&summary, counts, '.'), "661");
+        assert_eq!(
+            Panel::Disk
+                .value(&summary, counts, ',')
+                .lines()
+                .collect::<Vec<_>>(),
+            ["1,2 MB/s", "512 B/s", "3,00 GB", "512,0 MB"]
+        );
         let mut missing = summary;
         missing.threads = None;
         assert_eq!(Panel::Threads.value(&missing, counts, '.'), MISSING);
+        let mut mixed = summary;
+        mixed.disk.read_rate = None;
+        mixed.disk.bytes_written = None;
+        assert_eq!(
+            Panel::Disk
+                .value(&mixed, counts, '.')
+                .lines()
+                .collect::<Vec<_>>(),
+            [MISSING, "512 B/s", "3.00 GB", MISSING]
+        );
+        missing.disk = DiskSummary::default();
+        assert_eq!(
+            Panel::Disk
+                .value(&missing, counts, '.')
+                .lines()
+                .collect::<Vec<_>>(),
+            [MISSING; 4]
+        );
     }
 
     #[test]

@@ -122,31 +122,75 @@ pub fn percent(value: f32, decimal: char) -> String {
     out
 }
 
+/// A byte rate rounded to what is displayed: whole B/s below 1 KB/s, one
+/// decimal in KB/s and MB/s below 1 GB/s, two decimals in GB/s. Unit and
+/// digits are chosen after rounding, so 1023.8 B/s reads 1.0 KB/s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rate {
+    whole: u64,
+    fraction: u64,
+    digits: usize,
+    unit: &'static str,
+}
+
+impl Rate {
+    pub fn new(value: f32) -> Self {
+        if !value.is_finite() || value <= 0.0 {
+            return Rate {
+                whole: 0,
+                fraction: 0,
+                digits: 0,
+                unit: "B/s",
+            };
+        }
+        let bytes = f64::from(value);
+        let kb_tenths = (bytes / KB * 10.0).round() as u64;
+        let mb_tenths = (bytes / MB * 10.0).round() as u64;
+        if (bytes.round() as u64) < 1024 {
+            Rate {
+                whole: bytes.round() as u64,
+                fraction: 0,
+                digits: 0,
+                unit: "B/s",
+            }
+        } else if kb_tenths < 10_240 {
+            Rate {
+                whole: kb_tenths / 10,
+                fraction: kb_tenths % 10,
+                digits: 1,
+                unit: "KB/s",
+            }
+        } else if mb_tenths < 10_240 {
+            Rate {
+                whole: mb_tenths / 10,
+                fraction: mb_tenths % 10,
+                digits: 1,
+                unit: "MB/s",
+            }
+        } else {
+            let hundredths = (bytes / GB * 100.0).round() as u64;
+            Rate {
+                whole: hundredths / 100,
+                fraction: hundredths % 100,
+                digits: 2,
+                unit: "GB/s",
+            }
+        }
+    }
+
+    /// Appends e.g. `1.2 MB/s`, with `decimal` as the decimal separator.
+    pub fn write(self, out: &mut String, decimal: char) {
+        write_fixed(out, self.whole, self.fraction, self.digits, decimal);
+        out.push(' ');
+        out.push_str(self.unit);
+    }
+}
+
 /// Formats a byte rate as the largest binary unit: `512 B/s`, `1.0 KB/s`,
 /// `1.2 MB/s`, `1.50 GB/s`, with `decimal` as the decimal separator.
 pub fn rate(value: f32, decimal: char) -> String {
-    if !value.is_finite() || value <= 0.0 {
-        return "0 B/s".to_owned();
-    }
-    let bytes = f64::from(value);
     let mut out = String::new();
-    // Each unit is chosen after rounding, so 1023.8 B/s reads 1.0 KB/s and
-    // not 1024 B/s.
-    let kb_tenths = (bytes / KB * 10.0).round() as u64;
-    let mb_tenths = (bytes / MB * 10.0).round() as u64;
-    if (bytes.round() as u64) < 1024 {
-        let _ = write!(out, "{} B/s", bytes.round() as u64);
-    } else if kb_tenths < 10_240 {
-        write_fixed(&mut out, kb_tenths / 10, kb_tenths % 10, 1, decimal);
-        out.push_str(" KB/s");
-    } else if mb_tenths < 10_240 {
-        write_fixed(&mut out, mb_tenths / 10, mb_tenths % 10, 1, decimal);
-        out.push_str(" MB/s");
-    } else {
-        let hundredths = (bytes / GB * 100.0).round() as u64;
-        write_fixed(&mut out, hundredths / 100, hundredths % 100, 2, decimal);
-        out.push_str(" GB/s");
-    }
+    Rate::new(value).write(&mut out, decimal);
     out
 }
 
@@ -228,6 +272,16 @@ mod tests {
         assert_eq!(rate(1024.0, ','), "1,0 KB/s");
         assert_eq!(rate(1.2 * 1024.0 * 1024.0, '.'), "1.2 MB/s");
         assert_eq!(rate(1.5 * 1024.0 * 1024.0 * 1024.0, '.'), "1.50 GB/s");
+    }
+
+    #[test]
+    fn rates_compare_equal_when_they_print_the_same() {
+        assert_eq!(Rate::new(1_258_291.2), Rate::new(1_258_300.0));
+        assert_ne!(Rate::new(1_258_291.2), Rate::new(1_363_148.8));
+        assert_eq!(Rate::new(-5.0), Rate::new(0.0));
+        let mut out = String::new();
+        Rate::new(1_258_291.2).write(&mut out, ',');
+        assert_eq!(out, "1,2 MB/s");
     }
 
     #[test]
