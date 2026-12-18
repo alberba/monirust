@@ -25,6 +25,8 @@ pub enum Panel {
     Processes,
     /// Whole-machine data read and written, per second and since boot.
     Disk,
+    /// Machine-wide network rates and totals.
+    Network,
 }
 
 impl Panel {
@@ -37,6 +39,7 @@ impl Panel {
             Panel::Threads => "Threads:",
             Panel::Processes => "Processes:",
             Panel::Disk => "Data Read/s:\nData Written/s:\nData Read:\nData Written:",
+            Panel::Network => "Sent/s:\nReceived/s:\nData Sent:\nData Received:",
         }
     }
 
@@ -49,6 +52,7 @@ impl Panel {
             Panel::Threads => 48.0,
             Panel::Processes => 48.0,
             Panel::Disk => 76.0,
+            Panel::Network => 88.0,
         }
     }
 
@@ -69,6 +73,10 @@ impl Panel {
             },
             Panel::Disk => Needs {
                 system_disk: true,
+                ..Needs::NONE
+            },
+            Panel::Network => Needs {
+                system_network: true,
                 ..Needs::NONE
             },
             Panel::Counts | Panel::Processes => Needs::NONE,
@@ -142,6 +150,25 @@ impl Panel {
                     }
                 }
             }
+            Panel::Network => {
+                let network = summary.network;
+                for (index, rate) in [network.sent_rate, network.received_rate]
+                    .into_iter()
+                    .enumerate()
+                {
+                    if index > 0 {
+                        out.push('\n');
+                    }
+                    match rate {
+                        Some(rate) => Rate::new(rate).write(&mut out, decimal),
+                        None => out.push_str(MISSING),
+                    }
+                }
+                for bytes in [network.sent, network.received] {
+                    out.push('\n');
+                    Memory::new(bytes).write(&mut out, decimal);
+                }
+            }
         }
         out
     }
@@ -211,6 +238,9 @@ pub enum GraphKind {
     /// Machine block-storage throughput over time: bytes read and written
     /// per second, stacked.
     Disk,
+    /// Network rates over time: bytes sent and received per second on the
+    /// machine's non-loopback interfaces.
+    Network,
 }
 
 impl GraphKind {
@@ -241,6 +271,14 @@ impl GraphKind {
                 scale: Scale::PeakOfHistory {
                     floor: 1024.0 * 1024.0,
                 },
+                unit: crate::format::rate,
+            },
+            GraphKind::Network => GraphSpec {
+                mode: Mode::Overlaid,
+                series: 2,
+                inks: &[Ink::Orange, Ink::Blue],
+                per_sample_ink: false,
+                scale: Scale::PeakOfHistory { floor: 1024.0 },
                 unit: crate::format::rate,
             },
         }
@@ -283,6 +321,15 @@ impl GraphKind {
                     Reading::no_value(0)
                 }
             }
+            GraphKind::Network => {
+                if !fresh {
+                    return Reading::no_value(0);
+                }
+                match (summary.network.sent_rate, summary.network.received_rate) {
+                    (Some(sent), Some(received)) => Reading::new(&[sent, received], 0),
+                    _ => Reading::no_value(0),
+                }
+            }
         }
     }
 
@@ -299,6 +346,10 @@ impl GraphKind {
             },
             GraphKind::Disk => Needs {
                 system_disk: true,
+                ..Needs::NONE
+            },
+            GraphKind::Network => Needs {
+                system_network: true,
                 ..Needs::NONE
             },
         }
@@ -371,6 +422,12 @@ impl Column {
             Column::BytesWritten | Column::BytesRead | Column::WriteRate | Column::ReadRate => {
                 Needs {
                     disk: true,
+                    ..Needs::NONE
+                }
+            }
+            Column::SentBytes | Column::ReceivedBytes | Column::SentRate | Column::ReceivedRate => {
+                Needs {
+                    network: true,
                     ..Needs::NONE
                 }
             }
@@ -462,8 +519,30 @@ pub const DISK: View = View {
     graphs: &[GraphKind::Disk],
 };
 
+/// Network-focused view with per-process and machine network traffic.
+pub const NETWORK: View = View {
+    key: "network",
+    title: "Network",
+    shortcut: "5",
+    columns: &[
+        Column::Name,
+        Column::SentBytes,
+        Column::ReceivedBytes,
+        Column::SentRate,
+        Column::ReceivedRate,
+        Column::Processes,
+        Column::Pid,
+    ],
+    default_sort: Sort {
+        column: Column::ReceivedBytes,
+        ascending: false,
+    },
+    panels: &[Panel::Network],
+    graphs: &[GraphKind::Network],
+};
+
 /// Every view, in toolbar and View menu order.
-pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK];
+pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK, NETWORK];
 
 /// Index of the view with `key`, if it is one this build knows about.
 pub fn find(key: &str) -> Option<usize> {
@@ -487,16 +566,18 @@ fn write_percent(out: &mut String, value: f32, decimal: char) -> std::fmt::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::DiskSummary;
+    use crate::monitor::{DiskSummary, NetworkSummary};
     use crate::sys::MemoryStats;
 
     #[test]
-    fn views_match_the_four_tables() {
-        assert_eq!(VIEWS.len(), 4);
+    fn views_match_the_five_tables() {
+        assert_eq!(VIEWS.len(), 5);
         assert_eq!(ALL.title, "All");
         assert_eq!(CPU.title, "CPU");
         assert_eq!(MEMORY.title, "Memory");
         assert_eq!(DISK.title, "Disk");
+        assert_eq!(NETWORK.title, "Network");
+        assert_eq!(NETWORK.shortcut, "5");
         assert_eq!(
             ALL.columns,
             &[
@@ -540,14 +621,35 @@ mod tests {
                 Column::Pid,
             ]
         );
+        assert_eq!(
+            NETWORK.columns,
+            &[
+                Column::Name,
+                Column::SentBytes,
+                Column::ReceivedBytes,
+                Column::SentRate,
+                Column::ReceivedRate,
+                Column::Processes,
+                Column::Pid,
+            ]
+        );
+        assert_eq!(
+            NETWORK.default_sort,
+            Sort {
+                column: Column::ReceivedBytes,
+                ascending: false,
+            }
+        );
         assert_eq!(ALL.panels, &[Panel::Cpu, Panel::Memory, Panel::Counts]);
         assert_eq!(CPU.panels, &[Panel::Cpu, Panel::Threads, Panel::Processes]);
         assert_eq!(MEMORY.panels, &[Panel::Memory]);
         assert_eq!(DISK.panels, &[Panel::Disk]);
+        assert_eq!(NETWORK.panels, &[Panel::Network]);
         assert_eq!(ALL.graphs, &[GraphKind::Cpu, GraphKind::Memory]);
         assert_eq!(CPU.graphs, &[GraphKind::Cpu]);
         assert_eq!(MEMORY.graphs, &[GraphKind::Memory]);
         assert_eq!(DISK.graphs, &[GraphKind::Disk]);
+        assert_eq!(NETWORK.graphs, &[GraphKind::Network]);
     }
 
     #[test]
@@ -577,6 +679,14 @@ mod tests {
             }
         );
         assert_eq!((disk.unit)(1024.0, '.'), "1.0 KB/s");
+
+        let network = GraphKind::Network.spec();
+        assert_eq!(network.mode, Mode::Overlaid);
+        assert_eq!(network.series, 2);
+        assert_eq!(network.inks, &[Ink::Orange, Ink::Blue]);
+        assert!(!network.per_sample_ink);
+        assert_eq!(network.scale, Scale::PeakOfHistory { floor: 1024.0 });
+        assert_eq!((network.unit)(1.2 * 1024.0 * 1024.0, '.'), "1.2 MB/s");
     }
 
     #[test]
@@ -585,6 +695,7 @@ mod tests {
             system_cpu: true,
             system_memory: true,
             system_disk: true,
+            system_network: true,
             ..Needs::NONE
         };
         let summary = Summary {
@@ -606,6 +717,12 @@ mod tests {
                 bytes_written: Some(4_000),
                 read_rate: Some(100.0),
                 write_rate: Some(200.0),
+            },
+            network: NetworkSummary {
+                sent: 5_000,
+                received: 7_000,
+                sent_rate: Some(128_000.0),
+                received_rate: None,
             },
         };
         let cpu = GraphKind::Cpu.reading(&summary);
@@ -668,6 +785,22 @@ mod tests {
         };
         assert!(GraphKind::Disk.reading(&stale_disk).gap);
         assert!(!GraphKind::Cpu.reading(&stale_disk).gap);
+
+        // Network: both rates must be present and fresh; otherwise a gap.
+        let mut online = summary;
+        online.network.received_rate = Some(64_000.0);
+        let network = GraphKind::Network.reading(&online);
+        assert_eq!(&network.values[..2], &[128_000.0, 64_000.0]);
+        assert!(!network.gap);
+        let mut stale_network = online;
+        stale_network.fresh = Needs {
+            system_network: false,
+            ..Needs::NONE
+        };
+        assert!(GraphKind::Network.reading(&stale_network).gap);
+        let mut missing_rate = online;
+        missing_rate.network.received_rate = None;
+        assert!(GraphKind::Network.reading(&missing_rate).gap);
     }
 
     #[test]
@@ -692,6 +825,7 @@ mod tests {
             fresh: fresh_both,
             threads: None,
             disk: DiskSummary::default(),
+            network: NetworkSummary::default(),
         };
         let missed_cpu = Summary {
             fresh: Needs {
@@ -740,6 +874,7 @@ mod tests {
         }
         assert_eq!(find("cpu"), Some(1));
         assert_eq!(find("disk"), Some(3));
+        assert_eq!(find("network"), Some(4));
         assert_eq!(find("missing"), None);
     }
 
@@ -756,12 +891,20 @@ mod tests {
                 && !all.system_threads
                 && !all.disk
                 && !all.system_disk
+                && !all.network
+                && !all.system_network
         );
 
         let cpu = CPU.needs();
         assert!(cpu.cpu && cpu.cpu_time && cpu.threads && cpu.system_cpu && cpu.system_threads);
         assert!(
-            !cpu.memory && !cpu.compressed && !cpu.system_memory && !cpu.disk && !cpu.system_disk
+            !cpu.memory
+                && !cpu.compressed
+                && !cpu.system_memory
+                && !cpu.disk
+                && !cpu.system_disk
+                && !cpu.network
+                && !cpu.system_network
         );
 
         let memory = MEMORY.needs();
@@ -774,6 +917,8 @@ mod tests {
                 && !memory.system_threads
                 && !memory.disk
                 && !memory.system_disk
+                && !memory.network
+                && !memory.system_network
         );
 
         let disk = DISK.needs();
@@ -787,6 +932,23 @@ mod tests {
                 && !disk.system_cpu
                 && !disk.system_memory
                 && !disk.system_threads
+                && !disk.network
+                && !disk.system_network
+        );
+
+        let network = NETWORK.needs();
+        assert!(network.network && network.system_network);
+        assert!(
+            !network.cpu
+                && !network.cpu_time
+                && !network.threads
+                && !network.memory
+                && !network.compressed
+                && !network.system_cpu
+                && !network.system_memory
+                && !network.system_threads
+                && !network.disk
+                && !network.system_disk
         );
     }
 
@@ -811,6 +973,12 @@ mod tests {
                 bytes_written: Some(512 * 1024 * 1024),
                 read_rate: Some(1.2 * 1024.0 * 1024.0),
                 write_rate: Some(512.4),
+            },
+            network: NetworkSummary {
+                sent: 1_500,
+                received: 2_500,
+                sent_rate: Some(1024.0),
+                received_rate: Some(1.2 * 1024.0 * 1024.0),
             },
         };
         let counts = Counts {
@@ -838,6 +1006,10 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["1,2 MB/s", "512 B/s", "3,00 GB", "512,0 MB"]
         );
+        assert_eq!(
+            Panel::Network.value(&summary, counts, ','),
+            "1,0 KB/s\n1,2 MB/s\n1 KB\n2 KB"
+        );
         let mut missing = summary;
         missing.threads = None;
         assert_eq!(Panel::Threads.value(&missing, counts, '.'), MISSING);
@@ -858,6 +1030,12 @@ mod tests {
                 .lines()
                 .collect::<Vec<_>>(),
             [MISSING; 4]
+        );
+        missing.network.sent_rate = None;
+        missing.network.received_rate = None;
+        assert_eq!(
+            Panel::Network.value(&missing, counts, '.'),
+            "—\n—\n1 KB\n2 KB"
         );
     }
 

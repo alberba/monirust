@@ -12,7 +12,7 @@
 ### Your Mac runs 600 processes. You only care about 30 apps.
 
 **monirust** is the activity monitor that adds it all up:<br>
-one row per app, with the CPU, memory and disk of every helper it spawns.
+one row per app, with the CPU, memory, disk and network of every helper it spawns.
 
 [**Get it**](#install) · [How it groups](#how-processes-are-grouped) · [Why it is light](#light-by-design)
 
@@ -66,23 +66,27 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   Time, Threads and the machine's thread count; Memory adds Compressed Memory
   and the machine's memory figures; Disk adds Bytes Written and Bytes Read per
   process (since it started), Write/s and Read/s over the last interval, and
-  the machine's disk throughput and totals. The whole machine stays below the
-  table.
+  the machine's disk throughput and totals; Network adds bytes sent and
+  received and their rates per second, per process and app. The whole machine
+  stays below the table.
 - **The whole machine at a glance.** Each view has its own bottom panel: CPU
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
-  Memory; data read and written per second and since boot in Disk. Beside the
-  figures, a history graph scrolls one point per sample: CPU load with system
-  and user stacked, memory pressure (the share the system reports as under
-  pressure) coloured green, orange or red by the system's pressure level, and
-  disk throughput with reads and writes stacked.
+  Memory; data read and written per second and since boot in Disk;
+  whole-machine network rates and totals in Network. Beside the figures, a
+  history graph scrolls one point per sample: CPU load with system and user
+  stacked, memory pressure (the share the system reports as under pressure)
+  coloured green, orange or red by the system's pressure level, disk
+  throughput with reads and writes stacked, and network rates with bytes sent
+  and received overlaid.
 
 ## Views
 
-The toolbar's All / CPU / Memory / Disk selector (also View › All / CPU /
-Memory / Disk, ⌘1, ⌘2, ⌘3, ⌘4) shows the same processes in four ways. It sits
-centred in the toolbar as in Activity Monitor, collapsing to a compact menu or
-moving into the toolbar's overflow menu when the window is too narrow:
+The toolbar's All / CPU / Memory / Disk / Network selector (also View › All /
+CPU / Memory / Disk / Network, ⌘1, ⌘2, ⌘3, ⌘4, ⌘5) shows the same processes
+in five ways. It sits centred in the toolbar as in Activity Monitor,
+collapsing to a compact menu or moving into the toolbar's overflow menu when
+the window is too narrow:
 
 | View | Columns | Bottom panel |
 | --- | --- | --- |
@@ -90,6 +94,7 @@ moving into the toolbar's overflow menu when the window is too narrow:
 | **CPU** | Name, % CPU, CPU Time, Threads, Processes, PID | System, User, Idle; Threads; Processes; CPU load graph |
 | **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure graph |
 | **Disk** | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | Data Read/s, Data Written/s, Data Read, Data Written; disk throughput graph |
+| **Network** | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | Sent/s, Received/s, Data Sent, Data Received; network rate graph |
 
 Group rows still sum their processes. Each view remembers its own sort, column
 widths and order, and the selected view is remembered between launches.
@@ -97,6 +102,8 @@ Switching views keeps the selection, expanded groups, scroll position and
 search. The All view is today's window, and reads no figures a view does not
 show. Swap is a whole-machine figure; Compressed Memory is per process for
 your own processes and shows "—" for processes macOS does not disclose it for.
+Network figures are read only while the Network view is shown and the window
+is visible.
 
 Disk figures are read only while the Disk view is shown. Bytes Written and
 Bytes Read per process come from the same `proc_pid_rusage` call as CPU and
@@ -119,13 +126,14 @@ cliff at the first sample: the part before the first sample is flat at 0 from
 the left edge and rises to the first value with the normal slope, a gap in the
 history is bridged by linear interpolation, and a gap at the newest end holds
 the last value. All shows both graphs when there is room, or only the CPU
-graph when the window is too narrow for both; CPU, Memory and Disk each show
-their own graph. CPU and memory pressure have fixed scales; the disk graph
-scales to the peak of its visible history with a 1 MB/s floor so idle activity
-does not fill the height, and labels that top at the top-left in small text
-(for example `1.2 MB/s`). No graph is drawn while the window is hidden,
-minimised or covered. Their area stays outlined even with no samples or
-near-zero load.
+graph when the window is too narrow for both; CPU, Memory, Disk and Network
+each show their own graph. CPU and memory pressure have fixed scales; the disk
+graph scales to the peak of its visible history with a 1 MB/s floor, and the
+network graph with a 1 KB/s floor; both label the top at the top-left in small
+text (for example `1.2 MB/s`). Network rates show "—" and a graph gap on the
+first sample after the window was hidden, a view switch or a new process
+instead of a spike. No graph is drawn while the window is hidden, minimised or
+covered. Their area stays outlined even with no samples or near-zero load.
 
 ## Light by design
 
@@ -133,12 +141,14 @@ A monitor should not show up in its own list.
 
 | | monirust | Activity Monitor |
 | --- | --- | --- |
-| Memory | **45–47 MB** | 164 MB |
-| CPU, window visible | **0.7 %** of one core (release build, All view at 760 pt; 0.0–3.6 % per second) | 2.6 % (in the background) |
+| Memory, All view | **45–49 MB** | 164 MB |
+| Memory, Network view | **51–58 MB** | — |
+| CPU, All view visible | **0.9 %** of one core (release build, 760 pt; median 0.5 %, 0.0–5.3 % per second) | 2.6 % (in the background) |
+| CPU, Network view visible | **0.8 %** of one core (release build, 900 pt, default sort; median 0.5 %, 0.0–4.5 % per second) | — |
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
-<sub>Measured once on an Apple Silicon Mac running a release build with about 600 processes. Your
-numbers will differ.</sub>
+<sub>Measured once on an Apple Silicon Mac running a release build with about 680 processes while
+other builds ran on the shared Mac. Your numbers will differ.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
   web view, no GUI toolkit, no threads of its own.
@@ -243,7 +253,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 
 | Action | How |
 | --- | --- |
-| Switch views | The centred All / CPU / Memory / Disk selector in the toolbar, or View › All / CPU / Memory / Disk (⌘1, ⌘2, ⌘3, ⌘4) |
+| Switch views | The centred All / CPU / Memory / Disk / Network selector in the toolbar, or View › All / CPU / Memory / Disk / Network (⌘1, ⌘2, ⌘3, ⌘4, ⌘5) |
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
@@ -455,13 +465,32 @@ carry. Rule 6 is where an unknown process stands out on its own row.
 
 ## Known limitations
 
-- **System processes show no figures.** monirust runs without root, and macOS
-  only exposes per-process CPU, CPU Time, Threads, memory, Compressed Memory
-  and disk bytes read and written for your own processes. Processes owned by
-  root or other users are still listed and grouped, with "—" in the usage
-  columns; a group that mixes both shows the sum of the readable ones. If IOKit
-  exposes no block-storage statistics, the Disk view's machine figures show
-  "—".
+- **System processes show no usage figures.** monirust runs without root, and
+  macOS only exposes per-process CPU, CPU Time, Threads, memory, Compressed
+  Memory and disk bytes read and written for your own processes. Processes
+  owned by root or other users are still listed and grouped, with "—" in the
+  usage columns; a group that mixes both shows the sum of the readable ones.
+  If IOKit exposes no block-storage statistics, the Disk view's machine figures
+  show "—".
+- **Per-process network figures come from a private macOS framework.** macOS
+  has no public per-process network counter; the Network view reads one through
+  Apple's private `NetworkStatistics.framework` (the one Activity Monitor and
+  `nettop` use), loaded at runtime and never called unless every symbol it
+  needs is present. If the framework or a symbol is missing, per-process
+  network columns show "—" and the machine totals remain. Without root the
+  framework reports only your own processes' sockets, so processes owned by
+  other users (including many in the **macOS** group) show "—" in the
+  per-process Network columns and count as unreadable in their group's tooltip,
+  like the other usage columns; a process of yours with no connections shows
+  0. The Network view makes no network connection itself, and its counters are
+  read only while it is shown and the window is visible.
+- **Network totals have limits.** Whole-machine Data Sent and Data Received
+  are the 64-bit interface counters since boot from the public
+  `net.link.generic` MIB, excluding loopback, as Activity Monitor reports them.
+  Per-process Sent/Received Bytes count TCP and UDP connections seen since the
+  Network view started; they reset when the view is left or the window is
+  hidden. The first sample after showing the view or a new process shows totals
+  and "—" for rates until the next sample.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.

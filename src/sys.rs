@@ -50,6 +50,44 @@ struct Timebase {
 /// `PROC_PIDUNIQIDENTIFIERINFO`, from xnu's private `proc_info_private.h`.
 const PROC_PIDUNIQIDENTIFIERINFO: c_int = 17;
 
+/// `struct if_data64` from `<net/if_var.h>` (4-byte packed), through the byte
+/// counters; the rest only pads to the size the kernel writes.
+#[repr(C, packed(4))]
+struct IfData64 {
+    _head: [u8; 8],
+    _mtu: u32,
+    _metric: u32,
+    _baudrate: u64,
+    _ipackets: u64,
+    _ierrors: u64,
+    _opackets: u64,
+    _oerrors: u64,
+    _collisions: u64,
+    ifi_ibytes: u64,
+    ifi_obytes: u64,
+    _imcasts: u64,
+    _omcasts: u64,
+    _iqdrops: u64,
+    _noproto: u64,
+    _recvtiming: u32,
+    _xmittiming: u32,
+    _lastchange: [u8; 8],
+}
+
+/// `struct ifmibdata` from `<net/if_mib.h>`: the generic interface data
+/// returned by `net.link.generic` with 64-bit `if_data64` counters.
+#[repr(C)]
+struct IfMibData {
+    _name: [u8; 16],
+    _pcount: u32,
+    flags: u32,
+    _snd_len: u32,
+    _snd_maxlen: u32,
+    _snd_drops: u32,
+    _filler: [u32; 4],
+    data: IfData64,
+}
+
 /// `struct proc_uniqidentifierinfo` from the same header.
 #[repr(C)]
 struct UniqIdentifierInfo {
@@ -232,7 +270,7 @@ pub struct ShortInfo {
 
 /// Tells one process apart from any other, for every process, whoever owns
 /// it. Cheap enough to read on every sample.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Identity {
     /// Unique for the whole boot session, so a reused pid gets a new one.
     pub unique_id: u64,
@@ -981,6 +1019,83 @@ pub fn cpu_ticks() -> Option<CpuTicks> {
     })
 }
 
+/// Cumulative bytes sent and received on the machine's interfaces, excluding
+/// loopback, since boot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkTotals {
+    pub sent: u64,
+    pub received: u64,
+}
+
+const NETLINK_GENERIC: c_int = 0;
+const IFMIB_IFALLDATA: c_int = 3;
+const IFDATA_GENERAL: c_int = 1;
+
+/// Sums the 64-bit byte counters of every non-loopback interface from the
+/// public `net.link.generic` MIB (`ifmibdata`). The 32-bit `if_data` that
+/// `getifaddrs` exposes wraps every 4 GB; this is the same source netstat and
+/// Activity Monitor read.
+pub fn network_totals() -> Option<NetworkTotals> {
+    let mut mib = [
+        libc::CTL_NET,
+        libc::PF_LINK,
+        NETLINK_GENERIC,
+        IFMIB_IFALLDATA,
+        0,
+        IFDATA_GENERAL,
+    ];
+    for _ in 0..3 {
+        let mut len = 0usize;
+        // SAFETY: a null buffer asks only for the size of the interface table.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                std::ptr::null_mut(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status != 0 || len == 0 {
+            return None;
+        }
+        // Headroom for interfaces added between the two calls.
+        let mut buf = vec![0u8; len + 180 * 4];
+        let mut written = buf.len();
+        // SAFETY: `buf` owns `written` writable bytes and `mib` is six ints.
+        let status = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as u32,
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut written,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 {
+            buf.truncate(written.min(buf.len()));
+            return Some(parse_ifmibdata(&buf));
+        }
+    }
+    None
+}
+
+fn parse_ifmibdata(buf: &[u8]) -> NetworkTotals {
+    let mut totals = NetworkTotals::default();
+    for chunk in buf.as_chunks::<{ size_of::<IfMibData>() }>().0 {
+        // SAFETY: each chunk is a whole `struct ifmibdata` written by the
+        // kernel.
+        let row = unsafe { std::ptr::read_unaligned(chunk.as_ptr().cast::<IfMibData>()) };
+        if row.flags & libc::IFF_LOOPBACK as u32 == 0 {
+            totals.received = totals.received.saturating_add(row.data.ifi_ibytes);
+            totals.sent = totals.sent.saturating_add(row.data.ifi_obytes);
+        }
+    }
+    totals
+}
+
 /// Machine-wide memory figures in bytes, computed the way Activity Monitor
 /// does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1314,6 +1429,48 @@ mod tests {
     }
 
     #[test]
+    fn ifmib_records_match_the_kernel_abi() {
+        assert_eq!(size_of::<IfData64>(), 128);
+        assert_eq!(size_of::<IfMibData>(), 180);
+        assert_eq!(std::mem::offset_of!(IfMibData, flags), 20);
+        assert_eq!(std::mem::offset_of!(IfMibData, data), 52);
+        assert_eq!(std::mem::offset_of!(IfData64, ifi_ibytes), 64);
+        assert_eq!(std::mem::offset_of!(IfData64, ifi_obytes), 72);
+    }
+
+    fn ifmib(flags: u32, ibytes: u64, obytes: u64) -> Vec<u8> {
+        let mut buf = vec![0u8; size_of::<IfMibData>()];
+        buf[20..24].copy_from_slice(&flags.to_ne_bytes());
+        buf[116..124].copy_from_slice(&ibytes.to_ne_bytes());
+        buf[124..132].copy_from_slice(&obytes.to_ne_bytes());
+        buf
+    }
+
+    #[test]
+    fn parses_ifmib_and_excludes_loopback() {
+        let mut buf = Vec::new();
+        buf.extend(ifmib(0, 6_000_000_000, 800_000_000));
+        buf.extend(ifmib(libc::IFF_LOOPBACK as u32, 9_000_000, 8_000_000));
+        buf.extend(ifmib(libc::IFF_UP as u32, 250, 50));
+        assert_eq!(
+            parse_ifmibdata(&buf),
+            NetworkTotals {
+                sent: 800_000_050,
+                received: 6_000_000_250,
+            }
+        );
+        // Trailing partial records and empty buffers are ignored.
+        assert_eq!(
+            parse_ifmibdata(&buf[..buf.len() - 1]),
+            NetworkTotals {
+                sent: 800_000_000,
+                received: 6_000_000_000,
+            }
+        );
+        assert_eq!(parse_ifmibdata(&[]), NetworkTotals::default());
+    }
+
+    #[test]
     fn reads_wall_clock_start_time() {
         let pid = std::process::id() as pid_t;
         let now = now_unix_ns().expect("wall clock");
@@ -1338,6 +1495,15 @@ mod tests {
             MemoryPressure::Normal | MemoryPressure::Warning | MemoryPressure::Critical
         ));
         assert!(memory_pressure_free_percent().is_some_and(|free| (0.0..=100.0).contains(&free)));
+    }
+
+    #[test]
+    fn reads_machine_network_totals() {
+        let totals = network_totals().expect("interface counters");
+        assert!(totals.received > 0 || totals.sent > 0);
+        let later = network_totals().expect("interface counters");
+        assert!(later.received >= totals.received);
+        assert!(later.sent >= totals.sent);
     }
 
     #[test]

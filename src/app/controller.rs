@@ -80,6 +80,10 @@ struct Shown {
     bytes_read: Option<Memory>,
     write_rate: Option<Rate>,
     read_rate: Option<Rate>,
+    sent_bytes: Option<Memory>,
+    received_bytes: Option<Memory>,
+    sent_rate: Option<Rate>,
+    received_rate: Option<Rate>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -218,6 +222,10 @@ impl State {
                         bytes_read: figures.readable_bytes_read().map(Memory::new),
                         write_rate: figures.readable_write_rate().map(Rate::new),
                         read_rate: figures.readable_read_rate().map(Rate::new),
+                        sent_bytes: figures.readable_network_sent().map(Memory::new),
+                        received_bytes: figures.readable_network_received().map(Memory::new),
+                        sent_rate: figures.readable_network_sent_rate().map(Rate::new),
+                        received_rate: figures.readable_network_received_rate().map(Rate::new),
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -237,6 +245,10 @@ impl State {
                     bytes_read: process.bytes_read.map(Memory::new),
                     write_rate: process.write_rate.map(Rate::new),
                     read_rate: process.read_rate.map(Rate::new),
+                    sent_bytes: process.network_sent.map(Memory::new),
+                    received_bytes: process.network_received.map(Memory::new),
+                    sent_rate: process.network_sent_rate.map(Rate::new),
+                    received_rate: process.network_received_rate.map(Rate::new),
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -330,6 +342,34 @@ impl State {
                 }
             },
             Col::ReadRate => match shown.read_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::SentBytes => match shown.sent_bytes {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReceivedBytes => match shown.received_bytes {
+                Some(bytes) => bytes.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::SentRate => match shown.sent_rate {
+                Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::ReceivedRate => match shown.received_rate {
                 Some(rate) => rate.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
@@ -635,10 +675,11 @@ define_class!(
             }
             let ui = window::build(self, view, sort, mtm);
             let _ = self.ivars().ui.set(ui);
-            // Fill the table before the window first appears.
-            self.refresh();
+            // Show the window before the first refresh, so any source that
+            // exists only while the window is visible sees it as visible.
             let ui = self.ui();
             ui.window.makeKeyAndOrderFront(None);
+            self.refresh();
             self.start_timer();
             if views::VIEWS[index].needs().system_disk {
                 // The first machine disk sample only sets the baseline; take
@@ -662,6 +703,7 @@ define_class!(
 
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
+            self.ivars().state.borrow_mut().monitor.stop_network();
             self.persist_columns();
         }
 
@@ -1472,6 +1514,7 @@ impl Controller {
 
     fn pause_sampling(&self) {
         self.stop_timer();
+        self.ivars().state.borrow_mut().monitor.stop_network();
     }
 
     /// Starts sampling again after the window becomes visible (from being
@@ -1832,6 +1875,9 @@ impl Controller {
             state.sort = sort;
             state.shown.clear();
             state.reset_summary();
+            if !new_needs.network {
+                state.monitor.stop_network();
+            }
             if !sampling && state.pending_outline.is_none() {
                 state.pending_outline = Some(saved.clone());
             }
@@ -1846,9 +1892,10 @@ impl Controller {
         self.restore_outline(saved);
         if (!old_needs.system_cpu && new_needs.system_cpu)
             || (!old_needs.system_disk && new_needs.system_disk)
+            || (!old_needs.network && new_needs.network)
         {
-            // The first machine CPU or disk sample after another view is
-            // only a baseline; take a fresh interval shortly after.
+            // The first machine CPU, disk or network sample after another
+            // view is only a baseline; take a fresh interval shortly after.
             self.refresh_after(RESUME_DELAY);
         }
     }
@@ -2165,18 +2212,25 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
         if let Some(image) = unsafe { cell.imageView() } {
             image.setImage(state.icon(row).as_deref());
         }
+        let network = state.view().needs().network;
         let tip = match row {
-            Row::Group(id) => state
-                .monitor
-                .visible_group_figures(id, &state.filter, state.hidden)
-                .and_then(|figures| {
-                    (figures.unreadable > 0).then(|| {
-                        format!(
-                            "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                            figures.unreadable, figures.members
-                        )
-                    })
-                }),
+            Row::Group(id) => {
+                if network && !state.monitor.network_available() {
+                    Some("Per-process network figures are unavailable right now.".to_owned())
+                } else {
+                    state
+                        .monitor
+                        .visible_group_figures(id, &state.filter, state.hidden)
+                        .and_then(|figures| {
+                            (figures.unreadable > 0).then(|| {
+                                format!(
+                                    "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                                    figures.unreadable, figures.members
+                                )
+                            })
+                        })
+                }
+            }
             Row::Process(pid) => state.monitor.process(pid).and_then(|process| {
                 process
                     .abandoned_reason(sys::now_ns())
