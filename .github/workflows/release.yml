@@ -73,7 +73,7 @@ jobs:
         with:
           repository: alberba/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: cask
       - name: Push the updated cask
