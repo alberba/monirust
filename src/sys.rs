@@ -1431,6 +1431,121 @@ fn cf_i64(value: CFTypeRef) -> Option<i64> {
     (read != 0).then_some(number)
 }
 
+/// The Mac's internal battery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Battery {
+    /// Charge as a percentage of its current full capacity.
+    pub charge_percent: u8,
+    pub state: BatteryState,
+}
+
+/// What the battery is doing. The times are macOS's estimates in minutes,
+/// `None` while it is still calculating them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatteryState {
+    /// Running the Mac.
+    Discharging {
+        minutes_left: Option<u32>,
+    },
+    Charging {
+        minutes_to_full: Option<u32>,
+    },
+    /// Connected to power without charging, for example to hold it at 80 %.
+    NotCharging,
+    /// Connected to power and full.
+    Charged,
+}
+
+impl BatteryState {
+    fn new(
+        on_battery: bool,
+        charging: bool,
+        charged: bool,
+        to_empty: Option<i64>,
+        to_full: Option<i64>,
+    ) -> Self {
+        // macOS reports -1 while it is still calculating.
+        let minutes = |value: Option<i64>| value.and_then(|minutes| u32::try_from(minutes).ok());
+        if charging {
+            BatteryState::Charging {
+                minutes_to_full: minutes(to_full),
+            }
+        } else if on_battery {
+            BatteryState::Discharging {
+                minutes_left: minutes(to_empty),
+            }
+        } else if charged {
+            BatteryState::Charged
+        } else {
+            BatteryState::NotCharging
+        }
+    }
+}
+
+/// The internal battery, from the public IOPowerSources API. `None` on a Mac
+/// without one; an external UPS does not count.
+pub fn battery() -> Option<Battery> {
+    // SAFETY: the call takes no arguments and returns a +1 object or null.
+    let info = Owned(unsafe { IOPSCopyPowerSourcesInfo() });
+    if info.0.is_null() {
+        return None;
+    }
+    // SAFETY: `info` is the live snapshot; the result is a +1 array or null.
+    let sources = Owned(unsafe { IOPSCopyPowerSourcesList(info.0) });
+    if sources.0.is_null() {
+        return None;
+    }
+    // SAFETY: `sources` is a CFArray and the indices are within its count.
+    (0..unsafe { CFArrayGetCount(sources.0) }).find_map(|index| {
+        // SAFETY: as above; the description belongs to `info`, alive here.
+        let source = unsafe {
+            IOPSGetPowerSourceDescription(info.0, CFArrayGetValueAtIndex(sources.0, index))
+        };
+        if source.is_null() {
+            return None;
+        }
+        let value = |key: &str| {
+            let key = cf_string(key)?;
+            // SAFETY: `source` is a CFDictionary and `key.0` a CFString.
+            Some(unsafe { CFDictionaryGetValue(source, key.0) })
+        };
+        let text = |key| value(key).and_then(cf_text);
+        let number = |key| value(key).and_then(cf_i64);
+        let flag = |key| value(key).and_then(cf_bool);
+        if text("Type").as_deref() != Some("InternalBattery") || flag("Is Present") == Some(false) {
+            return None;
+        }
+        Some(Battery {
+            charge_percent: charge_percent(number("Current Capacity")?, number("Max Capacity")?)?,
+            state: BatteryState::new(
+                text("Power Source State").as_deref() == Some("Battery Power"),
+                flag("Is Charging") == Some(true),
+                flag("Is Charged") == Some(true),
+                number("Time to Empty"),
+                number("Time to Full Charge"),
+            ),
+        })
+    })
+}
+
+fn charge_percent(current: i64, max: i64) -> Option<u8> {
+    (max > 0).then(|| {
+        (current as f64 / max as f64 * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8
+    })
+}
+
+/// The value of a CFBoolean, or `None` for null and other types.
+fn cf_bool(value: CFTypeRef) -> Option<bool> {
+    // SAFETY: a non-null `value` is a live CoreFoundation object.
+    if value.is_null() || unsafe { CFGetTypeID(value) != CFBooleanGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `value` is a CFBoolean.
+    Some(unsafe { CFBooleanGetValue(value) } != 0)
+}
+
 type CFTypeRef = *const c_void;
 type CFDictionaryRef = *const c_void;
 type CFStringRef = *const c_void;
@@ -1476,6 +1591,9 @@ unsafe extern "C" {
         options: u32,
     ) -> CFTypeRef;
     fn IOObjectRelease(object: IOObject) -> c_int;
+    fn IOPSCopyPowerSourcesInfo() -> CFTypeRef;
+    fn IOPSCopyPowerSourcesList(info: CFTypeRef) -> CFTypeRef;
+    fn IOPSGetPowerSourceDescription(info: CFTypeRef, source: CFTypeRef) -> CFDictionaryRef;
     fn IOPMCopyAssertionsByProcess(assertions: *mut CFDictionaryRef) -> c_int;
 }
 
@@ -1496,6 +1614,8 @@ unsafe extern "C" {
     fn CFArrayGetTypeID() -> usize;
     fn CFArrayGetCount(array: CFTypeRef) -> isize;
     fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(boolean: CFTypeRef) -> u8;
     fn CFStringGetTypeID() -> usize;
     fn CFStringGetCString(
         string: CFStringRef,
@@ -1763,6 +1883,40 @@ mod tests {
             assert_eq!(usage.energy_nj, None);
             assert!(rejected.load(Ordering::Relaxed), "not tried again");
         }
+    }
+
+    #[test]
+    fn battery_state_follows_the_power_source() {
+        use BatteryState::*;
+        let state = BatteryState::new;
+        assert_eq!(
+            state(true, false, false, Some(192), Some(0)),
+            Discharging {
+                minutes_left: Some(192)
+            }
+        );
+        assert_eq!(
+            state(true, false, false, Some(-1), Some(-1)),
+            Discharging { minutes_left: None },
+            "-1 means still calculating"
+        );
+        assert_eq!(
+            state(false, true, false, Some(0), Some(65)),
+            Charging {
+                minutes_to_full: Some(65)
+            }
+        );
+        assert_eq!(
+            state(false, true, false, Some(0), Some(-1)),
+            Charging {
+                minutes_to_full: None
+            }
+        );
+        assert_eq!(state(false, false, false, Some(0), Some(0)), NotCharging);
+        assert_eq!(state(false, false, true, Some(0), Some(0)), Charged);
+        assert_eq!(charge_percent(80, 100), Some(80));
+        assert_eq!(charge_percent(3450, 4363), Some(79));
+        assert_eq!(charge_percent(1, 0), None);
     }
 
     #[test]

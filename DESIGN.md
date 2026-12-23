@@ -30,6 +30,7 @@ Only semantic `NSColor`s. They adapt to appearance, contrast settings and select
 | Disk graph: writes | `NSColor.systemOrangeColor` | Disk throughput history graph, bytes written per second stacked on top |
 | Network graph: sent | `NSColor.systemOrangeColor` | Network history graph, bytes sent per second |
 | Network graph: received | `NSColor.systemBlueColor` | Network history graph, bytes received per second |
+| Power graph | `NSColor.systemGreenColor` | Power history graph, summed power of the readable processes |
 | Graph area | `NSColor.quaternaryLabelColor` fill, `NSColor.separatorColor` 1 pt border | Behind the series, so an empty or near-zero graph is still a visible graph |
 
 No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here. The graph colours and its area are semantic system colours, so they resolve per appearance and Increase Contrast like the rest; the graphs redraw when the effective appearance changes.
@@ -139,11 +140,11 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 | Memory | Name, Memory, Compressed Memory, Processes, PID | physical memory, memory used, cached files, swap used; memory pressure history graph |
 | Disk | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | data read/s, data written/s, data read, data written; disk throughput history graph |
 | Network | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | whole-machine data sent and received per second and in total; network rate history graph |
-| Energy | Name, Power, Preventing Sleep, Processes, PID | processes and apps |
+| Energy | Name, Power, Preventing Sleep, Processes, PID | readable processes and their summed power; on a Mac with a battery, its charge and remaining time; power history graph |
 
 - Adding a view is adding its columns, any panels and history graphs it needs and one entry in `VIEWS`; the existing views do not change.
 - Switching views keeps the selection, expanded groups, scroll position and search. The outline's columns and sort descriptor are replaced in place, never reloaded. Switching views starts the view's graphs empty.
-- Each view reads only the figures it shows: All reads exactly today's per-process and machine CPU and memory figures (plus the memory pressure level sampled with the memory figures); CPU adds CPU Time, Threads and the machine thread count; Memory adds Compressed Memory and the machine memory figures, with memory pressure only while shown; Disk adds per-process disk bytes and rates and the machine block-storage figures, with the disk counters read only while shown; Network reads per-process network counters and whole-machine interface counters, and no other view reads network counters; Energy reads the per-process energy counter and the list of power assertions, and no other view asks for either.
+- Each view reads only the figures it shows: All reads exactly today's per-process and machine CPU and memory figures (plus the memory pressure level sampled with the memory figures); CPU adds CPU Time, Threads and the machine thread count; Memory adds Compressed Memory and the machine memory figures, with memory pressure only while shown; Disk adds per-process disk bytes and rates and the machine block-storage figures, with the disk counters read only while shown; Network reads per-process network counters and whole-machine interface counters, and no other view reads network counters; Energy reads the per-process energy counter, the list of power assertions and the battery, and no other view asks for any of them.
 - Group rows sum the readable members for every figure shown, as before; the sorting and displayed totals count only the members the visibility options leave in and ignore the search text.
 - Swap is a whole-machine figure in the Memory panel; macOS does not publish it per process.
 - Compressed Memory is per process where macOS lets monirust read it (through a task name port), and "—" elsewhere. If it cannot be read for any process, the column is left out.
@@ -232,7 +233,17 @@ The bottom panel below the table belongs to the view. Figure panels keep their l
 3. **Memory:** Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure history graph.
 4. **Disk:** Data Read/s, Data Written/s, Data Read and Data Written (bytes since boot); disk throughput history graph.
 5. **Network:** Sent/s, Received/s, Data Sent and Data Received (whole-machine totals since boot on non-loopback interfaces); network rate history graph.
-6. **Energy:** Processes and Apps.
+6. **Energy:** Readable Processes (`415 of 588`: those whose energy macOS discloses, out of all) and Their Power, the sum of their averages; then, only on a Mac with an internal battery, Battery Charge and a line that follows its state; power history graph. A desktop has no battery lines at all, rather than "—". Like the other machine figures, the sum ignores the search and the hide options.
+
+The battery comes from the public IOPowerSources API, read once per sample:
+
+| State | Last line |
+| --- | --- |
+| Running on the battery | Time Remaining: `3:12` |
+| Charging | Time Until Full: `1:05` |
+| Either, while macOS still works out the estimate | the same label: `Calculating…` |
+| Connected to power, not charging | Battery Status: `Not Charging` |
+| Connected to power, full | Battery Status: `Fully Charged` |
 
 ### History graphs
 
@@ -242,9 +253,10 @@ Each view lists its graphs, in priority order, in `View::graphs`; they are drawn
 - **Memory graph:** memory pressure over time, the share of memory the system reports as under pressure (`100 - kern.memorystatus_level`, the free percentage `memory_pressure` reports), filled from the bottom on a fixed 0–100 scale. Each sample has the colour of the system's pressure level at that sample, from `kern.memorystatus_vm_pressure_level` sampled with the memory figures: green normal, orange warning, red critical. If `kern.memorystatus_level` is unavailable the sample is a gap rather than zero.
 - **Disk graph:** block-storage throughput over time, bytes read per second (`systemBlueColor`) stacked below bytes written per second (`systemOrangeColor`), auto-scaled to the peak of the visible history with a floor of 1 MB/s (`PeakOfHistory { floor: 1 MiB/s }`) and labelled at the top-left with the rate formatter (e.g. `1.0 MB/s` at idle or the peak while active). A source without a fresh full-interval rate is a gap.
 - **Network graph:** whole-machine bytes sent (`systemOrangeColor`) and received (`systemBlueColor`) per second over time, overlaid from the bottom on `PeakOfHistory { floor: 1024 B/s }`, so idle rates do not fill the height and the peak label reads in B/s, KB/s, MB/s or GB/s. A sample without a fresh full interval (the first after a pause or view switch, or a failed counter read) is a gap.
-- **All:** both graphs, sharing the available width; if both do not fit, only the CPU graph; when even one does not fit beside the three figure panels, no graph is shown. CPU, Memory, Disk and Network each show their one graph.
+- **Power graph:** summed power of the processes whose energy macOS discloses, over time (`systemGreenColor`), on `PeakOfHistory { floor: 1 W }`. It is never the whole machine's power, which macOS does not publish without root, so its label says so: `5.21 W, readable processes only`. A baseline sample is a gap.
+- **All:** both graphs, sharing the available width; if both do not fit, only the CPU graph; when even one does not fit beside the three figure panels, no graph is shown. CPU, Memory, Disk, Network and Energy each show their one graph.
 - **Component:** one `NSView` subclass (`src/app/graph.rs`) drawing with `NSBezierPath` from a fixed-size ring buffer (`src/history.rs`). It is generic over the number of series, stacked or overlaid drawing, one semantic colour per series, an optional per-sample palette, a unit formatter, and the vertical scale: `Fixed(max)` or `PeakOfHistory { floor }` (auto-scaled to the highest value in the visible history, the stacked sum or the largest overlaid series, but never below `floor` so a few hundred bytes per second at idle do not fill the height), so Disk and Network rates can reuse it. Readings store raw values in the scale's units plus an optional gap ("no value") that does not affect auto-scaling. A series is a continuous filled area between the baseline and the points: the part before the first sample is a flat zero baseline from the left edge and rises to the first value with the normal slope between samples (never a vertical cliff), including after the history clears on resume; a gap keeps its place on the time axis and is bridged by linear interpolation between the neighbouring valid samples; the newest sample's value is held to the right edge, so a gap at the newest end holds the last value. A `PeakOfHistory` graph labels the top of its scale at the top-left with its unit formatter in small secondary text (for example `1.2 MB/s`); fixed-scale graphs such as CPU % and memory pressure show no label. The buffer keeps one sample per point of graph width; the newest sample is at the right edge and the graph scrolls one point per sample. The graph area is always filled with `quaternaryLabelColor` and outlined with a 1-point `separatorColor` border before the series, so an empty or near-zero graph is still visible. The figure panels and graphs are laid out with frames in `src/app/window.rs`.
-- **Freshness:** each graph kind checks its own source in `Summary::fresh` when building a reading; when that source has no new full interval (the first sample after a pause or view switch, a kept-rate switch sample, or a missed tick) the reading is a gap rather than a stale value or zero. `system_cpu` covers machine CPU shares, `system_memory` memory figures, `system_disk` the disk rates and `system_network` the network rates, each set only when computed over a fresh full interval. Every graph of the view receives one reading on every timer tick, so a stale CPU tick keeps its column and is bridged in place, and the CPU and memory graphs stay column-aligned in All. Disk and network rates follow the same rule: the first sample after hiding the window, switching views or a new process only sets the baseline and records a gap.
+- **Freshness:** each graph kind checks its own source in `Summary::fresh` when building a reading; when that source has no new full interval (the first sample after a pause or view switch, a kept-rate switch sample, or a missed tick) the reading is a gap rather than a stale value or zero. `system_cpu` covers machine CPU shares, `system_memory` memory figures, `system_disk` the disk rates, `system_network` the network rates and `system_power` the summed power, each set only when computed over a fresh full interval. Every graph of the view receives one reading on every timer tick, so a stale CPU tick keeps its column and is bridged in place, and the CPU and memory graphs stay column-aligned in All. Disk and network rates follow the same rule: the first sample after hiding the window, switching views or a new process only sets the baseline and records a gap.
 - **Implementation map:** `src/history.rs` holds the ring buffer, `Scale` (`Fixed`, `PeakOfHistory { floor }`), `GraphSpec` (series, inks, scale, `UnitFormatter`) and `scale_label`; a new graph adds a `GraphKind` variant with `spec`, `reading` and `needs`, and formats its scale top with `format::rate` or another `UnitFormatter`. `src/nstat.rs` holds all of the private `NetworkStatistics.framework` loading and callbacks (the one private API added for the Network view), and `src/sys.rs` reads the machine-wide `if_data64` counters and the IOKit block-storage statistics.
 - **Refresh:** one point per timer sample (every 2 s) and at most one `setNeedsDisplay:` per sample, only while the window can be seen; the initial fill, resume, hide toggles, view switch and delayed refreshes update the figures without adding a point. Nothing is drawn while the window is hidden, minimised or covered. History starts empty when the window becomes visible again (the graph restarts its zero baseline from the left edge), and a graph hidden for lack of width starts empty when it returns.
 
@@ -273,7 +285,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Give every graph a reading on every timer tick and let the graph's kind turn a stale source into a gap, so all graphs keep the same columns.
 - Start a graph from a zero baseline at the left edge instead of a vertical cliff, and bridge gaps by linear interpolation.
 - Read disk counters only in the Disk view, show cumulative bytes from the kernel and rates from consecutive samples, and show "—" on a baseline instead of averaging over a pause or a view switch.
-- Read the energy counter and the power assertions only in the Energy view, and treat a zero counter as undisclosed.
+- Read the energy counter, the power assertions and the battery only in the Energy view, and treat a zero counter as undisclosed.
 - Load the private NetworkStatistics framework defensively, call nothing when a symbol is missing, and tear its manager and callbacks down when the Network view is left or the window is hidden.
 
 ### Don't
@@ -282,6 +294,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Animate row changes, redraw a graph while the window cannot be seen, or use any timer while hidden.
 - Sample figures no view or open information sheet shows, or read counters for one resource while another view is open; keep the private network manager alive outside the visible Network view.
 - Sample disk counters or IOKit block-storage statistics while another view is shown.
+- Present the summed power of the readable processes as the power of the Mac.
 - Let a missing private framework crash or leave stale per-process network figures instead of "—".
 - Bold or colour rows to signal state; the table stays uniform.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
@@ -315,6 +328,8 @@ macOS only; no mobile layout. One window, two regions stacked: the outline fills
 | Bytes Written / Bytes Read / Sent Bytes / Received Bytes | Same units as Memory | `412.5 MB`, `3.62 GB` |
 | Byte rates (Write/s, Read/s, Sent/s, Received/s) | Whole B/s below 1 KB/s, one decimal in KB/s and MB/s below 1 GB/s, two decimals in GB/s; unit chosen after rounding | `512 B/s`, `1.2 MB/s`, `1.50 GB/s` |
 | Power | Two decimals and ` W`; below 0.005 W it reads `0.00 W` | `0.65 W`, `12.35 W` |
+| Battery charge | Whole percent | `80 %` |
+| Battery time | `H:MM` | `3:12` |
 | Summary percentages | Two decimals and ` %` | `16.84 %` |
 | Counts and PIDs | Integer, no grouping | `619`, `10392` |
 | Undisclosed | Em dash | `—` |
@@ -357,7 +372,7 @@ Where each part of this reference lives in the code:
 | Menu bar | `src/app/menu.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
 | Bundle identifier resolution | `src/bundle.rs` |
-| Process environment and descriptor reads; process resource counters, including disk bytes and energy; IOKit block-storage and power assertion reads; machine network reads | `src/sys.rs` |
+| Process environment and descriptor reads; process resource counters, including disk bytes and energy; IOKit block-storage, power assertion and battery reads; machine network reads | `src/sys.rs` |
 | Per-process network counters (private NetworkStatistics framework) | `src/nstat.rs` |
 | View definitions: columns, panels, graphs, sampling needs (All, CPU, Memory, Disk, Network, Energy) | `src/views.rs` |
 | History ring buffer and graph specs | `src/history.rs` |

@@ -6,9 +6,10 @@
 //! its [`Column`]s, any new [`Panel`]s and one entry here; the existing views
 //! stay as they are.
 
-use crate::format::{MISSING, Memory, Rate};
+use crate::format::{MISSING, Memory, Power, Rate};
 use crate::history::{GraphSpec, Ink, Mode, Reading, Scale};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
+use crate::sys::BatteryState;
 
 /// One panel of the bottom summary bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +28,9 @@ pub enum Panel {
     Disk,
     /// Machine-wide network rates and totals.
     Network,
+    /// Summed power of the readable processes and, on a Mac with a battery,
+    /// its charge and remaining time.
+    Energy,
 }
 
 impl Panel {
@@ -40,6 +44,7 @@ impl Panel {
             Panel::Processes => "Processes:",
             Panel::Disk => "Data Read/s:\nData Written/s:\nData Read:\nData Written:",
             Panel::Network => "Sent/s:\nReceived/s:\nData Sent:\nData Received:",
+            Panel::Energy => "Readable Processes:\nTheir Power:\nBattery Charge:\nTime Remaining:",
         }
     }
 
@@ -53,6 +58,7 @@ impl Panel {
             Panel::Processes => 48.0,
             Panel::Disk => 76.0,
             Panel::Network => 88.0,
+            Panel::Energy => 84.0,
         }
     }
 
@@ -77,6 +83,12 @@ impl Panel {
             },
             Panel::Network => Needs {
                 system_network: true,
+                ..Needs::NONE
+            },
+            Panel::Energy => Needs {
+                energy: true,
+                system_power: true,
+                battery: true,
                 ..Needs::NONE
             },
             Panel::Counts | Panel::Processes => Needs::NONE,
@@ -169,6 +181,27 @@ impl Panel {
                     Memory::new(bytes).write(&mut out, decimal);
                 }
             }
+            Panel::Energy => {
+                let power = summary.power;
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("{} of {}\n", power.readable, counts.processes),
+                );
+                match power.watts {
+                    Some(watts) => Power::new(watts).write(&mut out, decimal),
+                    None => out.push_str(MISSING),
+                }
+                if let Some(battery) = summary.battery {
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut out,
+                        format_args!(
+                            "\n{} %\n{}",
+                            battery.charge_percent,
+                            battery_line(battery.state).1
+                        ),
+                    );
+                }
+            }
         }
         out
     }
@@ -208,11 +241,33 @@ impl Panel {
                 }
                 (labels, values)
             }
+            Panel::Energy => {
+                let mut labels = String::from("Readable Processes:\nTheir Power:");
+                if let Some(battery) = summary.battery {
+                    labels.push_str("\nBattery Charge:\n");
+                    labels.push_str(battery_line(battery.state).0);
+                }
+                (labels, self.value(summary, counts, decimal))
+            }
             _ => (
                 self.labels().to_owned(),
                 self.value(summary, counts, decimal),
             ),
         }
+    }
+}
+
+/// Label and text of the battery's last line. macOS gives a time only while
+/// the battery is charging or running the Mac.
+fn battery_line(state: BatteryState) -> (&'static str, String) {
+    let time = |minutes: Option<u32>| {
+        minutes.map_or_else(|| "Calculating…".to_owned(), crate::format::hours_minutes)
+    };
+    match state {
+        BatteryState::Discharging { minutes_left } => ("Time Remaining:", time(minutes_left)),
+        BatteryState::Charging { minutes_to_full } => ("Time Until Full:", time(minutes_to_full)),
+        BatteryState::NotCharging => ("Battery Status:", "Not Charging".to_owned()),
+        BatteryState::Charged => ("Battery Status:", "Fully Charged".to_owned()),
     }
 }
 
@@ -241,6 +296,8 @@ pub enum GraphKind {
     /// Network rates over time: bytes sent and received per second on the
     /// machine's non-loopback interfaces.
     Network,
+    /// Summed power of the readable processes over time, in watts.
+    Power,
 }
 
 impl GraphKind {
@@ -280,6 +337,14 @@ impl GraphKind {
                 per_sample_ink: false,
                 scale: Scale::PeakOfHistory { floor: 1024.0 },
                 unit: crate::format::rate,
+            },
+            GraphKind::Power => GraphSpec {
+                mode: Mode::Stacked,
+                series: 1,
+                inks: &[Ink::Green],
+                per_sample_ink: false,
+                scale: Scale::PeakOfHistory { floor: 1.0 },
+                unit: crate::format::readable_power,
             },
         }
     }
@@ -330,6 +395,10 @@ impl GraphKind {
                     _ => Reading::no_value(0),
                 }
             }
+            GraphKind::Power => match summary.power.watts {
+                Some(watts) if fresh => Reading::new(&[watts], 0),
+                _ => Reading::no_value(0),
+            },
         }
     }
 
@@ -350,6 +419,11 @@ impl GraphKind {
             },
             GraphKind::Network => Needs {
                 system_network: true,
+                ..Needs::NONE
+            },
+            GraphKind::Power => Needs {
+                energy: true,
+                system_power: true,
                 ..Needs::NONE
             },
         }
@@ -566,8 +640,8 @@ pub const ENERGY: View = View {
         column: Column::Power,
         ascending: false,
     },
-    panels: &[Panel::Counts],
-    graphs: &[],
+    panels: &[Panel::Energy],
+    graphs: &[GraphKind::Power],
 };
 
 /// Every view, in toolbar and View menu order.
@@ -595,8 +669,8 @@ fn write_percent(out: &mut String, value: f32, decimal: char) -> std::fmt::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::{DiskSummary, NetworkSummary};
-    use crate::sys::MemoryStats;
+    use crate::monitor::{DiskSummary, NetworkSummary, PowerSummary};
+    use crate::sys::{Battery, MemoryStats};
 
     #[test]
     fn views_match_the_six_tables() {
@@ -772,6 +846,7 @@ mod tests {
                 sent_rate: Some(128_000.0),
                 received_rate: None,
             },
+            ..Summary::default()
         };
         let cpu = GraphKind::Cpu.reading(&summary);
         assert_eq!(&cpu.values[..2], &[25.0, 10.0]);
@@ -873,7 +948,7 @@ mod tests {
             fresh: fresh_both,
             threads: None,
             disk: DiskSummary::default(),
-            network: NetworkSummary::default(),
+            ..Summary::default()
         };
         let missed_cpu = Summary {
             fresh: Needs {
@@ -1003,12 +1078,16 @@ mod tests {
         let energy = Needs {
             energy: true,
             sleep: true,
+            system_power: true,
+            battery: true,
             ..Needs::NONE
         };
         assert_eq!(ENERGY.needs(), energy);
         for view in VIEWS.iter().filter(|view| view.key != ENERGY.key) {
             assert!(!view.needs().energy, "{} reads no energy", view.title);
             assert!(!view.needs().sleep, "{} reads no assertions", view.title);
+            assert!(!view.needs().battery, "{} reads no battery", view.title);
+            assert!(!view.needs().system_power);
         }
     }
 
@@ -1040,6 +1119,7 @@ mod tests {
                 sent_rate: Some(1024.0),
                 received_rate: Some(1.2 * 1024.0 * 1024.0),
             },
+            ..Summary::default()
         };
         let counts = Counts {
             processes: 661,
@@ -1097,6 +1177,78 @@ mod tests {
             Panel::Network.value(&missing, counts, '.'),
             "—\n—\n1 KB\n2 KB"
         );
+    }
+
+    #[test]
+    fn energy_panel_says_whose_power_it_is_and_leaves_out_a_missing_battery() {
+        let counts = Counts {
+            processes: 588,
+            apps: 24,
+        };
+        let lines = |battery| {
+            let summary = Summary {
+                power: PowerSummary {
+                    readable: 415,
+                    watts: Some(5.214),
+                },
+                battery,
+                ..Summary::default()
+            };
+            Panel::Energy.lines(&summary, counts, HiddenCounts::default(), ',')
+        };
+        let (labels, values) = lines(None);
+        assert_eq!(labels, "Readable Processes:\nTheir Power:");
+        assert_eq!(values, "415 of 588\n5,21 W");
+
+        let discharging = |minutes_left| BatteryState::Discharging { minutes_left };
+        let charging = |minutes_to_full| BatteryState::Charging { minutes_to_full };
+        for (state, label, value) in [
+            (discharging(Some(192)), "Time Remaining:", "3:12"),
+            (discharging(None), "Time Remaining:", "Calculating…"),
+            (charging(Some(65)), "Time Until Full:", "1:05"),
+            (charging(None), "Time Until Full:", "Calculating…"),
+            (BatteryState::NotCharging, "Battery Status:", "Not Charging"),
+            (BatteryState::Charged, "Battery Status:", "Fully Charged"),
+        ] {
+            let (labels, values) = lines(Some(Battery {
+                charge_percent: 80,
+                state,
+            }));
+            let last = |text: &str| text.lines().last().map(str::to_owned);
+            assert_eq!(labels.lines().count(), 4);
+            assert_eq!(values.lines().nth(2), Some("80 %"));
+            assert_eq!(last(&labels).as_deref(), Some(label));
+            assert_eq!(last(&values).as_deref(), Some(value));
+        }
+
+        let baseline = Panel::Energy.value(&Summary::default(), counts, '.');
+        assert_eq!(baseline, "0 of 588\n—", "unknown is not 0 W");
+    }
+
+    #[test]
+    fn power_graph_plots_only_fresh_sums() {
+        let mut summary = Summary {
+            power: PowerSummary {
+                readable: 2,
+                watts: Some(5.0),
+            },
+            fresh: GraphKind::Power.needs(),
+            ..Summary::default()
+        };
+        let reading = GraphKind::Power.reading(&summary);
+        assert!(!reading.gap);
+        assert_eq!(reading.values[0], 5.0);
+        let spec = GraphKind::Power.spec();
+        assert_eq!(
+            (spec.unit)(5.0, '.'),
+            "5.00 W, readable processes only",
+            "never the whole machine's power"
+        );
+        summary.fresh = Needs::NONE;
+        assert!(GraphKind::Power.reading(&summary).gap);
+        summary.fresh = GraphKind::Power.needs();
+        summary.power.watts = None;
+        assert!(GraphKind::Power.reading(&summary).gap);
     }
 
     #[test]
