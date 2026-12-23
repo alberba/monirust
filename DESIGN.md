@@ -165,7 +165,7 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 - **Process row:** indented under its group or project, no icon, name (see Process names), its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
 - **Process names:** the executable's file name, unless it says little. An executable named only after a version shows its `argv[0]` file name (`claude`); node, bun, deno, python, ruby, perl, sh, bash and zsh show their script's file name (`e2e-server.mjs`), or a known tool with a known subcommand (`playwright test`); a known Chromium `--type=` adds its role in parentheses (`chrome-headless-shell (GPU)`). Never copy an argument: it can be a secret. Inline code, an option before the script that is not in the interpreter's own list in the exact form written there, or any other doubt shows the executable's name. `bunx` shows only `bunx`. A Chromium role is not added to a name that already ends in parentheses. The table, the confirmation sheets and Get Info show this name; the tooltip keeps the executable path.
 - **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
-- **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort, also when a process moves to another project. Only the text of loaded rows whose rounded figures changed is rewritten.
+- **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort, also when a process moves to another project. If the selected process moves into a closed project, the project's row is selected in its place; the project is not opened. A search or hide option that hides the selected process still clears the selection. Only the text of loaded rows whose rounded figures changed is rewritten.
 
 ### Search
 
@@ -304,7 +304,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Let a missing private framework crash or leave stale per-process network figures instead of "—".
 - Bold or colour rows to signal state; the table stays uniform.
 - Show a raw argument outside Get Info, or send a script's or project's name to the web.
-- Touch the disk, not even with `stat`, inside a home's Desktop, Documents, Downloads, Movies, Music, Pictures, Trash or Library, or on any volume but the startup disk: macOS would ask the user for access. Nor run `git`.
+- Touch the disk, not even with `stat`, inside a home's Desktop, Documents, Downloads, Movies, Music, Pictures, Trash or Library, or on any volume but the startup disk: macOS would ask the user for access. Nor run `git`. A folder that its path and the mount list cannot clear has no project.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
 - Send any identifier of the user or machine, or make a request while the window is hidden beyond the single launch check.
 

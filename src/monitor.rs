@@ -1043,16 +1043,7 @@ impl Monitor {
             self.discover(pid, identity, now, baseline, disk_baseline, needs);
         }
 
-        let groups = &mut self.groups;
-        let stale = &mut self.projects_stale;
-        self.processes.retain(|&pid, process| {
-            let alive = process.seen == generation;
-            if !alive {
-                *stale = true;
-                detach(groups, process.group, pid);
-            }
-            alive
-        });
+        self.drop_exited();
         self.adopt_fresh();
         self.update_abandonment();
         self.groups.retain(|_, group| !group.members.is_empty());
@@ -1098,6 +1089,21 @@ impl Monitor {
             )
             .collect();
         self.signatures.get_mut().retain(|path| used.contains(path));
+    }
+
+    /// Forgets the processes this sample did not see.
+    fn drop_exited(&mut self) {
+        let generation = self.generation;
+        let groups = &mut self.groups;
+        let stale = &mut self.projects_stale;
+        self.processes.retain(|&pid, process| {
+            let alive = process.seen == generation;
+            if !alive {
+                *stale = true;
+                detach(groups, process.group, pid);
+            }
+            alive
+        });
     }
 
     fn forget(&mut self, pid: pid_t) {
@@ -2253,6 +2259,24 @@ impl Monitor {
             self.visible_members_with_hidden(project.group, sort, filter, hidden, out);
             out.retain(|pid| self.processes[pid].project == Some(id));
         }
+    }
+
+    /// The project that process `pid` has moved into since it was shown in
+    /// `from`, if the table shows the process at all.
+    pub fn moved_into(
+        &self,
+        pid: pid_t,
+        from: Option<ProjectId>,
+        filter: &Filter,
+        hidden: Hidden,
+    ) -> Option<ProjectId> {
+        let id = self.processes.get(&pid)?.project?;
+        if from == Some(id) {
+            return None;
+        }
+        let mut shown = Vec::new();
+        self.visible_project_members(id, Sort::default(), filter, hidden, &mut shown);
+        shown.contains(&pid).then_some(id)
     }
 
     /// Fills `out` with the rows directly under group `id`: its projects and
@@ -4696,6 +4720,50 @@ mod tests {
     }
 
     #[test]
+    fn an_ancestor_in_another_app_passes_no_project_on() {
+        let mut monitor = fake_monitor();
+        // A tool of the browser started a shell of the terminal.
+        for (pid, ppid) in [(9, 8), (4, 1), (5, 9), (6, 5)] {
+            monitor.processes.get_mut(&pid).unwrap().ppid = ppid;
+        }
+        monitor.processes.get_mut(&9).unwrap().path = Some("/opt/tool".to_owned());
+        work_in(&mut monitor, 9, "/w/shop");
+        monitor.assign_projects();
+        assert_eq!(project_of(&monitor, 9), Some("shop"));
+        assert_eq!(project_of(&monitor, 5), None);
+        assert_eq!(project_of(&monitor, 6), None);
+    }
+
+    #[test]
+    fn a_project_goes_with_its_last_process() {
+        let mut monitor = project_monitor();
+        monitor.projects_stale = false;
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        work_in(&mut monitor, 7, "/w/shop");
+        for (gone, left) in [(6, true), (7, false)] {
+            monitor.processes.get_mut(&gone).unwrap().seen = u64::MAX;
+            monitor.drop_exited();
+            monitor.update_projects();
+            assert_eq!(monitor.project(shop).is_some(), left, "{gone}");
+        }
+    }
+
+    #[test]
+    fn a_process_is_followed_into_its_new_project() {
+        let monitor = project_monitor();
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        let everything = Filter::default();
+        let none = Hidden::default();
+        let moved = |from, filter: &Filter| monitor.moved_into(6, from, filter, none);
+        assert_eq!(moved(None, &everything), Some(shop));
+        assert_eq!(moved(Some(shop + 1), &everything), Some(shop));
+        // It did not move, or a search hides it and not the project.
+        assert_eq!(moved(Some(shop), &everything), None);
+        assert_eq!(moved(None, &Filter::new("cargo")), None);
+        assert_eq!(monitor.moved_into(5, None, &everything, none), None);
+    }
+
+    #[test]
     fn projects_with_one_name_are_told_apart() {
         let mut monitor = project_monitor();
         work_in(&mut monitor, 7, "/other/shop");
@@ -4747,11 +4815,19 @@ mod tests {
             monitor.refresh(Needs::NONE);
         }
         let second = project_of(&monitor, pid).map(str::to_owned);
+        // Without its folder it stays where it was, also once the answers
+        // remembered are forgotten.
+        let _ = std::fs::remove_dir_all(&root);
+        monitor.finder = Finder::new(None);
+        for _ in 0..FOLDER_RECHECK_SAMPLES {
+            monitor.refresh(Needs::NONE);
+        }
+        let deleted = project_of(&monitor, pid).map(str::to_owned);
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(first.as_deref(), Some("one"));
         assert_eq!(second.as_deref(), Some("two"));
+        assert_eq!(deleted.as_deref(), Some("two"));
     }
 
     #[test]

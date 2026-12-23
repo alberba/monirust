@@ -58,7 +58,9 @@ pub enum Found {
 /// Finds repositories and remembers the answers by folder.
 #[derive(Default)]
 pub struct Finder {
-    home: Option<String>,
+    /// The user's home folder as the user record writes it and as the kernel
+    /// reports it, when a symbolic link makes them differ.
+    homes: Vec<String>,
     mounts: Vec<String>,
     /// Sample in which `mounts` was read.
     mounts_read: u64,
@@ -66,9 +68,11 @@ pub struct Finder {
 }
 
 impl Finder {
+    /// `home` is the folder in the user record.
     pub fn new(home: Option<String>) -> Self {
+        let homes = home.map_or_else(Vec::new, |home| homes(&home, &sys::mount_points()));
         Finder {
-            home,
+            homes,
             ..Finder::default()
         }
     }
@@ -85,7 +89,7 @@ impl Finder {
             self.mounts = sys::mount_points();
             self.mounts_read = sample;
         }
-        let found = find(folder, self.home.as_deref(), &self.mounts);
+        let found = find(folder, &self.homes, &self.mounts);
         self.cache
             .insert(folder.to_owned(), (sample, found.clone()));
         found
@@ -98,10 +102,57 @@ impl Finder {
     }
 }
 
-fn find(folder: &str, home: Option<&str>, mounts: &[String]) -> Found {
+/// The spellings of the home folder `home`: as given and without symbolic links.
+fn homes(home: &str, mounts: &[String]) -> Vec<String> {
+    let mut homes = vec![without_data_volume(home).to_owned()];
+    let real = without_links(home, mounts);
+    if real != homes[0] {
+        homes.push(real);
+    }
+    homes
+}
+
+/// `path` with its symbolic links replaced, one folder at a time. It stops,
+/// keeping the rest as written, before anything on another volume or in a
+/// private folder, so unlike `fs::canonicalize` it never waits for a server or
+/// asks the user for access.
+fn without_links(path: &str, mounts: &[String]) -> String {
+    let mut real = String::from("/");
+    let mut rest = path.to_owned();
+    // As many links as the kernel follows.
+    let mut links = 0;
+    loop {
+        rest = rest.trim_start_matches('/').to_owned();
+        let (name, after) = rest.split_once('/').unwrap_or((&rest, ""));
+        if name.is_empty() {
+            return without_data_volume(&real).to_owned();
+        }
+        let next = resolve(&real, name);
+        if !on_startup_disk(&next, mounts) || is_private(&next, &[]) {
+            return without_data_volume(&resolve(&next, after)).to_owned();
+        }
+        match fs::read_link(&next) {
+            Ok(target) if links < 32 => {
+                links += 1;
+                let target = target.to_string_lossy();
+                if target.starts_with('/') {
+                    real = String::from("/");
+                }
+                rest = format!("{target}/{after}");
+            }
+            // Not a link, or one that leads nowhere.
+            _ => {
+                real = next;
+                rest = after.to_owned();
+            }
+        }
+    }
+}
+
+fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
     let folder = without_data_volume(folder);
-    let allowed = |path: &str| !is_private(path, home) && on_startup_disk(path, mounts);
-    if !folder.starts_with('/') || contains_home(folder, home) || !allowed(folder) {
+    let allowed = |path: &str| !is_private(path, homes) && on_startup_disk(path, mounts);
+    if !folder.starts_with('/') || contains_home(folder, homes) || !allowed(folder) {
         return Found::Nothing;
     }
     if fs::symlink_metadata(folder).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
@@ -110,9 +161,9 @@ fn find(folder: &str, home: Option<&str>, mounts: &[String]) -> Found {
     let mut at = folder;
     // A repository at the home folder or above it, such as one for dotfiles,
     // would take in everything: the search stops below it.
-    while !contains_home(at, home) {
+    while !contains_home(at, homes) {
         if let Some(repository) = repository_at(at) {
-            return if contains_home(&repository.folder, home) {
+            return if contains_home(&repository.folder, homes) {
                 Found::Nothing
             } else {
                 Found::Repository(Rc::new(repository))
@@ -172,8 +223,9 @@ fn from_git_dir(folder: &str, git_dir: &str) -> Repository {
     let folder = if let Some((above, module)) = common.split_once("/.git/modules/") {
         // Git keeps a submodule's data under the path it has in the project.
         format!("{above}/{module}")
-    } else if file_name(common).starts_with('.') {
-        // `.git`, or a bare repository beside its worktrees (`.bare`).
+    } else if matches!(file_name(common), ".git" | ".bare") {
+        // `.bare` is the usual name for a bare repository kept beside its
+        // worktrees. Any other name is the repository's own.
         parent(common).to_owned()
     } else {
         common.to_owned()
@@ -198,13 +250,15 @@ fn main_git_dir(git_dir: &str) -> Option<&str> {
 
 /// Whether macOS may guard `path`, by its name alone: a private folder of
 /// any user's home. Case is ignored, as the disk ignores it.
-fn is_private(path: &str, home: Option<&str>) -> bool {
+fn is_private(path: &str, homes: &[String]) -> bool {
     let path = without_data_volume(path);
-    let in_home = home.and_then(|home| below(path, home)).or_else(|| {
-        let user = below(path, "/Users")?;
-        user.split_once('/').map(|(_, rest)| rest)
-    });
-    in_home.is_some_and(|rest| {
+    let in_any_home =
+        below(path, "/Users").and_then(|user| user.split_once('/').map(|(_, rest)| rest));
+    let mut in_homes = homes
+        .iter()
+        .filter_map(|home| below(path, home))
+        .chain(in_any_home);
+    in_homes.any(|rest| {
         let first = rest.split('/').next().unwrap_or(rest);
         PRIVATE_FOLDERS
             .iter()
@@ -215,12 +269,18 @@ fn is_private(path: &str, home: Option<&str>) -> bool {
 /// Whether `path` is on the startup disk, given every mount point: other
 /// volumes can be removable or on the network, wherever they are mounted.
 fn on_startup_disk(path: &str, mounts: &[String]) -> bool {
+    let path = without_data_volume(path);
     if path.eq_ignore_ascii_case("/Volumes") || below(path, "/Volumes").is_some() {
         return false;
     }
     !mounts.iter().any(|mount| {
-        !matches!(mount.as_str(), "/" | sys::DATA_VOLUME)
-            && (path.eq_ignore_ascii_case(mount) || below(path, mount).is_some())
+        if matches!(mount.as_str(), "/" | sys::DATA_VOLUME) {
+            return false;
+        }
+        // The kernel names some mounts through the data volume, such as
+        // `/System/Volumes/Data/home`.
+        let mount = without_data_volume(mount);
+        path.eq_ignore_ascii_case(mount) || below(path, mount).is_some()
     })
 }
 
@@ -232,10 +292,11 @@ fn below<'p>(path: &'p str, folder: &str) -> Option<&'p str> {
 }
 
 /// Whether `folder` is the home folder, one that contains it, or the root.
-fn contains_home(folder: &str, home: Option<&str>) -> bool {
+fn contains_home(folder: &str, homes: &[String]) -> bool {
     folder == "/"
-        || home
-            .is_some_and(|home| home.eq_ignore_ascii_case(folder) || below(home, folder).is_some())
+        || homes
+            .iter()
+            .any(|home| home.eq_ignore_ascii_case(folder) || below(home, folder).is_some())
 }
 
 /// `/System/Volumes/Data/Users/…` is another name for `/Users/…`.
@@ -312,7 +373,9 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    const HOME: Option<&str> = Some("/Users/alice");
+    fn alice() -> Vec<String> {
+        vec!["/Users/alice".to_owned()]
+    }
 
     /// A folder under the temporary directory, removed at the end.
     struct Folder(PathBuf);
@@ -353,7 +416,7 @@ mod tests {
     }
 
     fn look(folder: &str) -> Found {
-        find(folder, HOME, &[])
+        find(folder, &alice(), &[])
     }
 
     #[track_caller]
@@ -408,10 +471,21 @@ mod tests {
         for (git_dir, folder, name) in [
             ("/work/shop.git/worktrees/a", "/work/shop.git", "shop"),
             ("/work/shop/.bare/worktrees/a", "/work/shop", "shop"),
+            ("/work/.a.git/worktrees/a", "/work/.a.git", ".a"),
+            ("/work/.b.git/worktrees/a", "/work/.b.git", ".b"),
         ] {
             let found = from_git_dir("/trees/a", git_dir);
             assert_eq!((&*found.folder, &*found.name), (folder, name));
         }
+        // A bare repository for dotfiles is not the home folder.
+        let root = Folder::new("dotfiles");
+        root.file(
+            "tree/.git",
+            "gitdir: /Users/alice/.dotfiles/worktrees/tree\n",
+        );
+        let dotfiles = repository(&root.path("tree"));
+        assert_eq!(dotfiles.name, ".dotfiles");
+        assert_eq!(dotfiles.folder, "/Users/alice/.dotfiles");
     }
 
     #[test]
@@ -475,9 +549,10 @@ mod tests {
         root.repository(".");
         root.repository("code/shop");
         let home = root.0.to_str().unwrap();
-        let look = |inside: &str| find(&root.folder(inside), Some(home), &[]);
+        let homes = [home.to_owned()];
+        let look = |inside: &str| find(&root.folder(inside), &homes, &[]);
         assert_eq!(look("code"), Found::Nothing);
-        assert_eq!(find(home, Some(home), &[]), Found::Nothing);
+        assert_eq!(find(home, &homes, &[]), Found::Nothing);
         assert!(matches!(look("code/shop/src"), Found::Repository(_)));
         // Nor does a worktree of it.
         root.file(
@@ -487,7 +562,7 @@ mod tests {
         assert_eq!(look("tree"), Found::Nothing);
         // One above the home folder is as broad.
         let inner = root.folder("users/alice");
-        assert_eq!(find(&root.path("users"), Some(&inner), &[]), Found::Nothing);
+        assert_eq!(find(&root.path("users"), &[inner], &[]), Found::Nothing);
     }
 
     #[test]
@@ -511,7 +586,7 @@ mod tests {
             "/Users/bob/Documents/shop",
             "/System/Volumes/Data/Users/alice/Documents/shop",
         ] {
-            assert!(is_private(path, HOME), "{path}");
+            assert!(is_private(path, &alice()), "{path}");
         }
         for path in [
             "/Users/alice",
@@ -522,10 +597,10 @@ mod tests {
             "/private/tmp/Documents",
             "/opt/shop",
         ] {
-            assert!(!is_private(path, HOME), "{path}");
+            assert!(!is_private(path, &alice()), "{path}");
         }
         // A home folder outside /Users.
-        assert!(is_private("/home/eve/Desktop/x", Some("/home/eve")));
+        assert!(is_private("/home/eve/Desktop/x", &["/home/eve".to_owned()]));
     }
 
     #[test]
@@ -554,15 +629,74 @@ mod tests {
         let root = Folder::new("untouched");
         root.repository("Documents/shop");
         root.repository("mnt/shop");
-        let home = root.0.to_str().unwrap();
-        let mounts = [root.path("mnt")];
-        for inside in ["Documents/shop", "mnt/shop", "Documents/removed"] {
-            assert_eq!(
-                find(&root.path(inside), Some(home), &mounts),
-                Found::Nothing,
-                "{inside}"
-            );
+        let home = root.0.to_str().unwrap().to_owned();
+        let through_data = |path: &str| format!("{}{path}", sys::DATA_VOLUME);
+        let mount = root.path("mnt");
+        // The kernel can name both the mount and the folder either way.
+        for mounts in [[mount.clone()], [through_data(&mount)]] {
+            for inside in ["Documents/shop", "mnt/shop", "Documents/removed"] {
+                let folder = root.path(inside);
+                for folder in [through_data(&folder), folder] {
+                    assert_eq!(
+                        find(&folder, std::slice::from_ref(&home), &mounts),
+                        Found::Nothing,
+                        "{folder} {mounts:?}"
+                    );
+                }
+            }
         }
+    }
+
+    #[test]
+    fn a_home_behind_a_link_is_still_home() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("linked-home");
+        for repository in [".", "Documents/shop", "code/shop"] {
+            root.repository(&format!("disk/eve/{repository}"));
+        }
+        symlink("disk", root.path("people")).unwrap();
+        symlink(root.path("people/eve"), root.path("eve")).unwrap();
+        let recorded = root.path("eve");
+        let real = root.path("disk/eve");
+        let homes = homes(&recorded, &[]);
+        assert_eq!(homes, [recorded.clone(), real.clone()]);
+        for home in [&recorded, &real] {
+            let look = |inside: &str| find(&format!("{home}{inside}"), &homes, &[]);
+            assert_eq!(look("/Documents/shop"), Found::Nothing, "{home}");
+            assert_eq!(look("/documents"), Found::Nothing, "{home}");
+            assert_eq!(look("/code"), Found::Nothing, "{home}");
+            assert_eq!(look(""), Found::Nothing, "{home}");
+            assert!(matches!(look("/code/shop"), Found::Repository(_)), "{home}");
+        }
+    }
+
+    #[test]
+    fn links_are_not_read_on_other_volumes_or_in_private_folders() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("links");
+        root.folder("nas");
+        root.folder("real");
+        // Following this one would show that the volume was read.
+        symlink(root.path("real"), root.path("nas/eve")).unwrap();
+        symlink("nas/eve", root.path("home")).unwrap();
+        let home = root.path("home");
+        assert_eq!(without_links(&home, &[]), root.path("real"));
+        let mount = root.path("nas");
+        for mount in [format!("{}{mount}", sys::DATA_VOLUME), mount] {
+            assert_eq!(without_links(&home, &[mount]), root.path("nas/eve"));
+        }
+        symlink("/Users/bob/Documents/eve", root.path("private")).unwrap();
+        assert_eq!(
+            without_links(&root.path("private/x"), &[]),
+            "/Users/bob/Documents/eve/x"
+        );
+        // Neither a loop nor a missing folder matters.
+        symlink("loop", root.path("loop")).unwrap();
+        assert_eq!(without_links(&root.path("loop"), &[]), root.path("loop"));
+        assert_eq!(
+            without_links(&root.path("no/one"), &[]),
+            root.path("no/one")
+        );
     }
 
     #[test]

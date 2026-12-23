@@ -25,7 +25,7 @@ use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
 use monirust::monitor::{
-    Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary,
+    Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, ProjectId, Sort, Summary,
 };
 use monirust::sys::{self, Identity};
 use monirust::views::{self, Counts, View};
@@ -1778,7 +1778,9 @@ impl Controller {
         let mut updating = false;
         // Rows that come back and were open when they left.
         let mut reopen = Vec::new();
-        let selected = self.selected_row();
+        let selected = self
+            .selected_row()
+            .map(|row| (row, self.project_holding(row)));
         self.sync_children(None, false, &mut updating, &mut reopen);
 
         // Children the outline has loaded, in two passes: all removals first,
@@ -1814,10 +1816,35 @@ impl Controller {
         }
         // Moving to another parent is a removal and an insertion, which
         // drops the selection.
-        if let Some(row) = selected
+        if let Some((row, from)) = selected
             && self.selected_row().is_none()
         {
             self.select_row(row);
+            // A closed project hides it: its row stands for it. The project
+            // is not opened, as the user did not ask for it.
+            if self.selected_row().is_none()
+                && let Row::Process(pid) = row
+            {
+                let state = self.state();
+                let into = state
+                    .monitor
+                    .moved_into(pid, from, &state.filter, state.hidden);
+                drop(state);
+                if let Some(project) = into {
+                    self.select_row(Row::Project(project));
+                }
+            }
+        }
+    }
+
+    /// The project whose row the outline shows `row` under.
+    fn project_holding(&self, row: Row) -> Option<ProjectId> {
+        let item = self.ivars().state.borrow_mut().item(row);
+        // SAFETY: the item is a row of this outline.
+        let parent = unsafe { self.ui().outline.parentForItem(Some(&item)) }?;
+        match Row::from_item(&parent)? {
+            Row::Project(id) => Some(id),
+            _ => None,
         }
     }
 

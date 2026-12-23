@@ -548,7 +548,9 @@ the path alone, without touching the disk, that it will not look inside Desktop,
 Documents, Downloads, Movies, Music, Pictures, the Trash, `~/Library` (iCloud
 Drive and other cloud drives included), any network or removable volume, or
 anything under `/Volumes`. Processes working there show without a project. It
-finds repositories by reading a few small files and never runs `git`.
+finds repositories by reading a few small files and never runs `git`. If your
+home folder is reached through a symbolic link, both of its paths are treated as
+home.
 
 ## How processes are named
 
