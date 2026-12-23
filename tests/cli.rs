@@ -6,6 +6,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
@@ -14,23 +15,30 @@ use libc::pid_t;
 
 const CLI: &str = env!("CARGO_BIN_EXE_monirust-cli");
 
-fn run_cli(args: &[&str]) -> Output {
-    Command::new(CLI)
-        .args(args)
+/// Starts `command`, one at a time. On macOS a new pipe is close-on-exec only a
+/// moment after it is made: a child that another test starts in between would
+/// keep it open, and reading it would only end with that child.
+fn spawn(command: &mut Command) -> Child {
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    command.spawn().expect("spawn child")
+}
+
+/// Runs `command` to its end and reads what it writes.
+fn output(command: &mut Command) -> Output {
+    command
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run monirust-cli")
+        .stderr(Stdio::piped());
+    spawn(command).wait_with_output().expect("read child")
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    output(Command::new(CLI).args(args))
 }
 
 fn run_cli_with_home(args: &[&str], home: &Path) -> Output {
-    Command::new(CLI)
-        .args(args)
-        .env("HOME", home)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run monirust-cli")
+    output(Command::new(CLI).args(args).env("HOME", home))
 }
 
 fn stdout(output: &Output) -> String {
@@ -55,13 +63,13 @@ impl SleepGuard {
     }
 
     fn spawn_program(program: &Path, args: &[&str]) -> Self {
-        let child = Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn child");
+        let child = spawn(
+            Command::new(program)
+                .args(args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null()),
+        );
         let identity = monirust::sys::identity(child.id() as pid_t);
         SleepGuard { child, identity }
     }
@@ -119,13 +127,12 @@ impl Fixture {
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).expect("make fixture executable");
         // A moved platform binary is killed unless signed ad hoc again.
-        let status = Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-"])
-            .arg(&path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .expect("codesign fixture");
+        let status = output(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&path),
+        )
+        .status;
         assert!(status.success(), "codesign fixture failed: {status:?}");
         Fixture { dir, name, path }
     }
@@ -152,10 +159,7 @@ impl DetachedGuard {
             program.display(),
             arg
         );
-        let output = Command::new("/bin/sh")
-            .args(["-c", &script])
-            .output()
-            .expect("spawn detached child");
+        let output = output(Command::new("/bin/sh").args(["-c", &script]));
         assert!(
             output.status.success(),
             "detached spawn failed: {}",

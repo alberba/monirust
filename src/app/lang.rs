@@ -23,6 +23,7 @@ use objc2_foundation::{
 };
 
 use super::controller::Controller;
+use super::reopen;
 use super::updater;
 
 /// The key macOS keeps an app's languages under, best first.
@@ -147,9 +148,12 @@ pub fn menu_state(tag: NSInteger) -> NSControlStateValue {
 }
 
 /// Whether the language can be changed now: reopening would cut short an open
-/// sheet, or the wait before stopping abandoned processes by force.
+/// sheet, the wait before stopping abandoned processes by force, or the wait
+/// for an app that is to be opened again.
 pub fn can_choose(controller: &Controller) -> bool {
-    controller.ui().window.attachedSheet().is_none() && !controller.has_pending_abandoned()
+    controller.ui().window.attachedSheet().is_none()
+        && !controller.has_pending_abandoned()
+        && !reopen::is_pending(controller)
 }
 
 /// Stores the choice of the Language menu's item `tag` and, if it changes the

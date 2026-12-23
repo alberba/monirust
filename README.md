@@ -322,6 +322,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Get info on a process, project or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process, project or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
+| Quit an app and open it again | Select its row, then View › Quit and Reopen… or the right-click menu |
 | Update monirust | Click **Update Available** in the toolbar, or monirust › Check for Updates… |
 | Turn automatic checks off | monirust › Check for Updates Automatically |
 | Change the language | monirust › Language › System Default / English / Español |
@@ -348,6 +349,17 @@ Quitting a project lists its
 processes in the confirmation and closes those alone: the app itself keeps
 running. Quitting a process that holds others in its row quits that process
 alone, and the confirmation says so.
+
+**Quit and Reopen…** asks the app to quit, as its own Quit command does, waits
+for its main process to exit and opens the same bundle again. It never forces
+the app: if it is still running after 30 seconds, for example because it is
+asking about unsaved changes, monirust says so and stops waiting, and the app
+is not opened when it quits later. Quitting monirust, or quitting the app from
+monirust, during the wait also cancels the reopening. An app that opens again
+by itself is left alone, so there are never two copies. It is available on app
+rows whose app is open once, runs as you and has a Dock icon; not on
+processes, projects, the **macOS** group, Finder, monirust itself, apps that
+launchd keeps running, or apps whose bundle is no longer there.
 
 **Get Info** opens a sheet on the main window with four parts: identity and
 origin (name, PID, app, parent and responsible process, user, executable path,

@@ -3046,6 +3046,7 @@ mod tests {
             argv0: Some("node".to_owned()),
             args: args.iter().map(|&arg| arg.to_owned()).collect(),
             bundle_id: None,
+            launchd_job: None,
         };
         let before = Identity {
             unique_id: 7,
@@ -4915,11 +4916,13 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let script = folder.join("nightly-report.sh");
         std::fs::write(&script, "read -r _\n").unwrap();
+        let guard = crate::test_support::spawn_lock();
         let mut child = std::process::Command::new("/bin/sh")
             .args([script.as_os_str(), "--password=hunter2".as_ref()])
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        drop(guard);
         let pid = child.id() as pid_t;
         let mut monitor = Monitor::new();
         // `/bin/sh` hands over to another shell with `exec`: wait for it.
@@ -5647,12 +5650,14 @@ mod tests {
             std::fs::create_dir_all(root.join(name).join(".git")).unwrap();
             std::fs::write(root.join(name).join(".git/HEAD"), "").unwrap();
         }
+        let guard = crate::test_support::spawn_lock();
         let mut child = std::process::Command::new("/bin/bash")
             .args(["-c", "read -r _; cd ../two; read -r _"])
             .current_dir(root.join("one"))
             .stdin(std::process::Stdio::piped())
             .spawn()
             .unwrap();
+        drop(guard);
         let pid = child.id() as pid_t;
         let mut monitor = Monitor::new();
         monitor.refresh(Needs::NONE);

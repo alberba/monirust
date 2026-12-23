@@ -55,6 +55,7 @@ use super::lang::{self, ns};
 use super::outline::{self, Tree};
 use super::prefs;
 use super::quit;
+use super::reopen;
 use super::rows::Row;
 use super::updater;
 use super::web;
@@ -595,6 +596,8 @@ pub struct Ivars {
     /// Time the history graphs have recorded so far.
     timeline: Cell<Timeline>,
     pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
+    /// The app that is quitting to be opened again, if any.
+    pending_reopen: RefCell<Option<reopen::Pending>>,
     abandoned_item: RefCell<Option<Retained<NSToolbarItem>>>,
     abandoned_button: RefCell<Option<Retained<NSButton>>>,
     /// True while the view's columns are being replaced, so delegate
@@ -674,6 +677,16 @@ define_class!(
         #[unsafe(method(quitProcess:))]
         fn quit_process(&self, _sender: Option<&AnyObject>) {
             quit::confirm(self);
+        }
+
+        #[unsafe(method(quitAndReopen:))]
+        fn quit_and_reopen(&self, _sender: Option<&AnyObject>) {
+            reopen::confirm(self);
+        }
+
+        #[unsafe(method(checkReopen:))]
+        fn check_reopen(&self, _sender: Option<&AnyObject>) {
+            reopen::check(self);
         }
 
         #[unsafe(method(selectView:))]
@@ -1204,6 +1217,7 @@ define_class!(
                 Some(action) if action == sel!(getInfo:) => info::can_open_selected(self),
                 Some(action) if action == sel!(getInfoClicked:) => info::can_open_clicked(self),
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
+                Some(action) if action == sel!(quitAndReopen:) => reopen::can_reopen(self),
                 Some(action) if action == sel!(searchWeb:) => {
                     let name = self.target_row().and_then(|row| web::row_name(self, row));
                     match name {
@@ -1273,6 +1287,7 @@ impl Controller {
             background: RefCell::new(None),
             timeline: Cell::new(Timeline::default()),
             pending_abandoned: RefCell::new(None),
+            pending_reopen: RefCell::new(None),
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
             syncing_view: Cell::new(false),
@@ -1348,6 +1363,18 @@ impl Controller {
         // SAFETY: the controller outlives the menu.
         unsafe { item.setTarget(Some(self)) };
         menu.addItem(&item);
+        // SAFETY: `quitAndReopen:` takes a sender, as actions do.
+        let reopen = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &ns(texts::QUIT_AND_REOPEN_MENU),
+                Some(sel!(quitAndReopen:)),
+                ns_string!(""),
+            )
+        };
+        // SAFETY: as above.
+        unsafe { reopen.setTarget(Some(self)) };
+        menu.addItem(&reopen);
         let never = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -1360,6 +1387,10 @@ impl Controller {
         unsafe { never.setTarget(Some(self)) };
         menu.addItem(&never);
         menu
+    }
+
+    pub(super) fn pending_reopen(&self) -> &RefCell<Option<reopen::Pending>> {
+        &self.ivars().pending_reopen
     }
 
     pub(crate) fn has_pending_abandoned(&self) -> bool {

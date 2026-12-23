@@ -23,7 +23,8 @@ use crate::sys::{self, Identity};
 
 /// Serializes spawning with the short window where pipes do not yet have
 /// close-on-exec set, so a parallel test's spawn cannot inherit another
-/// test's pipe ends.
+/// test's pipe ends. Every test here that starts a process takes it: the
+/// inherited end keeps open a pipe that the other test expects to close.
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn spawn_lock() -> MutexGuard<'static, ()> {

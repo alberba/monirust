@@ -35,6 +35,7 @@ use monirust::update::{self, UpdateInfo};
 
 use super::controller::Controller;
 use super::lang::ns;
+use super::reopen;
 use super::whats_new;
 
 const AUTO_KEY: &str = "CheckForUpdatesAutomatically";
@@ -747,6 +748,17 @@ pub fn present_alert(controller: &Controller, style: NSAlertStyle, title: &str, 
 }
 
 fn start_update(controller: &Controller, info: &UpdateInfo) {
+    // Updating ends by quitting this copy, and the reopening with it. None can
+    // start later: the update's own sheet stays open to the end.
+    if reopen::is_pending(controller) {
+        present_alert(
+            controller,
+            NSAlertStyle::Informational,
+            texts::NOT_UPDATED_YET.get(),
+            texts::UPDATE_AFTER_REOPEN.get(),
+        );
+        return;
+    }
     let Some(destination) = update::current_replaceable_bundle() else {
         present_available(controller, info);
         return;
@@ -1090,9 +1102,31 @@ pub fn open_new_copy(
     bundle: &Path,
     done: impl Fn(&Controller, Option<String>) + 'static,
 ) {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_argument(bundle)));
     let configuration = NSWorkspaceOpenConfiguration::new();
     configuration.setCreatesNewApplicationInstance(true);
+    open_with(controller, bundle, &configuration, done);
+}
+
+/// Opens the app at `bundle`, that one and no other with its identifier, or
+/// brings it to the front if it is open. Calls `done` as [`open_new_copy`].
+pub fn open_app(
+    controller: &Controller,
+    bundle: &Path,
+    done: impl Fn(&Controller, Option<String>) + 'static,
+) {
+    let configuration = NSWorkspaceOpenConfiguration::new();
+    configuration.setAllowsRunningApplicationSubstitution(false);
+    open_with(controller, bundle, &configuration, done);
+}
+
+fn open_with(
+    controller: &Controller,
+    bundle: &Path,
+    configuration: &NSWorkspaceOpenConfiguration,
+    done: impl Fn(&Controller, Option<String>) + 'static,
+) {
+    // Saying that it is a folder saves looking at the disk, which can wait.
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path_argument(bundle)), true);
     let this = controller.retain();
     let done = Rc::new(done);
     let handler = RcBlock::new(
@@ -1109,7 +1143,7 @@ pub fn open_new_copy(
     // SAFETY: the completion handler runs after Launch Services handles the request.
     NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
         &url,
-        &configuration,
+        configuration,
         Some(&handler),
     );
 }

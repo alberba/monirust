@@ -104,6 +104,7 @@ texts! {
     GET_INFO = "Get Info", "Obtener información";
     SEARCH_WEB = "Search the Web", "Buscar en internet";
     QUIT_PROCESS_MENU = "Quit Process…", "Salir del proceso…";
+    QUIT_AND_REOPEN_MENU = "Quit and Reopen…", "Salir y volver a abrir…";
     QUIT_ABANDONED_MENU = "Quit Abandoned Processes…", "Salir de los procesos abandonados…";
     NEVER_ABANDONED = "Never Mark as Abandoned", "No marcar nunca como abandonado";
     WINDOW = "Window", "Ventana";
@@ -203,6 +204,15 @@ texts! {
         "monirust vuelve a comprobar cada proceso seleccionado, le pide que se cierre y, si unos segundos después sigue en ejecución, fuerza su salida. Los cambios sin guardar pueden perderse.";
     ABANDONED_DONE = "Abandoned processes", "Procesos abandonados";
 
+    // --- Quit and Reopen ---
+    QUIT_AND_REOPEN = "Quit and Reopen", "Salir y volver a abrir";
+    APP_NOT_ASKED = "The app could not be asked to quit, and it is still running.",
+        "No se ha podido pedir a la app que se cierre, y sigue en ejecución.";
+    APP_CAME_BACK_INFO = "The copy you were asked about has already quit, and the new one was left open. To close it too, quit it again.",
+        "La copia por la que se te preguntaba ya se ha cerrado, y la nueva sigue abierta. Para cerrarla también, vuelve a salir de la app.";
+    APP_GONE = "The app has quit, but it is no longer in the folder it was opened from.",
+        "La app se ha cerrado, pero ya no está en la carpeta desde la que se abrió.";
+
     // --- Information sheet ---
     IDENTITY = "Identity and Origin", "Identidad y origen";
     PROVENANCE = "Signature and Provenance", "Firma y procedencia";
@@ -261,6 +271,9 @@ texts! {
         "Para actualizar a mano, ejecuta este comando en Terminal:";
     UP_TO_DATE = "monirust is up to date", "monirust está actualizado";
     DOWNLOADING = "Downloading and verifying the update…", "Descargando y verificando la actualización…";
+    NOT_UPDATED_YET = "The update has not started", "La actualización no ha empezado";
+    UPDATE_AFTER_REOPEN = "monirust is waiting for an app to quit so it can open it again, and updating would interrupt that. Try again in a moment.",
+        "monirust está esperando a que se cierre una app para volver a abrirla, y la actualización lo interrumpiría. Inténtalo de nuevo en un momento.";
     UPDATE_FAILED = "The update could not be installed", "No se ha podido instalar la actualización";
     NOT_FOUND = "GitHub has no published release at that address (HTTP 404).",
         "GitHub no tiene ninguna versión publicada en esa dirección (HTTP 404).";
@@ -308,6 +321,20 @@ messages! {
     minutes(minutes, seconds) = "{minutes}m {seconds}s", "{minutes} min {seconds} s";
     seconds(seconds) = "{seconds}s", "{seconds} s";
 
+    reopen_app_question(name) = "Quit “{name}” and open it again?", "¿Quieres salir de “{name}” y volver a abrir la app?";
+    app_came_back(name) = "“{name}” is open again", "“{name}” se ha vuelto a abrir";
+    reopen_app_info(seconds) =
+        "monirust asks the app to quit as it normally would, so it can ask you about unsaved changes, and opens it again once it has quit. If it is still running after {seconds} seconds, monirust stops waiting and does not open it again. Keep monirust open until then.",
+        "monirust pide a la app que se cierre de la forma habitual, para que pueda preguntarte por los cambios sin guardar, y vuelve a abrirla cuando se haya cerrado. Si pasados {seconds} segundos sigue en ejecución, monirust deja de esperar y no vuelve a abrirla. No cierres monirust hasta entonces.";
+    app_not_reopened(name) = "“{name}” was not reopened", "No se ha vuelto a abrir “{name}”";
+    app_still_running(seconds) =
+        "The app has not quit after {seconds} seconds; it may be waiting for you to answer a question. If it quits later, monirust will not open it again.",
+        "La app no se ha cerrado después de {seconds} segundos; puede que esté esperando a que respondas a una pregunta. Si se cierra más tarde, monirust no volverá a abrirla.";
+    app_quit_late(seconds) =
+        "The app has quit, but it took more than {seconds} seconds and monirust no longer opens it by itself.",
+        "La app se ha cerrado, pero ha tardado más de {seconds} segundos y monirust ya no la abre por su cuenta.";
+    app_not_opened(error) = "The app has quit, but macOS could not open it again: {error}",
+        "La app se ha cerrado, pero macOS no ha podido volver a abrirla: {error}";
     /// `language` is one of the names in the Language menu.
     reopen_question(language) = "Reopen monirust to change the language to “{language}”?",
         "¿Quieres volver a abrir monirust para cambiar el idioma a “{language}”?";
