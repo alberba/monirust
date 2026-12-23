@@ -83,6 +83,19 @@ impl Dictionary {
         unsafe { cf_string(value.cast::<c_void>()) }
     }
 
+    /// The dictionary under `key`.
+    pub fn dictionary(&self, key: &str) -> Option<Dictionary> {
+        let value = self.value(key)?;
+        // SAFETY: both are plain CoreFoundation type IDs.
+        if unsafe { CFGetTypeID(value) } != unsafe { CFDictionaryGetTypeID() } {
+            return None;
+        }
+        // SAFETY: `value` is a valid object; the +1 it gets here is released
+        // when the returned dictionary is dropped.
+        let raw = unsafe { CFRetain(value) };
+        Some(Dictionary { raw })
+    }
+
     pub fn bool(&self, key: &str) -> Option<bool> {
         let value = self.value(key)?;
         // SAFETY: both are plain CoreFoundation type IDs.
@@ -218,6 +231,7 @@ unsafe extern "C" {
     fn CFBooleanGetTypeID() -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
+    fn CFRetain(object: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
 }
 
@@ -251,6 +265,20 @@ mod tests {
         0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x68,
     ];
+
+    #[test]
+    fn a_dictionary_inside_outlives_the_one_it_was_in() {
+        let xml = r#"<plist version="1.0"><dict><key>Inner</key><dict>
+            <key>Label</key><string>lamp</string></dict><key>Label</key><string>x</string>
+            </dict></plist>"#;
+        let inner = {
+            let outer = parse(xml.as_bytes()).unwrap();
+            assert!(outer.dictionary("Label").is_none());
+            assert!(outer.dictionary("Missing").is_none());
+            outer.dictionary("Inner").unwrap()
+        };
+        assert_eq!(inner.string("Label").as_deref(), Some("lamp"));
+    }
 
     #[test]
     fn parses_xml_property_lists() {

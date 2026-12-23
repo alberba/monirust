@@ -15,6 +15,7 @@ use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
+use crate::known::{self, Area, Known};
 use crate::naming;
 use crate::nstat::{NetworkStatistics, ProcessTraffic};
 use crate::project::{self, Finder, Found, Repository, Worktree};
@@ -27,7 +28,7 @@ use crate::sys::{
 pub type GroupId = u64;
 
 /// Stable for the life of a project row; never reused. The same repository
-/// has one per app that works in it.
+/// has one per app that works in it, and so does each area of macOS.
 pub type ProjectId = u64;
 
 /// Samples between reads of a process's working folder (~10 s at the
@@ -36,6 +37,9 @@ const FOLDER_RECHECK_SAMPLES: u64 = 5;
 
 /// A repository and one of its worktrees.
 type Work = (Rc<Repository>, Rc<Worktree>);
+
+/// What puts a process in a project, and its worktree in a repository.
+type Place = (Topic, Option<Rc<Worktree>>);
 
 /// Longest line of ancestors followed.
 const MAX_ANCESTORS: usize = 64;
@@ -60,8 +64,11 @@ pub struct TrackedProcess {
     /// What it runs, when that says more than `name` (see [`naming`]).
     running: Option<String>,
     pub path: Option<String>,
+    /// What it does, for a macOS process we know.
+    pub known: Option<&'static Known>,
     pub group: GroupId,
-    /// Project the process works in, inside an app's group.
+    /// Project the process works in, inside an app's group, or its area in
+    /// the macOS group.
     pub project: Option<ProjectId>,
     /// Process of the same project whose row this one is folded in.
     pub holder: Option<pid_t>,
@@ -332,18 +339,51 @@ impl TrackedGroup {
     }
 }
 
-/// The processes of one app that work in one repository.
+/// What the processes of a project have in common.
+#[derive(Debug, Clone)]
+pub enum Topic {
+    /// The repository they work in, in an app's group.
+    Repository(Rc<Repository>),
+    /// What they do, in the macOS group.
+    Area(Area),
+}
+
+/// What tells the projects of a group apart.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum TopicKey {
+    Repository(String),
+    Area(Area),
+}
+
+/// The processes of one app that work in one repository, or those of macOS
+/// in one area.
 pub struct TrackedProject {
     pub id: ProjectId,
     pub group: GroupId,
     /// Repository name, with part of its path when another project of the
-    /// app has the same name.
+    /// app has the same name; an area's, in the window's language.
     pub name: String,
-    pub repository: Rc<Repository>,
+    pub topic: Topic,
     pub members: Vec<pid_t>,
     /// The worktrees its processes work in, and who does in each. Told apart
     /// by their branch when there are several.
     worktrees: Vec<(Rc<Worktree>, Vec<pid_t>)>,
+}
+
+impl TrackedProject {
+    pub fn repository(&self) -> Option<&Repository> {
+        match &self.topic {
+            Topic::Repository(repository) => Some(repository),
+            Topic::Area(_) => None,
+        }
+    }
+
+    pub fn area(&self) -> Option<Area> {
+        match self.topic {
+            Topic::Repository(_) => None,
+            Topic::Area(area) => Some(area),
+        }
+    }
 }
 
 /// A row directly under a group.
@@ -844,9 +884,10 @@ pub struct Monitor {
     processes: HashMap<pid_t, TrackedProcess>,
     groups: HashMap<GroupId, TrackedGroup>,
     by_key: HashMap<Key, GroupId>,
+    explanations: known::Finder,
     next_group: GroupId,
     projects: HashMap<ProjectId, TrackedProject>,
-    project_ids: HashMap<(GroupId, String), ProjectId>,
+    project_ids: HashMap<(GroupId, TopicKey), ProjectId>,
     next_project: ProjectId,
     finder: Finder,
     /// A process came, left or changed folder, group or parent since
@@ -1346,8 +1387,14 @@ impl Monitor {
                     id
                 }
             };
+            let mut known = None;
             if let Some(group) = self.groups.get_mut(&id) {
                 group.members.push(process.pid);
+                if group.kind() == Kind::System {
+                    known =
+                        self.explanations
+                            .find(process.pid, &process.name, process.path.as_deref());
+                }
             }
             self.processes.insert(
                 process.pid,
@@ -1357,6 +1404,7 @@ impl Monitor {
                     name: process.name,
                     running,
                     path: process.path,
+                    known,
                     group: id,
                     project: None,
                     holder: None,
@@ -1576,33 +1624,39 @@ impl Monitor {
             project.worktrees.clear();
         }
         let before = self.next_project;
-        let found: Vec<(pid_t, GroupId, Option<Work>)> = self
+        let found: Vec<(pid_t, GroupId, Option<Place>)> = self
             .processes
             .values()
-            .map(|process| (process.pid, process.group, self.repository_of(process)))
+            .map(|process| (process.pid, process.group, self.topic_of(process)))
             .collect();
-        for (pid, group, repository) in found {
-            let id = repository.map(|(repository, worktree)| {
-                let id = *self
-                    .project_ids
-                    .entry((group, repository.key.clone()))
-                    .or_insert_with(|| {
-                        self.next_project += 1;
-                        self.next_project - 1
-                    });
+        for (pid, group, topic) in found {
+            let id = topic.map(|(topic, worktree)| {
+                let (key, name) = match &topic {
+                    Topic::Repository(repository) => (
+                        TopicKey::Repository(repository.key.clone()),
+                        &*repository.name,
+                    ),
+                    Topic::Area(area) => (TopicKey::Area(*area), area.name().get()),
+                };
+                let id = *self.project_ids.entry((group, key)).or_insert_with(|| {
+                    self.next_project += 1;
+                    self.next_project - 1
+                });
                 let project = self.projects.entry(id).or_insert_with(|| TrackedProject {
                     id,
                     group,
-                    name: repository.name.clone(),
-                    repository,
+                    name: name.to_owned(),
+                    topic: topic.clone(),
                     members: Vec::new(),
                     worktrees: Vec::new(),
                 });
                 project.members.push(pid);
-                let worktrees = &mut project.worktrees;
-                match worktrees.iter_mut().find(|(known, _)| *known == worktree) {
-                    Some((_, pids)) => pids.push(pid),
-                    None => worktrees.push((worktree, vec![pid])),
+                if let Some(worktree) = worktree {
+                    let worktrees = &mut project.worktrees;
+                    match worktrees.iter_mut().find(|(known, _)| *known == worktree) {
+                        Some((_, pids)) => pids.push(pid),
+                        None => worktrees.push((worktree, vec![pid])),
+                    }
                 }
                 id
             });
@@ -1624,11 +1678,14 @@ impl Monitor {
         self.assign_holders();
     }
 
-    /// Folds each process of a project in the outermost one it comes from.
+    /// Folds each process of a repository in the outermost one it comes from.
+    /// In an area every process has its own row: which one started it says
+    /// little there.
     fn assign_holders(&mut self) {
         let mut folded: Vec<(pid_t, pid_t)> = self
             .projects
             .values()
+            .filter(|project| project.repository().is_some())
             .flat_map(|project| &project.members)
             .filter_map(|&pid| Some((pid, self.holder_of(&self.processes[&pid])?)))
             .collect();
@@ -1680,6 +1737,17 @@ impl Monitor {
         })
     }
 
+    /// What puts `process` in a project of its group: its area in the macOS
+    /// group, its repository in an app's.
+    fn topic_of(&self, process: &TrackedProcess) -> Option<Place> {
+        if self.groups.get(&process.group)?.kind() == Kind::System {
+            let area = process.known.map_or(Area::Other, |known| known.area);
+            return Some((Topic::Area(area), None));
+        }
+        let (repository, worktree) = self.repository_of(process)?;
+        Some((Topic::Repository(repository), Some(worktree)))
+    }
+
     /// The repository `process` works in: its own folder's or, failing that,
     /// its nearest ancestor's in the same app. The app's own main process has
     /// none, wherever it was started from, so quitting a project never quits
@@ -1723,16 +1791,19 @@ impl Monitor {
                 .is_none_or(|parent| parent.group != group.id)
     }
 
-    /// Names the projects of each app so that no two look the same.
+    /// Names the repositories of each app so that no two look the same. The
+    /// areas of macOS have different names already.
     fn name_projects(&mut self) {
         let mut by_group: HashMap<GroupId, Vec<ProjectId>> = HashMap::new();
         for project in self.projects.values() {
-            by_group.entry(project.group).or_default().push(project.id);
+            if project.repository().is_some() {
+                by_group.entry(project.group).or_default().push(project.id);
+            }
         }
         for ids in by_group.into_values() {
             let repositories: Vec<&Repository> = ids
                 .iter()
-                .map(|id| &*self.projects[id].repository)
+                .filter_map(|id| self.projects[id].repository())
                 .collect();
             let names = project::labels(&repositories);
             for (id, name) in ids.iter().zip(names) {
@@ -2571,12 +2642,18 @@ impl Monitor {
             })
             .collect();
         rows.sort_by(|(a, a_figures), (b, b_figures)| {
-            directed(
-                compare_figures(&a.name, a_figures, &b.name, b_figures, sort),
-                sort,
-            )
-            .then_with(|| compare_names(&a.name, &b.name))
-            .then(a.id.cmp(&b.id))
+            // The remainder comes last, whatever the order.
+            let is_other = |project: &TrackedProject| project.area() == Some(Area::Other);
+            is_other(a)
+                .cmp(&is_other(b))
+                .then_with(|| {
+                    directed(
+                        compare_figures(&a.name, a_figures, &b.name, b_figures, sort),
+                        sort,
+                    )
+                })
+                .then_with(|| compare_names(&a.name, &b.name))
+                .then(a.id.cmp(&b.id))
         });
         out.extend(rows.iter().map(|(project, _)| Member::Project(project.id)));
         out.extend(
@@ -2951,6 +3028,7 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
 mod tests {
     use super::*;
     use crate::abandoned::DescriptorKind;
+    use crate::lang::{self, Lang};
     use crate::test_support::{self, Stdio};
 
     fn descriptor_kinds(pid: pid_t) -> [DescriptorKind; 3] {
@@ -4299,6 +4377,10 @@ mod tests {
         memory: Option<u64>,
     ) {
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
+        let system = monitor.groups[&group].kind() == Kind::System;
+        let known = system
+            .then(|| known::find(pid, &name, Some(path)))
+            .flatten();
         monitor.processes.insert(
             pid,
             TrackedProcess {
@@ -4307,6 +4389,7 @@ mod tests {
                 name,
                 running: None,
                 path: Some(path.to_owned()),
+                known,
                 group,
                 project: None,
                 holder: None,
@@ -4917,7 +5000,8 @@ mod tests {
         work_in(&mut monitor, 6, "/w/blog");
         monitor.assign_projects();
         assert_eq!(monitor.process(6).unwrap().project, Some(blog));
-        assert_eq!(monitor.projects.len(), 1);
+        let repositories = monitor.projects.values();
+        assert_eq!(repositories.filter_map(|row| row.repository()).count(), 1);
     }
 
     #[test]
@@ -4943,13 +5027,176 @@ mod tests {
         // Not the browser itself, but a tool it started.
         monitor.processes.get_mut(&9).unwrap().path = Some("/opt/tool".to_owned());
         monitor.assign_projects();
-        assert_eq!(project_of(&monitor, 2), None, "macOS");
+        assert_eq!(project_of(&monitor, 2), Some("Other"), "an area of macOS");
         assert_eq!(project_of(&monitor, 10), None, "a program outside apps");
         assert_eq!(project_of(&monitor, 9), Some("shop"));
         assert_ne!(
             monitor.process(9).unwrap().project,
             monitor.process(6).unwrap().project
         );
+    }
+
+    /// The macOS group of `fake_monitor` with processes of three areas: two
+    /// unknown, one of them unreadable, and one that started another.
+    fn macos_monitor() -> Monitor {
+        let mut monitor = fake_monitor();
+        let more = [
+            (20, "/usr/sbin/mDNSResponder", Some(100)),
+            (21, "/usr/sbin/mDNSResponderHelper", None),
+            (22, "/usr/libexec/nobody-knows-this", None),
+        ];
+        for (pid, path, memory) in more {
+            add_process(&mut monitor, pid, 1, path, memory.map(|_| 2.0), memory);
+            monitor.groups.get_mut(&1).unwrap().members.push(pid);
+        }
+        monitor.processes.get_mut(&21).unwrap().ppid = 20;
+        let parent = monitor.process(20).unwrap().identity;
+        monitor.processes.get_mut(&21).unwrap().parent_identity = Some(parent);
+        monitor.assign_projects();
+        monitor.add_up();
+        monitor
+    }
+
+    fn areas(monitor: &Monitor, sort: Sort, filter: &str) -> Vec<(Area, GroupFigures)> {
+        let filter = Filter::new(filter);
+        let mut rows = Vec::new();
+        monitor.visible_children(1, sort, &filter, Hidden::default(), &mut rows);
+        rows.iter()
+            .map(|&row| {
+                let Member::Project(id) = row else {
+                    panic!("a macOS process outside its area: {row:?}");
+                };
+                let area = monitor.project(id).unwrap().area().unwrap();
+                let figures = monitor
+                    .visible_project_figures(id, &filter, Hidden::default())
+                    .unwrap();
+                (area, figures)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn areas_add_up_to_the_macos_group() {
+        let monitor = macos_monitor();
+        let rows = areas(&monitor, HIGHEST_CPU, "");
+        let group = monitor
+            .visible_group_figures(1, &Filter::default(), Hidden::default())
+            .unwrap();
+        assert_eq!(group.members, 6);
+        let total = |figure: fn(&GroupFigures) -> f64| -> f64 {
+            rows.iter().map(|(_, figures)| figure(figures)).sum()
+        };
+        assert_eq!(total(|area| area.members as f64), group.members as f64);
+        assert_eq!(
+            total(|area| area.unreadable as f64),
+            group.unreadable as f64
+        );
+        assert_eq!(
+            total(|area| area.readable_memory().unwrap_or(0) as f64),
+            group.readable_memory().unwrap() as f64
+        );
+        assert_eq!(
+            total(|area| f64::from(area.readable_cpu().unwrap_or(0.0))),
+            f64::from(group.readable_cpu().unwrap())
+        );
+        // An area with nothing readable shows no figure, not zero.
+        let monitor = {
+            let mut monitor = monitor;
+            monitor.processes.get_mut(&20).unwrap().memory = None;
+            monitor
+        };
+        let rows = areas(&monitor, HIGHEST_CPU, "");
+        let network = rows.iter().find(|(area, _)| *area == Area::Network);
+        assert_eq!(network.unwrap().1.readable_memory(), None);
+    }
+
+    #[test]
+    fn areas_sort_and_are_found_by_their_name_in_the_windows_language() {
+        let monitor = macos_monitor();
+        let order = |sort| -> Vec<Area> {
+            let rows = areas(&monitor, sort, "");
+            rows.into_iter().map(|(area, _)| area).collect()
+        };
+        assert_eq!(order(HIGHEST_CPU)[0], Area::Network);
+        let by_name = Sort {
+            column: Column::Name,
+            ascending: true,
+        };
+        assert_eq!(
+            order(by_name),
+            [Area::Diagnostics, Area::Network, Area::Other]
+        );
+        let found = areas(&monitor, HIGHEST_CPU, "network");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.members, 2, "every process of the area");
+        assert!(areas(&monitor, HIGHEST_CPU, "diagnóstico").is_empty());
+
+        let spanish = lang::with(Lang::Es, macos_monitor);
+        let found = areas(&spanish, HIGHEST_CPU, "diagnóstico");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, Area::Diagnostics);
+        assert!(areas(&spanish, HIGHEST_CPU, "network").is_empty());
+    }
+
+    #[test]
+    fn other_comes_last_in_every_order() {
+        let mut monitor = macos_monitor();
+        for (cpu, memory) in [(90.0, 1 << 40), (0.0, 0)] {
+            let other = monitor.processes.get_mut(&22).unwrap();
+            (other.cpu, other.memory) = (Some(cpu), Some(memory));
+            for column in [
+                Column::Name,
+                Column::Cpu,
+                Column::CpuTime,
+                Column::Threads,
+                Column::Memory,
+                Column::CompressedMemory,
+                Column::BytesWritten,
+                Column::BytesRead,
+                Column::WriteRate,
+                Column::ReadRate,
+                Column::SentBytes,
+                Column::ReceivedBytes,
+                Column::SentRate,
+                Column::ReceivedRate,
+                Column::Power,
+                Column::PreventingSleep,
+                Column::Processes,
+                Column::Pid,
+            ] {
+                for ascending in [true, false] {
+                    let rows = areas(&monitor, Sort { column, ascending }, "");
+                    let last = rows.last().unwrap().0;
+                    assert_eq!(last, Area::Other, "{column:?} {ascending}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn areas_keep_their_rows_and_do_not_fold_processes() {
+        let mut monitor = macos_monitor();
+        let network = monitor.process(20).unwrap().project;
+        assert_eq!(monitor.process(21).unwrap().project, network);
+        assert_eq!(monitor.process(21).unwrap().holder, None);
+        assert!(monitor.process(20).unwrap().held.is_empty());
+        monitor.assign_projects();
+        assert_eq!(monitor.process(20).unwrap().project, network);
+    }
+
+    #[test]
+    fn another_program_with_a_system_name_has_no_explanation() {
+        let mut monitor = macos_monitor();
+        add_process(&mut monitor, 30, 5, "/opt/tools/mDNSResponder", None, None);
+        // Even counted with macOS, only the file says whose it is.
+        add_process(&mut monitor, 31, 1, "/opt/tools/mDNSResponder", None, None);
+        monitor.assign_projects();
+        assert!(monitor.process(20).unwrap().known.is_some());
+        assert!(monitor.process(30).unwrap().known.is_none());
+        assert_eq!(monitor.process(30).unwrap().project, None);
+        assert!(monitor.process(31).unwrap().known.is_none());
+        let other = monitor.process(31).unwrap().project.unwrap();
+        assert_eq!(monitor.project(other).unwrap().area(), Some(Area::Other));
     }
 
     #[test]

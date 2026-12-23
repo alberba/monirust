@@ -21,6 +21,7 @@ use monirust::background::Sampler;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
+use monirust::known::Known;
 use monirust::lang::Text;
 use monirust::monitor::{
     Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary,
@@ -115,6 +116,8 @@ enum IconKey {
     Group(GroupId),
     /// One shared icon for projects.
     Project,
+    /// One shared icon for the areas of macOS.
+    Area,
     /// One shared icon for command-line programs.
     Executable,
 }
@@ -244,9 +247,13 @@ impl State {
                 let process = self.monitor.process(pid)?;
                 process
                     .abandoned_reason(sys::now_ns())
-                    .or_else(|| process.path.clone())
+                    .or_else(|| process_tooltip(process.known, process.path.as_deref()))
             }
-            Row::Project(id) => Some(self.monitor.project(id)?.repository.folder.clone()),
+            Row::Project(id) => self
+                .monitor
+                .project(id)?
+                .repository()
+                .map(|repository| repository.folder.clone()),
             Row::Group(_) => None,
         };
         if matches!(row, Row::Process(_)) {
@@ -511,15 +518,19 @@ impl State {
     fn icon(&mut self, row: Row) -> Option<Retained<NSImage>> {
         let id = match row {
             Row::Group(id) => id,
-            Row::Project(_) => {
-                if let Some(icon) = self.icons.get(&IconKey::Project) {
+            Row::Project(id) => {
+                let (key, symbol, description) = match self.monitor.project(id)?.area() {
+                    Some(_) => (IconKey::Area, ns_string!("square.grid.2x2"), texts::AREA),
+                    None => (IconKey::Project, ns_string!("folder"), texts::PROJECT),
+                };
+                if let Some(icon) = self.icons.get(&key) {
                     return Some(icon.clone());
                 }
                 let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
-                    ns_string!("folder"),
-                    Some(&ns(texts::PROJECT)),
+                    symbol,
+                    Some(&ns(description)),
                 )?;
-                self.icons.insert(IconKey::Project, icon.clone());
+                self.icons.insert(key, icon.clone());
                 return Some(icon);
             }
             Row::Process(_) | Row::Holder(_) => return None,
@@ -554,7 +565,7 @@ impl State {
         self.shown.retain(|row, _| exists(row));
         self.icons.retain(|key, _| match *key {
             IconKey::Group(id) => monitor.group(id).is_some(),
-            IconKey::Executable | IconKey::Project => true,
+            IconKey::Executable | IconKey::Project | IconKey::Area => true,
         });
     }
 }
@@ -2238,9 +2249,33 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
     }
 }
 
+/// What a process does, if known, and its file.
+fn process_tooltip(known: Option<&Known>, path: Option<&str>) -> Option<String> {
+    let lines: Vec<&str> = known
+        .map(|known| known.text.get())
+        .into_iter()
+        .chain(path)
+        .collect();
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::shown_age;
+    use monirust::known;
+    use monirust::lang::{self, Lang};
+
+    use super::{process_tooltip, shown_age};
+
+    #[test]
+    fn a_tooltip_explains_a_known_process_above_its_path() {
+        let path = "/sbin/launchd";
+        let known = known::find(1, "launchd", Some(path));
+        let shown = lang::with(Lang::Es, || process_tooltip(known, Some(path)));
+        let sentence = known.unwrap().text.es;
+        assert_eq!(shown, Some(format!("{sentence}\n{path}")));
+        assert_eq!(process_tooltip(None, Some(path)).as_deref(), Some(path));
+        assert_eq!(process_tooltip(None, None), None);
+    }
 
     #[test]
     fn shown_age_changes_only_with_its_text() {

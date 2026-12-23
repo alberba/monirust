@@ -257,11 +257,15 @@ pub(crate) fn user_facing_bundle(path: &str) -> Option<&str> {
     bundle_path(path).filter(|&bundle| bundle == FINDER || !bundle.starts_with("/System/Library/"))
 }
 
+pub(crate) fn is_system_path(path: &str) -> bool {
+    SYSTEM_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+}
+
 fn is_system(process: &Process, current_uid: u32) -> bool {
     match &process.path {
-        Some(path) => SYSTEM_PREFIXES
-            .iter()
-            .any(|prefix| path.starts_with(prefix)),
+        Some(path) => is_system_path(path),
         // Without a path all we know is the owner.
         None => process.uid != current_uid,
     }

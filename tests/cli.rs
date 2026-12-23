@@ -683,3 +683,31 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
         assert!(!output.contains("hunter2"));
     }
 }
+
+#[test]
+fn macos_processes_have_an_area_and_an_explanation_in_english() {
+    // launchd is always there, and always pid 1.
+    let launchd = run_cli(&["inspect", "1", "--json"]);
+    let body = stdout(&launchd);
+    assert!(body.contains("\"area\":\"System\""), "{body}");
+    assert!(
+        body.contains("\"explanation\":{\"text\":\"Starts and manages"),
+        "{body}"
+    );
+    assert!(body.contains("\"source\":\"monirust\""), "{body}");
+    assert!(body.contains("\"reference\":\"launchd(8)\""), "{body}");
+
+    let sleep = SleepGuard::spawn();
+    let other = run_cli(&["inspect", &sleep.pid().to_string(), "--json"]);
+    let body = stdout(&other);
+    assert!(body.contains("\"area\":null"), "{body}");
+    assert!(body.contains("\"explanation\":null"), "{body}");
+
+    let list = run_cli(&["list", "--json", "--filter", "launchd"]);
+    let body = stdout(&list);
+    assert!(
+        body.contains("\"projects\":[],\"areas\":[{\"name\":\"System\","),
+        "{body}"
+    );
+    assert!(body.contains("\"area\":\"System\""), "{body}");
+}
