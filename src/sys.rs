@@ -1827,12 +1827,14 @@ mod tests {
         for length in 1..=8 {
             let link = folder.join("x".repeat(length));
             std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
+            let guard = crate::test_support::spawn_lock();
             let mut child = std::process::Command::new(&link)
                 .arg0("")
                 .args(["-u", "-"])
                 .stdin(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
+            drop(guard);
             let pid = child.id() as pid_t;
             let strings = process_strings(pid);
             let all = arguments(pid);
