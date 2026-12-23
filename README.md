@@ -159,7 +159,9 @@ at 0, like the time before the first sample, except for memory pressure,
 which sleep does not empty: it is bridged like a gap. While the window is
 hidden the Energy graph misses more of the energy of processes that start and
 exit quickly, such as a build's, so it can step down when the window is hidden
-and up when it is shown again with no change in the load. They are continuous areas rather than a
+and up when it is shown again with no change in the load.
+
+The graphs are continuous areas rather than a
 cliff at the first sample: the part before the first sample is flat at 0 from
 the left edge and rises to the first value with the normal slope, a gap in the
 history is bridged by linear interpolation, and a gap at the newest end holds

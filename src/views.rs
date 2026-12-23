@@ -823,6 +823,19 @@ mod tests {
     }
 
     #[test]
+    fn only_memory_pressure_leaves_a_gap_while_asleep() {
+        assert_eq!(GraphKind::Memory.spec().asleep, Asleep::Gap);
+        for kind in [
+            GraphKind::Cpu,
+            GraphKind::Disk,
+            GraphKind::Network,
+            GraphKind::Power,
+        ] {
+            assert_eq!(kind.spec().asleep, Asleep::Zero);
+        }
+    }
+
+    #[test]
     fn graph_readings_come_from_the_summary() {
         let fresh = Needs {
             system_cpu: true,
