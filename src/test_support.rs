@@ -12,6 +12,7 @@ use std::ffi::{CString, c_char, c_void};
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
+use std::process::{Child, Command};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -23,14 +24,21 @@ use crate::sys::{self, Identity};
 
 /// Serializes spawning with the short window where pipes do not yet have
 /// close-on-exec set, so a parallel test's spawn cannot inherit another
-/// test's pipe ends. Every test here that starts a process takes it: the
-/// inherited end keeps open a pipe that the other test expects to close.
+/// test's pipe ends: the inherited end keeps open a pipe that the other
+/// test expects to close. Most tests take it through [`spawn`].
 static SPAWN_LOCK: Mutex<()> = Mutex::new(());
 
 pub fn spawn_lock() -> MutexGuard<'static, ()> {
     SPAWN_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Starts `command` without inheriting the pipes of a parallel test.
+#[expect(clippy::disallowed_methods, reason = "takes the lock")]
+pub fn spawn(command: &mut Command) -> Child {
+    let _guard = spawn_lock();
+    command.spawn().expect("spawn child")
 }
 
 unsafe extern "C" {
@@ -231,6 +239,7 @@ pub fn spawn_orphan(bundle_id: Option<&str>, stdio: Stdio) -> Orphan {
 }
 
 /// Like [`spawn_orphan`], running the ignored test `helper` in the child.
+#[expect(clippy::disallowed_methods, reason = "takes the lock")]
 pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) -> Orphan {
     let _spawn_guard = spawn_lock();
     // Input pipe: child reads fd 0, parent closes the write end.
