@@ -67,8 +67,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   and the machine's memory figures; Disk adds Bytes Written and Bytes Read per
   process (since it started), Write/s and Read/s over the last interval, and
   the machine's disk throughput and totals; Network adds bytes sent and
-  received and their rates per second, per process and app. The whole machine
-  stays below the table.
+  received and their rates per second, per process and app; Energy adds the
+  average power each process and app draws, in watts. The whole machine stays
+  below the table.
 - **The whole machine at a glance.** Each view has its own bottom panel: CPU
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
@@ -82,9 +83,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 
 ## Views
 
-The toolbar's All / CPU / Memory / Disk / Network selector (also View › All /
-CPU / Memory / Disk / Network, ⌘1, ⌘2, ⌘3, ⌘4, ⌘5) shows the same processes
-in five ways. It sits centred in the toolbar as in Activity Monitor, moving
+The toolbar's All / CPU / Memory / Disk / Network / Energy selector (also
+View › All / CPU / Memory / Disk / Network / Energy, ⌘1 to ⌘6) shows the same
+processes in six ways. It sits centred in the toolbar as in Activity Monitor, moving
 into the toolbar's overflow menu when the window is too narrow:
 
 | View | Columns | Bottom panel |
@@ -94,6 +95,7 @@ into the toolbar's overflow menu when the window is too narrow:
 | **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure graph |
 | **Disk** | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | Data Read/s, Data Written/s, Data Read, Data Written; disk throughput graph |
 | **Network** | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | Sent/s, Received/s, Data Sent, Data Received; network rate graph |
+| **Energy** | Name, Power, Processes, PID | Processes, Apps |
 
 Group rows still sum their processes. Each view remembers its own sort, column
 widths and order, and the selected view is remembered between launches.
@@ -117,6 +119,16 @@ after a view that did not read the counters, is only a baseline: rates show
 "—" rather than a spike or an average over the gap, while the cumulative byte
 totals stay current. Processes owned by other users and any figure macOS does
 not disclose show "—".
+
+Power is the real average a process drew over the last interval, in watts,
+from the kernel's per-process energy counter; an app's is the sum of its
+processes. It covers the processor energy macOS charges to the process, not
+the display, the graphics processor or the radios, and it is not Activity
+Monitor's Energy Impact, a private score with no unit. The counter is read
+only while the Energy view is shown. The first sample after launch, after the
+window was hidden, after another view or for a new process is only a
+baseline, so it shows "—" rather than a spike. `0.00 W` is a measured figure
+below 0.005 W.
 
 The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start again from a zero baseline after the window becomes
@@ -255,7 +267,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 
 | Action | How |
 | --- | --- |
-| Switch views | The centred All / CPU / Memory / Disk / Network selector in the toolbar, or View › All / CPU / Memory / Disk / Network (⌘1, ⌘2, ⌘3, ⌘4, ⌘5) |
+| Switch views | The centred All / CPU / Memory / Disk / Network / Energy selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy (⌘1 to ⌘6) |
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name or a PID |
@@ -469,7 +481,7 @@ carry. Rule 6 is where an unknown process stands out on its own row.
 
 - **System processes show no usage figures.** monirust runs without root, and
   macOS only exposes per-process CPU, CPU Time, Threads, memory, Compressed
-  Memory and disk bytes read and written for your own processes. Processes
+  Memory, disk bytes read and written and power for your own processes. Processes
   owned by root or other users are still listed and grouped, with "—" in the
   usage columns; a group that mixes both shows the sum of the readable ones.
   If IOKit exposes no block-storage statistics, the Disk view's machine figures
@@ -493,6 +505,9 @@ carry. Rule 6 is where an unknown process stands out on its own row.
   Network view started; they reset when the view is left or the window is
   hidden. The first sample after showing the view or a new process shows totals
   and "—" for rates until the next sample.
+- **Intel Macs show no power figures.** Their kernel does not count energy per
+  process, so the Energy view's Power column shows "—" for every process, as it
+  does on a macOS too old to have the counter.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.
