@@ -43,6 +43,9 @@ disable <label> stops a user agent now and keeps it from starting again:
 enable <label> undoes it:
   launchctl enable gui/<uid>/<label>
   launchctl bootstrap gui/<uid> <plist>          (when currently not loaded)
+An item that is still stopping is waited for, up to 8 seconds; if it has not
+stopped by then nothing is changed (reason still_stopping, exit 1). Success
+means that launchd has it loaded afterwards.
 
 Both accept --dry-run, which prints the exact launchctl commands and runs
 none of them. Nothing on disk is edited or deleted. Only the current user's
@@ -70,7 +73,7 @@ JSON (--json), schema_version 1:
                             commands[], applied_commands[], exit_code
                   status: disabled | enabled | refused | not_found | failed
                   reason: null | machine_wide | apple | unsafe_label | plist_mismatch |
-                          not_found | launchctl_failed |
+                          not_found | launchctl_failed | still_stopping |
                           disable_override_set | enable_override_set
                   commands[] are the planned commands; applied_commands[]
                   lists those that actually succeeded (empty with --dry-run).
@@ -84,11 +87,13 @@ JSON (--json), schema_version 1:
 
 Exit codes:
   0  list succeeded, or every change was done (or previewed with --dry-run)
-  1  label not found, launchctl failed, or loaded plist mismatch
+  1  label not found, launchctl failed, loaded plist mismatch, or item still
+     stopping
   2  usage error
   3  refused: machine-wide item (in /Library), or home inside /Library
   4  refused: Apple's item (in /System/Library), or home inside
      /System/Library
+  5  refused: label that is not a plain name
 When several labels are given, the exit code is that of the first failure in
 command-line order.
 

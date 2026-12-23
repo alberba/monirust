@@ -1902,6 +1902,7 @@ mod tests {
 
     #[test]
     fn a_real_process_without_arguments_has_none() {
+        let _guard = crate::test_support::spawn_lock();
         let mut pid: pid_t = 0;
         let mut attributes: libc::posix_spawnattr_t = std::ptr::null_mut();
         let nothing: [*mut libc::c_char; 1] = [std::ptr::null_mut()];

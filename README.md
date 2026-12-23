@@ -529,7 +529,10 @@ gui/<uid>/<label>` reports the user's plist (canonicalised); otherwise it
 refuses with reason `plist_mismatch` and changes nothing. If `disable` succeeds
 but `bootout` fails, the result is `failed` with reason `disable_override_set`,
 `applied_commands` lists the commands that took effect, and the message says
-the disable override is already in place and how to roll it back. `inspect`
+the disable override is already in place and how to roll it back. `enable` waits
+up to 8 seconds for an item that is still stopping; if it has not stopped by
+then nothing is changed (`failed`, reason `still_stopping`). It reports success
+only if `launchd` has the item loaded afterwards. `inspect`
 names the launch item that started a process when it can find one.
 
 `cargo install --path .` installs both `monirust` and `monirust-cli`.

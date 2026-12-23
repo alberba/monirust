@@ -246,6 +246,7 @@ fn failure_text(result: &ActionResult) -> String {
         Some("enable_override_set") => texts::ITEM_HALF_ON,
         Some("machine_wide" | "apple" | "plist_mismatch") => texts::ITEM_MISMATCH,
         Some("not_found") => texts::ITEM_GONE,
+        Some("still_stopping") => texts::ITEM_STILL_STOPPING,
         Some("changed_since_listed") => texts::ITEM_CHANGED,
         Some("unsafe_label") => texts::ITEM_UNSAFE_LABEL,
         _ => texts::ITEM_NOT_CHANGED,
@@ -513,6 +514,10 @@ struct Ivars {
     ticks: RefCell<HashSet<Key>>,
     /// The switch that was pressed; no other can be until the list is read.
     changing: RefCell<Option<Change>>,
+    /// How many more times what is still stopping is looked at, and whether the
+    /// next one is on its way.
+    looks: Cell<u32>,
+    waiting: Cell<bool>,
 }
 
 define_class!(
@@ -624,6 +629,8 @@ impl CleanUp {
             open: RefCell::default(),
             rows: RefCell::default(),
             changing: RefCell::new(None),
+            looks: Cell::new(0),
+            waiting: Cell::new(false),
         });
         // SAFETY: NSObject's `init` has this signature.
         let this: Retained<Self> = unsafe { msg_send![super(this), init] };
@@ -697,7 +704,7 @@ impl CleanUp {
                     let info = texts::still_as_it_was(names.join(", "));
                     sheet.say_unchanged(&change, &info);
                 }
-                sheet.wait_for_stopping(STOPPING_LOOKS);
+                sheet.watch_stopping();
             });
         });
     }
@@ -710,9 +717,16 @@ impl CleanUp {
         self.show(Section::Startup);
     }
 
-    /// Looks again in a while, up to `looks` times, if something that was
-    /// turned off is still running: macOS stops it by force in the end.
-    fn wait_for_stopping(&self, looks: u32) {
+    /// Looks again every so often, for a time from now, while something that
+    /// was turned off is still running: macOS stops it by force in the end.
+    fn watch_stopping(&self) {
+        self.ivars().looks.set(STOPPING_LOOKS);
+        self.look_again();
+    }
+
+    fn look_again(&self) {
+        let ivars = self.ivars();
+        let looks = ivars.looks.get();
         let is_stopping = self
             .ivars()
             .startup
@@ -720,9 +734,11 @@ impl CleanUp {
             .rows
             .iter()
             .any(|thing| thing.mine && thing.parts.iter().any(Part::is_stopping));
-        if !is_stopping || looks == 0 {
+        if !is_stopping || looks == 0 || ivars.waiting.get() {
             return;
         }
+        ivars.looks.set(looks - 1);
+        ivars.waiting.set(true);
         let this = self.retain();
         in_background(
             || {
@@ -731,14 +747,13 @@ impl CleanUp {
             },
             move |read| {
                 if_open(&this, |sheet| {
-                    // A switch pressed meanwhile reads the list by itself.
-                    if sheet.ivars().changing.borrow().is_some() {
-                        return;
-                    }
-                    if let Some(Ok(things)) = read {
+                    sheet.ivars().waiting.set(false);
+                    // What a pressed switch asks about stays as it is.
+                    let is_changing = sheet.ivars().changing.borrow().is_some();
+                    if let Some(Ok(things)) = read.filter(|_| !is_changing) {
                         sheet.show_installed(Ok(things));
                     }
-                    sheet.wait_for_stopping(looks - 1);
+                    sheet.look_again();
                 });
             },
         );
@@ -1113,6 +1128,7 @@ impl CleanUp {
                 // Puts the switch back.
                 this.ivars().changing.replace(None);
                 this.show(Section::Startup);
+                this.watch_stopping();
             }
         });
         alert.beginSheetModalForWindow_completionHandler(self.window(), Some(&handler));

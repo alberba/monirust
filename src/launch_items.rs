@@ -552,6 +552,16 @@ pub fn parse_item_path(output: &str) -> Option<String> {
     None
 }
 
+/// Whether `launchctl print` says that a job has been told to stop and has not
+/// yet: `state = SIGTERMed`, for instance.
+pub fn is_stopping(output: &str) -> bool {
+    // The job's own state comes first; those of its parts are further in.
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("state = "))
+        .is_some_and(|state| state.starts_with("SIG"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

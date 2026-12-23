@@ -259,11 +259,19 @@ pub fn leftovers(abandoned: Vec<Item>, candidates: Vec<Item>) -> Vec<Item> {
 }
 
 /// The rows of Unknown: what is also abandoned is told as such there too, as
-/// its tick is the same in both sections and quitting it may use force.
+/// its tick is the same in both sections and quitting it may use force. It
+/// keeps why it is unknown: in its row, and before the rest in its details.
 pub fn unknown_rows(unknown: Vec<Item>, abandoned: &[Item]) -> Vec<Item> {
     let as_abandoned = |item: Item| {
         let same = abandoned.iter().find(|other| other.key() == item.key());
-        same.cloned().unwrap_or(item)
+        match same {
+            Some(same) => Item {
+                why: item.why,
+                reasons: format!("{}. {}", item.reasons, same.reasons),
+                ..same.clone()
+            },
+            None => item,
+        }
     };
     unknown.into_iter().map(as_abandoned).collect()
 }
@@ -647,6 +655,19 @@ mod tests {
     }
 
     #[test]
+    fn what_runs_another_program_by_then_is_left_alone() {
+        let orphan = test_support::spawn_orphan_with(
+            Some("com.apple.finder"),
+            Stdio::ClosedPipes,
+            "test_support::changing_sleeper",
+        );
+        assert_eq!(outcomes(&[item(&orphan, true)]), [Outcome::Skipped]);
+        let now = sys::identity(orphan.pid).expect("still running");
+        assert_eq!(now.unique_id, orphan.identity.unique_id);
+        assert_ne!(now.version, orphan.identity.version);
+    }
+
+    #[test]
     fn what_has_exited_is_reported_as_gone() {
         let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
         let item = item(&orphan, true);
@@ -772,8 +793,8 @@ mod tests {
             },
             owner: None,
             memory: None,
-            reasons: String::new(),
-            why: String::new(),
+            reasons: format!("All {pid} {abandoned}"),
+            why: format!("why {pid} {abandoned}"),
             path: None,
             signature: None,
             blocked,
@@ -787,6 +808,8 @@ mod tests {
             ],
             &abandoned,
         );
+        assert_eq!(unknown[0].why, "why 11 false");
+        assert_eq!(unknown[0].reasons, "All 11 false. All 11 true");
         // In both sections: the same tick, and both rows warn of the force.
         assert!(unknown[0].may_be_forced());
         assert!(!unknown[1].may_be_forced());
@@ -826,7 +849,10 @@ mod tests {
             },
             ..item(&orphan, false)
         };
-        let other = group.members.iter().find(|&&pid| pid != orphan.pid);
+        // Not the orphan of a test that runs at the same time and may end.
+        let own = std::env::current_exe().expect("current test executable");
+        let is_app = |pid| sys::path(pid).is_some_and(|path| std::path::Path::new(&path) != own);
+        let other = group.members.iter().find(|&&pid| is_app(pid));
         let mut safety = Safety::current();
         safety.ancestors.insert(*other.expect("the app itself"));
         let reports = quit_as(&[app], &Ignored::default(), &safety);

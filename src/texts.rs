@@ -206,7 +206,7 @@ texts! {
     UNKNOWN = "Unknown", "Desconocidos";
     STARTUP = "Startup", "Inicio automático";
     LEFTOVERS_INFO = "Programs still running after the app that opened them quit, or using a lot of memory without doing anything. Being here does not mean you should quit them. Only those that an app has clearly left behind start ticked.",
-        "Programas que siguen en marcha aunque se cerró la app que los abrió, o que ocupan mucha memoria sin hacer nada. Que algo esté aquí no significa que debas cerrarlo. Solo aparece marcado lo que una app ha dejado atrás sin duda.";
+        "Programas que siguen en marcha aunque se cerró la app que los abrió, o que ocupan mucha memoria sin hacer nada. Que algo esté aquí no significa que debas cerrarlo. Solo empiezan marcados los programas que una app dejó en marcha al cerrarse y que ya no usa nadie.";
     UNKNOWN_INFO = "Programs that are not part of any app or of macOS, or that have something unusual about them. Many are tools you use yourself: being here does not mean you should quit them.",
         "Programas que no forman parte de ninguna app ni de macOS, o que tienen algo poco habitual. Muchos son herramientas que usas tú: que algo esté aquí no significa que debas cerrarlo.";
     STARTUP_INFO = "Things that start by themselves when the Mac starts up or when you log in.",
@@ -271,7 +271,7 @@ texts! {
     WARN_TEMPORARY = "Kept in a temporary folder, which is unusual for a program", "Está en una carpeta temporal, algo raro en un programa";
     WARN_DOWNLOADS = "Kept in a Downloads folder, which is unusual for a program", "Está en una carpeta de descargas, algo raro en un programa";
     WARN_HIDDEN = "Kept in a hidden folder, which is unusual for a program", "Está en una carpeta oculta, algo raro en un programa";
-    WARN_SCRIPT = "Script; its author cannot be verified", "Script; no se puede verificar quién lo ha escrito";
+    WARN_SCRIPT = "Script; its author cannot be verified", "Es una lista de órdenes; no se puede verificar quién la ha escrito";
     WARN_GONE = "Its program is no longer on this Mac: it does nothing", "Su programa ya no está en el Mac: no hace nada";
     WARN_NO_PROGRAM = "It does not say which program to start: it does nothing", "No indica qué programa abrir: no hace nada";
 
@@ -310,11 +310,13 @@ texts! {
     ITEM_CHANGED = "Its file has changed since this list was read, so nothing was changed.",
         "Su archivo ha cambiado después de leer esta lista, así que no se ha cambiado nada.";
     ITEM_UNSAFE_LABEL = "Cannot be changed here: macOS could mistake its identifier for that of something else",
-        "No se puede cambiar aquí: macOS podría confundir su identificador con el de otra cosa";
+        "No se puede cambiar aquí: macOS podría confundir su nombre interno con el de otra cosa";
     ITEM_GONE = "It is no longer there, so nothing was changed.", "Ya no está, así que no se ha cambiado nada.";
     ITEM_NOT_CHANGED = "Nothing was changed.", "No se ha cambiado nada.";
     ITEM_HALF_OFF = "It will not start by itself again after you log out or restart, but it could not be stopped now.",
         "No volverá a ponerse en marcha por su cuenta cuando cierres sesión o reinicies, pero no se ha podido detener ahora.";
+    ITEM_STILL_STOPPING = "It is still stopping, so it could not be turned on yet. Try again in a few seconds.",
+        "Todavía se está deteniendo, así que aún no se ha podido activar. Vuelve a intentarlo en unos segundos.";
     ITEM_HALF_ON = "It can start by itself again the next time you log in, but not until then.",
         "Podrá volver a ponerse en marcha por su cuenta la próxima vez que inicies sesión, pero no antes.";
 

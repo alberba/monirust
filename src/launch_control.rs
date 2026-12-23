@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::launch_items::{self as rules, LaunchItem, Reason, Refusal, Resolution, Scope};
 use crate::signature::{Signature, SignatureCache};
@@ -35,8 +36,38 @@ impl Action {
     }
 }
 
+/// How long turning an item on waits for it to finish stopping, and how often
+/// it looks. By default launchd stops by force what has not closed in 5 s.
+const STOP_WAIT: Duration = Duration::from_secs(8);
+const STOP_LOOK: Duration = Duration::from_millis(200);
+
+/// What a change asks of launchd, so that tests can stand in for it.
+trait Launchctl {
+    /// What `launchctl print` says of a job, if it is loaded.
+    fn print(&mut self, target: &str) -> Option<String>;
+    fn run(&mut self, spec: &CommandSpec) -> Result<(), String>;
+    fn pause(&mut self, time: Duration);
+}
+
+struct RealLaunchctl;
+
+impl Launchctl for RealLaunchctl {
+    fn print(&mut self, target: &str) -> Option<String> {
+        launchctl_output(&["print", target])
+    }
+
+    fn run(&mut self, spec: &CommandSpec) -> Result<(), String> {
+        run_command(spec)
+    }
+
+    fn pause(&mut self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
 /// The jobs launchd has loaded and its overrides, for the user and the machine.
 struct LaunchctlState {
+    launchctl: Box<dyn Launchctl>,
     /// Whether launchd answered for the user's jobs and for the machine's.
     gui_read: bool,
     system_read: bool,
@@ -52,6 +83,7 @@ fn load_state(uid: u32) -> LaunchctlState {
     let (gui_read, system_read) = (gui.is_some(), system.is_some());
     let (gui, system) = (gui.unwrap_or_default(), system.unwrap_or_default());
     LaunchctlState {
+        launchctl: Box::new(RealLaunchctl),
         gui_read,
         system_read,
         gui_services: rules::parse_services(&gui),
@@ -153,7 +185,15 @@ pub fn list(
     scopes: &[Scope],
     may_look: impl Fn(&str) -> bool,
 ) -> Vec<ListedItem> {
-    let state = load_state(uid);
+    list_in(&load_state(uid), home, scopes, may_look)
+}
+
+fn list_in(
+    state: &LaunchctlState,
+    home: &str,
+    scopes: &[Scope],
+    may_look: impl Fn(&str) -> bool,
+) -> Vec<ListedItem> {
     let items = rules::discover_in(home, scopes);
     let mut cache = SignatureCache::default();
     items
@@ -162,9 +202,14 @@ pub fn list(
             let program = item.program.as_deref();
             let checked = program.is_none_or(&may_look);
             let exists = checked && program.is_some_and(rules::program_exists);
-            let signature = program.and_then(|program| exists.then(|| cache.get(program).clone()));
+            // Reading anything else, such as a pipe, could wait for ever.
+            let signature = program
+                .filter(|program| checked && Path::new(program).is_file())
+                .map(|program| cache.get(program).clone());
             let reasons = match program {
-                Some(program) if !checked => rules::classify_path(program),
+                Some(program) if !checked || (exists && signature.is_none()) => {
+                    rules::classify_path(program)
+                }
                 _ => rules::classify_program(program, exists, signature.as_ref()),
             };
             let (read, services, disabled_map) = if item.scope.is_gui() {
@@ -364,7 +409,25 @@ fn change_item(
     home: &str,
 ) -> ActionResult {
     let target = format!("gui/{uid}/{}", item.label);
-    let print_output = launchctl_output(&["print", &target]);
+    let mut print_output = state.launchctl.print(&target);
+    // It counts as loaded until it has stopped, and then it no longer is.
+    let is_stopping = |output: &Option<String>| output.as_deref().is_some_and(rules::is_stopping);
+    let mut will_unload = false;
+    if action == Action::Enable && is_stopping(&print_output) {
+        will_unload = dry_run;
+        let mut waited = Duration::ZERO;
+        while !dry_run && is_stopping(&print_output) {
+            if waited >= STOP_WAIT {
+                return still_stopping_result(item);
+            }
+            state.launchctl.pause(STOP_LOOK);
+            waited += STOP_LOOK;
+            print_output = state.launchctl.print(&target);
+        }
+        if print_output.is_none() {
+            state.gui_services.remove(&item.label);
+        }
+    }
     let reported = print_output.as_deref().and_then(rules::parse_item_path);
     let loaded = state.gui_services.contains_key(&item.label) || print_output.is_some();
     if loaded
@@ -380,12 +443,12 @@ fn change_item(
         Action::Disable => {
             specs.push(CommandSpec::new(vec!["disable".to_owned(), target.clone()]));
             if loaded {
-                specs.push(CommandSpec::new(vec!["bootout".to_owned(), target]));
+                specs.push(CommandSpec::new(vec!["bootout".to_owned(), target.clone()]));
             }
         }
         Action::Enable => {
-            specs.push(CommandSpec::new(vec!["enable".to_owned(), target]));
-            if !loaded {
+            specs.push(CommandSpec::new(vec!["enable".to_owned(), target.clone()]));
+            if !loaded || will_unload {
                 specs.push(CommandSpec::new(vec![
                     "bootstrap".to_owned(),
                     domain,
@@ -415,7 +478,22 @@ fn change_item(
     if dry_run {
         return result;
     }
-    let applied = match run_specs(&specs, run_command) {
+    let launchctl = &mut state.launchctl;
+    let outcome = run_specs(&specs, |spec| launchctl.run(spec)).and_then(|applied| {
+        // Only what launchd says afterwards tells whether it is on.
+        let mut is_on = || {
+            let output = launchctl.print(&target);
+            output.is_some() && !is_stopping(&output)
+        };
+        if action == Action::Disable || is_on() {
+            return Ok(applied);
+        }
+        Err(SpecFailure {
+            error: format!("launchd does not have '{}' loaded", item.label),
+            applied,
+        })
+    });
+    let applied = match outcome {
         Ok(applied) => applied,
         Err(failure) => {
             let (reason, message) = failure_outcome(action, &item.label, &failure);
@@ -490,6 +568,24 @@ fn failure_outcome(
             failure.applied.join("; ")
         ),
     )
+}
+
+fn still_stopping_result(item: &LaunchItem) -> ActionResult {
+    ActionResult {
+        label: item.label.clone(),
+        plist: Some(item.plist.clone()),
+        scope: Some(item.scope),
+        status: "failed",
+        reason: Some("still_stopping"),
+        message: format!(
+            "'{}' is still stopping, so it could not be enabled yet; nothing was changed, try again in a few seconds",
+            item.label
+        ),
+        detail: None,
+        commands: Vec::new(),
+        applied_commands: Vec::new(),
+        exit_code: 1,
+    }
 }
 
 fn loaded_mismatch_result(item: &LaunchItem, reported: Option<&str>, home: &str) -> ActionResult {
@@ -575,7 +671,9 @@ fn not_found_result(label: &str) -> ActionResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::fs;
+    use std::rc::Rc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     struct TempHome {
@@ -625,8 +723,34 @@ mod tests {
         path
     }
 
+    /// Stands in for `launchctl`: tests never run the real one.
+    #[derive(Default)]
+    struct Fake {
+        /// What `print` says each time, in order; then the last one for ever.
+        prints: Vec<Option<String>>,
+        ran: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Launchctl for Fake {
+        fn print(&mut self, _target: &str) -> Option<String> {
+            if self.prints.len() > 1 {
+                self.prints.remove(0)
+            } else {
+                self.prints.first().cloned().flatten()
+            }
+        }
+
+        fn run(&mut self, spec: &CommandSpec) -> Result<(), String> {
+            self.ran.borrow_mut().push(spec.argv[0].clone());
+            Ok(())
+        }
+
+        fn pause(&mut self, _time: Duration) {}
+    }
+
     fn empty_state() -> LaunchctlState {
         LaunchctlState {
+            launchctl: Box::new(Fake::default()),
             gui_read: true,
             system_read: true,
             gui_services: BTreeMap::new(),
@@ -710,7 +834,7 @@ mod tests {
         let label = format!("com.monirust.test.{}", std::process::id());
         write_agent(&home, "test.plist", &label);
         let uid = sys::current_uid();
-        let listed = list(home.text(), uid, &[Scope::UserAgent], |_| true);
+        let listed = list_in(&empty_state(), home.text(), &[Scope::UserAgent], |_| true);
         let item = listed
             .iter()
             .find(|listed| listed.item.label == label)
@@ -890,9 +1014,7 @@ mod tests {
         assert_eq!(results[0].reason, Some("unsafe_label"));
         assert_eq!(results[0].exit_code, 5);
         assert!(results[0].commands.is_empty());
-        let listed = list(home.text(), sys::current_uid(), &[Scope::UserAgent], |_| {
-            true
-        });
+        let listed = list_in(&empty_state(), home.text(), &[Scope::UserAgent], |_| true);
         assert!(!listed[0].can_disable);
     }
 
@@ -911,14 +1033,18 @@ mod tests {
                 digest: item.digest,
             })
             .collect();
-        // Only dry runs: a rule that fails must not reach launchctl.
-        let evaluate = |listed: &[Listed]| {
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let evaluate = |listed: &[Listed], dry_run| {
             let uid = sys::current_uid();
             let state = &mut empty_state();
+            state.launchctl = Box::new(Fake {
+                prints: vec![None],
+                ran: ran.clone(),
+            });
             evaluate_listed(
                 Action::Enable,
                 listed,
-                true,
+                dry_run,
                 &read(),
                 uid,
                 state,
@@ -929,18 +1055,104 @@ mod tests {
             let reasons = results.iter().map(|result| result.reason);
             reasons.collect::<Vec<_>>()
         };
-        assert_eq!(refused(&evaluate(&before)), [None, None]);
+        assert_eq!(refused(&evaluate(&before, true)), [None, None]);
 
         let mut moved = before.clone();
         moved[0].plist.push('x');
         let changed = Some("changed_since_listed");
-        assert_eq!(refused(&evaluate(&moved)), [changed, None]);
+        assert_eq!(refused(&evaluate(&moved, true)), [changed, None]);
 
         // Same label and program: only an argument differs.
         let text = fs::read_to_string(&path).unwrap().replace("300", "301");
         fs::write(&path, text).unwrap();
-        let results = evaluate(&before);
-        assert_eq!(refused(&results), [changed, None]);
-        assert!(results[0].commands.is_empty());
+        for dry_run in [true, false] {
+            let results = evaluate(&before, dry_run);
+            assert_eq!(refused(&results), [changed, None]);
+            assert!(results[0].commands.is_empty());
+            assert!(ran.borrow().is_empty(), "not even the one that is the same");
+        }
+    }
+
+    /// Turns on an agent of which `launchctl print` says each of `prints`.
+    fn enable(prints: &[Option<&str>], dry_run: bool) -> (ActionResult, Vec<String>) {
+        let home = TempHome::new();
+        let label = "com.monirust.test.stopping";
+        write_agent(&home, "stopping.plist", label);
+        let items = rules::discover_in(home.text(), &[Scope::UserAgent]);
+        let print = |state: &&str| format!("\tpath = {}\n\tstate = {state}\n", items[0].plist);
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let mut state = empty_state();
+        state.gui_services.insert(label.to_owned(), None);
+        state.launchctl = Box::new(Fake {
+            prints: prints
+                .iter()
+                .map(|state| state.as_ref().map(print))
+                .collect(),
+            ran: ran.clone(),
+        });
+        let uid = sys::current_uid();
+        let item = &items[0];
+        let result = change_item(Action::Enable, item, uid, &mut state, dry_run, home.text());
+        let ran = ran.borrow().clone();
+        (result, ran)
+    }
+
+    #[test]
+    fn what_is_still_stopping_is_loaded_again_once_it_has_stopped() {
+        let stopping = Some("SIGTERMed");
+        let (result, ran) = enable(&[stopping, stopping, None, Some("running")], false);
+        assert_eq!((result.status, result.exit_code), ("enabled", 0));
+        assert_eq!(ran, ["enable", "bootstrap"]);
+
+        // Signalled, but it was to stay loaded.
+        let (result, ran) = enable(&[stopping, Some("running")], false);
+        assert_eq!((result.status, result.exit_code), ("enabled", 0));
+        assert_eq!(ran, ["enable"]);
+
+        let (result, ran) = enable(&[stopping], false);
+        assert_eq!(result.reason, Some("still_stopping"));
+        assert_eq!((result.status, result.exit_code), ("failed", 1));
+        assert!(ran.is_empty(), "nothing was changed");
+
+        // A preview does not wait, and says all that would be run.
+        let (result, ran) = enable(&[stopping], true);
+        assert_eq!((result.exit_code, result.commands.len()), (0, 2));
+        assert!(ran.is_empty());
+    }
+
+    #[test]
+    fn it_is_only_on_if_launchd_says_so_afterwards() {
+        for after in [None, Some("SIGTERMed")] {
+            let (result, ran) = enable(&[Some("running"), after], false);
+            assert_eq!(ran, ["enable"]);
+            assert_eq!((result.status, result.exit_code), ("failed", 1));
+            assert_eq!(result.reason, Some("enable_override_set"));
+        }
+    }
+
+    #[test]
+    fn a_program_that_is_not_a_file_is_listed_without_reading_it() {
+        use std::os::unix::ffi::OsStrExt;
+        let home = TempHome::new();
+        let pipe = home.root.join("pipe");
+        let c_path = std::ffi::CString::new(pipe.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        for (name, program) in [("pipe", pipe.as_path()), ("folder", &home.root)] {
+            let path = write_agent(&home, &format!("{name}.plist"), name);
+            let text = fs::read_to_string(&path).unwrap();
+            let text = text.replace("/bin/sleep", program.to_str().unwrap());
+            fs::write(&path, text).unwrap();
+        }
+        // On a thread of its own, as opening the pipe would never return.
+        let (send, receive) = std::sync::mpsc::channel();
+        let root = home.text().to_owned();
+        std::thread::spawn(move || {
+            let listed = list_in(&empty_state(), &root, &[Scope::UserAgent], |_| true);
+            let signed = |listed: &ListedItem| listed.signature.is_some();
+            let _ = send.send(listed.iter().map(signed).collect::<Vec<_>>());
+        });
+        let signed = receive.recv_timeout(Duration::from_secs(10));
+        assert_eq!(signed, Ok(vec![false, false]));
     }
 }
