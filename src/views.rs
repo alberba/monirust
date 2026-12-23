@@ -431,6 +431,10 @@ impl Column {
                     ..Needs::NONE
                 }
             }
+            Column::Power => Needs {
+                energy: true,
+                ..Needs::NONE
+            },
         }
     }
 }
@@ -541,8 +545,22 @@ pub const NETWORK: View = View {
     graphs: &[GraphKind::Network],
 };
 
+/// Energy-focused view with each process's average power.
+pub const ENERGY: View = View {
+    key: "energy",
+    title: "Energy",
+    shortcut: "6",
+    columns: &[Column::Name, Column::Power, Column::Processes, Column::Pid],
+    default_sort: Sort {
+        column: Column::Power,
+        ascending: false,
+    },
+    panels: &[Panel::Counts],
+    graphs: &[],
+};
+
 /// Every view, in toolbar and View menu order.
-pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK, NETWORK];
+pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK, NETWORK, ENERGY];
 
 /// Index of the view with `key`, if it is one this build knows about.
 pub fn find(key: &str) -> Option<usize> {
@@ -570,14 +588,27 @@ mod tests {
     use crate::sys::MemoryStats;
 
     #[test]
-    fn views_match_the_five_tables() {
-        assert_eq!(VIEWS.len(), 5);
+    fn views_match_the_six_tables() {
+        assert_eq!(VIEWS.len(), 6);
         assert_eq!(ALL.title, "All");
         assert_eq!(CPU.title, "CPU");
         assert_eq!(MEMORY.title, "Memory");
         assert_eq!(DISK.title, "Disk");
         assert_eq!(NETWORK.title, "Network");
         assert_eq!(NETWORK.shortcut, "5");
+        assert_eq!(ENERGY.title, "Energy");
+        assert_eq!(ENERGY.shortcut, "6");
+        assert_eq!(
+            ENERGY.columns,
+            &[Column::Name, Column::Power, Column::Processes, Column::Pid,]
+        );
+        assert_eq!(
+            ENERGY.default_sort,
+            Sort {
+                column: Column::Power,
+                ascending: false,
+            }
+        );
         assert_eq!(
             ALL.columns,
             &[
@@ -875,6 +906,7 @@ mod tests {
         assert_eq!(find("cpu"), Some(1));
         assert_eq!(find("disk"), Some(3));
         assert_eq!(find("network"), Some(4));
+        assert_eq!(find("energy"), Some(5));
         assert_eq!(find("missing"), None);
     }
 
@@ -950,6 +982,15 @@ mod tests {
                 && !network.disk
                 && !network.system_disk
         );
+
+        let energy = Needs {
+            energy: true,
+            ..Needs::NONE
+        };
+        assert_eq!(ENERGY.needs(), energy);
+        for view in VIEWS.iter().filter(|view| view.key != ENERGY.key) {
+            assert!(!view.needs().energy, "{} reads no energy", view.title);
+        }
     }
 
     #[test]

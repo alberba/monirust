@@ -91,6 +91,22 @@ impl CpuTime {
     }
 }
 
+/// Average power rounded to hundredths of a watt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Power(u64);
+
+impl Power {
+    pub fn new(watts: f32) -> Self {
+        Power((f64::from(watts.max(0.0)) * 100.0).round() as u64)
+    }
+
+    /// Appends e.g. `1.25 W`, with `decimal` as the decimal separator.
+    pub fn write(self, out: &mut String, decimal: char) {
+        write_fixed(out, self.0 / 100, self.0 % 100, 2, decimal);
+        out.push_str(" W");
+    }
+}
+
 fn write_fixed(out: &mut String, whole: u64, fraction: u64, digits: usize, decimal: char) {
     // Writing to a String cannot fail.
     let _ = write!(out, "{whole}");
@@ -289,6 +305,23 @@ mod tests {
         assert_eq!(percent(100.0, '.'), "100.0 %");
         assert_eq!(percent(100.0, ','), "100,0 %");
         assert_eq!(percent(0.0, '.'), "0.0 %");
+    }
+
+    #[test]
+    fn power_shows_hundredths_of_a_watt() {
+        let text = |watts, decimal| {
+            let mut out = String::new();
+            Power::new(watts).write(&mut out, decimal);
+            out
+        };
+        assert_eq!(text(0.0, '.'), "0.00 W");
+        assert_eq!(text(0.004, '.'), "0.00 W");
+        assert_eq!(text(0.65, ','), "0,65 W");
+        assert_eq!(text(12.345, '.'), "12.35 W");
+        assert_eq!(text(-1.0, '.'), "0.00 W");
+        assert_eq!(text(f32::NAN, '.'), "0.00 W");
+        assert_eq!(Power::new(0.651), Power::new(0.649));
+        assert!(Power::new(0.66) > Power::new(0.65));
     }
 
     #[test]

@@ -33,6 +33,7 @@ pub enum Col {
     ReceivedBytes,
     SentRate,
     ReceivedRate,
+    Power,
     Count,
     Pid,
 }
@@ -54,6 +55,7 @@ impl Col {
             Col::ReceivedBytes => "received-bytes",
             Col::SentRate => "sent-rate",
             Col::ReceivedRate => "received-rate",
+            Col::Power => "power",
             Col::Count => "count",
             Col::Pid => "pid",
         }
@@ -75,6 +77,7 @@ impl Col {
             Col::ReceivedBytes => ns_string!("received-bytes"),
             Col::SentRate => ns_string!("sent-rate"),
             Col::ReceivedRate => ns_string!("received-rate"),
+            Col::Power => ns_string!("power"),
             Col::Count => ns_string!("count"),
             Col::Pid => ns_string!("pid"),
         }
@@ -101,6 +104,7 @@ impl Col {
             Col::ReceivedBytes,
             Col::SentRate,
             Col::ReceivedRate,
+            Col::Power,
             Col::Count,
             Col::Pid,
         ]
@@ -124,6 +128,7 @@ impl Col {
             Column::ReceivedBytes => Col::ReceivedBytes,
             Column::SentRate => Col::SentRate,
             Column::ReceivedRate => Col::ReceivedRate,
+            Column::Power => Col::Power,
             Column::Processes => Col::Count,
             Column::Pid => Col::Pid,
         }
@@ -145,6 +150,7 @@ impl Col {
             Col::ReceivedBytes => ns_string!("Received Bytes"),
             Col::SentRate => ns_string!("Sent/s"),
             Col::ReceivedRate => ns_string!("Received/s"),
+            Col::Power => ns_string!("Power"),
             Col::Count => ns_string!("Processes"),
             Col::Pid => ns_string!("PID"),
         }
@@ -167,6 +173,7 @@ impl Col {
             Col::ReceivedBytes => 110.0,
             Col::SentRate => 72.0,
             Col::ReceivedRate => 80.0,
+            Col::Power => 80.0,
             Col::Count => 72.0,
             Col::Pid => 64.0,
         }
@@ -192,6 +199,7 @@ impl Col {
             Col::ReceivedBytes => Column::ReceivedBytes,
             Col::SentRate => Column::SentRate,
             Col::ReceivedRate => Column::ReceivedRate,
+            Col::Power => Column::Power,
             Col::Count => Column::Processes,
             Col::Pid => Column::Pid,
         }
@@ -300,6 +308,7 @@ mod tests {
             Col::ReceivedBytes,
             Col::SentRate,
             Col::ReceivedRate,
+            Col::Power,
             Col::Count,
             Col::Pid,
         ];

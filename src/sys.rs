@@ -7,6 +7,7 @@
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libc::{c_int, pid_t};
 
@@ -98,6 +99,23 @@ struct UniqIdentifierInfo {
     reserved2: u32,
     reserved3: u64,
     reserved4: u64,
+}
+
+/// `RUSAGE_INFO_V6` from `<sys/resource.h>`, which `libc` does not declare.
+const RUSAGE_INFO_V6: c_int = 6;
+
+/// `struct rusage_info_v6` from `<sys/resource.h>`: the V4 layout followed by
+/// later additions, of which only the energy counter is read.
+#[repr(C)]
+struct RusageInfoV6 {
+    v4: libc::rusage_info_v4,
+    _flags: u64,
+    _user_ptime: u64,
+    _system_ptime: u64,
+    _pinstructions: u64,
+    _pcycles: u64,
+    ri_energy_nj: u64,
+    _rest: [u64; 15],
 }
 
 /// `struct vm_statistics64` from `<mach/vm_statistics.h>`.
@@ -296,6 +314,10 @@ pub struct Usage {
     pub start_ns: u64,
     /// Cumulative disk bytes, only when [`usage`] was asked for them.
     pub disk: Option<DiskUsage>,
+    /// Cumulative processor energy in nanojoules, only when [`usage`] was
+    /// asked for it. `None` when macOS does not count it: always on Intel
+    /// Macs, whose counter stays at zero, and before macOS had the counter.
+    pub energy_nj: Option<u64>,
 }
 
 /// Cumulative block-storage bytes read and written since boot, summed over
@@ -514,36 +536,79 @@ pub fn path(pid: pid_t) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
-/// Reads the resource counters of `pid`. The disk counters are read only
-/// when `disk` is true.
-pub fn usage(pid: pid_t, disk: bool) -> Option<Usage> {
-    let mut info = MaybeUninit::<libc::rusage_info_v4>::zeroed();
-    // SAFETY: the buffer matches the layout the V4 flavor writes.
-    let status = unsafe {
-        libc::proc_pid_rusage(
-            pid,
-            libc::RUSAGE_INFO_V4,
-            info.as_mut_ptr().cast::<libc::rusage_info_t>(),
-        )
-    };
-    if status != 0 {
-        return None;
+/// Reads the resource counters of `pid`. The disk and energy counters are
+/// read only when `disk` and `energy` are true.
+pub fn usage(pid: pid_t, disk: bool, energy: bool) -> Option<Usage> {
+    /// Set once this macOS turns the energy flavor down, so later reads do
+    /// not try it again for every process.
+    static REJECTED: AtomicBool = AtomicBool::new(false);
+    usage_with(pid, disk, energy.then_some(RUSAGE_INFO_V6), &REJECTED)
+}
+
+/// [`usage`] with the flavor that carries the energy counter, if wanted. A
+/// macOS that does not know that flavor sets `rejected` and the other
+/// counters are read through V4 as usual.
+fn usage_with(
+    pid: pid_t,
+    disk: bool,
+    energy_flavor: Option<c_int>,
+    rejected: &AtomicBool,
+) -> Option<Usage> {
+    if let Some(flavor) = energy_flavor.filter(|_| !rejected.load(Ordering::Relaxed)) {
+        // SAFETY: `RusageInfoV6` is the layout of the V6 flavor, the only one
+        // passed that the kernel accepts.
+        match unsafe { rusage::<RusageInfoV6>(pid, flavor) } {
+            Ok(info) => {
+                return Some(Usage {
+                    energy_nj: disclosed_energy(info.ri_energy_nj),
+                    ..usage_from(&info.v4, disk)
+                });
+            }
+            Err(libc::EINVAL) => rejected.store(true, Ordering::Relaxed),
+            Err(_) => return None,
+        }
     }
-    // SAFETY: the call succeeded, so the struct is initialised.
-    let info = unsafe { info.assume_init() };
-    Some(Usage {
+    // SAFETY: `rusage_info_v4` is the layout of the V4 flavor.
+    let info = unsafe { rusage::<libc::rusage_info_v4>(pid, libc::RUSAGE_INFO_V4) }.ok()?;
+    Some(usage_from(&info, disk))
+}
+
+/// The energy counter as a figure. A process that has run has used energy, so
+/// zero means the machine does not count it, not that it drew nothing.
+fn disclosed_energy(energy_nj: u64) -> Option<u64> {
+    (energy_nj > 0).then_some(energy_nj)
+}
+
+fn usage_from(info: &libc::rusage_info_v4, disk: bool) -> Usage {
+    Usage {
         cpu_ns: ticks_to_ns(info.ri_user_time.saturating_add(info.ri_system_time)),
         footprint: info.ri_phys_footprint,
         start_ns: ticks_to_ns(info.ri_proc_start_abstime),
-        disk: if disk {
-            Some(DiskUsage {
-                bytes_read: info.ri_diskio_bytesread,
-                bytes_written: info.ri_diskio_byteswritten,
-            })
-        } else {
-            None
-        },
-    })
+        disk: disk.then_some(DiskUsage {
+            bytes_read: info.ri_diskio_bytesread,
+            bytes_written: info.ri_diskio_byteswritten,
+        }),
+        energy_nj: None,
+    }
+}
+
+/// Reads one `proc_pid_rusage` flavor into `T`, or returns `errno`.
+///
+/// # Safety
+///
+/// `T` must be plain data at least as large as what the kernel writes for
+/// `flavor`, with the same layout.
+unsafe fn rusage<T>(pid: pid_t, flavor: c_int) -> Result<T, c_int> {
+    let mut info = MaybeUninit::<T>::zeroed();
+    // SAFETY: the caller vouches that the buffer fits the flavor.
+    let status = unsafe {
+        libc::proc_pid_rusage(pid, flavor, info.as_mut_ptr().cast::<libc::rusage_info_t>())
+    };
+    if status != 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    // SAFETY: the buffer started zeroed and holds plain data.
+    Ok(unsafe { info.assume_init() })
 }
 
 /// Number of threads in `pid`, when the kernel lets monirust read its usage.
@@ -1365,7 +1430,7 @@ mod tests {
         assert!(!info.zombie);
         let identity = identity(pid).expect("own identity");
         assert!(identity.unique_id > 0);
-        assert!(usage(pid, false).is_some_and(|usage| usage.footprint > 0));
+        assert!(usage(pid, false, false).is_some_and(|usage| usage.footprint > 0));
         assert!(process_strings(pid).is_some());
         // launchd belongs to root: identity is readable, usage is not.
         assert!(super::identity(1).is_some());
@@ -1535,12 +1600,12 @@ mod tests {
         let stats = disk_stats().expect("IOBlockStorageDriver statistics");
         assert!(stats.bytes_read > 0 || stats.bytes_written > 0);
         let pid = std::process::id() as pid_t;
-        let without = usage(pid, false).expect("own usage");
+        let without = usage(pid, false, false).expect("own usage");
         assert!(
             without.disk.is_none(),
             "disk counters are read only on request"
         );
-        let before = usage(pid, true).expect("own usage with disk");
+        let before = usage(pid, true, false).expect("own usage with disk");
         let before_disk = before.disk.expect("requested disk counters");
         let path = std::env::temp_dir().join(format!("monirust-test-disk-{pid}"));
         let mut file = std::fs::File::create(&path).expect("temp file");
@@ -1548,7 +1613,7 @@ mod tests {
         file.write_all(&[0x5a; 1024 * 1024]).expect("write");
         file.sync_all().expect("sync");
         drop(file);
-        let after = usage(pid, true).expect("own usage with disk");
+        let after = usage(pid, true, false).expect("own usage with disk");
         let after_disk = after.disk.expect("requested disk counters");
         let _ = std::fs::remove_file(&path);
         assert!(after_disk.bytes_written >= before_disk.bytes_written);
@@ -1556,6 +1621,63 @@ mod tests {
             after_disk.bytes_written > before_disk.bytes_written,
             "writing a file counts toward the process's disk bytes"
         );
+    }
+
+    #[test]
+    fn energy_is_read_only_on_request() {
+        // The layout of `struct rusage_info_v6` in the macOS SDK.
+        assert_eq!(size_of::<RusageInfoV6>(), 464);
+        assert_eq!(std::mem::offset_of!(RusageInfoV6, ri_energy_nj), 336);
+
+        let pid = std::process::id() as pid_t;
+        assert_eq!(usage(pid, false, false).expect("usage").energy_nj, None);
+        let with = usage(pid, true, true).expect("usage with energy");
+        assert!(with.footprint > 0 && with.cpu_ns > 0 && with.start_ns > 0);
+        assert!(with.disk.is_some());
+        // Another user's counters stay closed, whatever the flavor.
+        assert!(usage(1, false, true).is_none());
+    }
+
+    #[test]
+    fn a_zero_energy_counter_is_not_a_figure() {
+        assert_eq!(disclosed_energy(0), None);
+        assert_eq!(disclosed_energy(1), Some(1));
+    }
+
+    #[test]
+    fn a_denied_read_does_not_turn_energy_off() {
+        let rejected = AtomicBool::new(false);
+        // launchd belongs to root: EPERM, whatever the flavor.
+        assert!(usage_with(1, false, Some(RUSAGE_INFO_V6), &rejected).is_none());
+        assert!(
+            !rejected.load(Ordering::Relaxed),
+            "a denied read is not an unknown flavor"
+        );
+    }
+
+    #[test]
+    fn a_rejected_energy_flavor_is_not_requested_again() {
+        let pid = std::process::id() as pid_t;
+        let rejected = AtomicBool::new(true);
+        // Tells the two apart only on a Mac that counts energy.
+        let usage = usage_with(pid, true, Some(RUSAGE_INFO_V6), &rejected).expect("V4 usage");
+        assert_eq!(usage.energy_nj, None);
+        assert!(usage.footprint > 0 && usage.cpu_ns > 0 && usage.start_ns > 0);
+        assert!(usage.disk.is_some());
+    }
+
+    #[test]
+    fn a_macos_without_the_energy_flavor_still_reads_the_rest() {
+        let pid = std::process::id() as pid_t;
+        let rejected = AtomicBool::new(false);
+        // No macOS knows flavor 99; it stands for V6 on an older one.
+        for _ in 0..2 {
+            let usage = usage_with(pid, true, Some(99), &rejected).expect("falls back to V4");
+            assert!(usage.footprint > 0 && usage.cpu_ns > 0);
+            assert!(usage.disk.is_some());
+            assert_eq!(usage.energy_nj, None);
+            assert!(rejected.load(Ordering::Relaxed), "not tried again");
+        }
     }
 
     #[test]

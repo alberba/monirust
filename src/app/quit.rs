@@ -316,7 +316,7 @@ fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
             // Views without a Memory column do not read it; the sheet does.
             memory: process
                 .memory
-                .or_else(|| sys::usage(process.pid, false).map(|usage| usage.footprint)),
+                .or_else(|| sys::usage(process.pid, false, false).map(|usage| usage.footprint)),
         });
     }
     entries.sort_by(|a, b| {

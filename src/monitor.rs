@@ -12,6 +12,7 @@ use libc::pid_t;
 
 use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
+use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
 use crate::nstat::{NetworkStatistics, ProcessTraffic};
 use crate::signature::{Signature, SignatureCache};
@@ -80,6 +81,10 @@ pub struct TrackedProcess {
     pub network_sent_rate: Option<f32>,
     /// Bytes received per second over the last interval.
     pub network_received_rate: Option<f32>,
+    /// Average power over the last interval, in watts. `None` when macOS does
+    /// not disclose the energy counter, the view does not show it, or there
+    /// is no earlier reading of this process to measure from.
+    pub power: Option<f32>,
     /// Whether per-process network figures are disclosed for this process
     /// (the current user's processes, or one the framework reported). Used
     /// for the group unreadable count while the Network view is shown.
@@ -95,6 +100,8 @@ pub struct TrackedProcess {
     /// Cumulative disk bytes at the last sample.
     disk_bytes_read: u64,
     disk_bytes_written: u64,
+    /// Cumulative energy at the last sample, if that sample read it.
+    energy_nj: Option<u64>,
     /// Whether the kernel lets monirust read this process's usage at all.
     readable: bool,
     /// Sample in which the process was last seen.
@@ -155,6 +162,8 @@ pub struct TrackedGroup {
     pub network_received: u64,
     pub network_sent_rate: f32,
     pub network_received_rate: f32,
+    /// Average power in watts.
+    pub power: f32,
     /// Members whose usage the kernel would not disclose.
     pub unreadable: usize,
     /// Members with a CPU figure for the last interval.
@@ -169,6 +178,7 @@ pub struct TrackedGroup {
     write_rate_measured: usize,
     network_readable: usize,
     network_rate_readable: usize,
+    power_measured: usize,
     lowest_pid: pid_t,
 }
 
@@ -239,6 +249,11 @@ impl TrackedGroup {
 
     pub fn readable_network_received_rate(&self) -> Option<f32> {
         (self.network_rate_readable > 0).then_some(self.network_received_rate)
+    }
+
+    /// `None` when no member has a power figure for the last interval.
+    pub fn readable_power(&self) -> Option<f32> {
+        (self.power_measured > 0).then_some(self.power)
     }
 }
 
@@ -324,6 +339,9 @@ pub struct Needs {
     pub network: bool,
     /// Whole-machine network totals and rates.
     pub system_network: bool,
+    /// Per-process average power (from the usage read, with the flavor that
+    /// carries the energy counter).
+    pub energy: bool,
 }
 
 impl Needs {
@@ -340,6 +358,7 @@ impl Needs {
         system_disk: false,
         network: false,
         system_network: false,
+        energy: false,
     };
 
     pub const fn union(self, other: Self) -> Self {
@@ -356,12 +375,13 @@ impl Needs {
             system_disk: self.system_disk || other.system_disk,
             network: self.network || other.network,
             system_network: self.system_network || other.system_network,
+            energy: self.energy || other.energy,
         }
     }
 
     /// Whether any per-process figure comes from `proc_pid_rusage`.
     pub fn reads_usage(self) -> bool {
-        self.cpu || self.cpu_time || self.memory || self.disk
+        self.cpu || self.cpu_time || self.memory || self.disk || self.energy
     }
 
     /// Whether every figure set in `required` is also set in `self`.
@@ -378,6 +398,7 @@ impl Needs {
             && (!required.system_disk || self.system_disk)
             && (!required.network || self.network)
             && (!required.system_network || self.system_network)
+            && (!required.energy || self.energy)
     }
 }
 
@@ -397,6 +418,7 @@ pub enum Column {
     ReceivedBytes,
     SentRate,
     ReceivedRate,
+    Power,
     Processes,
     Pid,
 }
@@ -494,6 +516,8 @@ pub struct GroupFigures {
     pub network_received: u64,
     pub network_sent_rate: f32,
     pub network_received_rate: f32,
+    /// Average power in watts.
+    pub power: f32,
     measured: usize,
     memory_readable: usize,
     cpu_time_readable: usize,
@@ -505,6 +529,7 @@ pub struct GroupFigures {
     write_rate_measured: usize,
     network_readable: usize,
     network_rate_readable: usize,
+    power_measured: usize,
     lowest_pid: pid_t,
 }
 
@@ -571,6 +596,11 @@ impl GroupFigures {
     pub fn readable_network_received_rate(&self) -> Option<f32> {
         (self.network_rate_readable > 0).then_some(self.network_received_rate)
     }
+
+    /// `None` when no member has a power figure for the last interval.
+    pub fn readable_power(&self) -> Option<f32> {
+        (self.power_measured > 0).then_some(self.power)
+    }
 }
 
 /// A newcomer's state, kept apart from the [`Process`] used to group it.
@@ -586,6 +616,7 @@ struct Fresh {
     write_rate: Option<f32>,
     disk_bytes_read: u64,
     disk_bytes_written: u64,
+    energy_nj: Option<u64>,
     readable: bool,
     ppid: pid_t,
     started_ns: u64,
@@ -894,7 +925,7 @@ impl Monitor {
             .map_or(info.name, str::to_owned);
         let usage = needs
             .reads_usage()
-            .then(|| sys::usage(pid, needs.disk))
+            .then(|| sys::usage(pid, needs.disk, needs.energy))
             .flatten();
         let started_ns = usage.as_ref().map_or(0, |usage| usage.start_ns);
         // Only a failed real read shows the process is unreadable; a view
@@ -964,6 +995,9 @@ impl Monitor {
             write_rate,
             disk_bytes_read,
             disk_bytes_written,
+            // Only a baseline: a newcomer shows no power until the next
+            // sample.
+            energy_nj: usage.as_ref().and_then(|usage| usage.energy_nj),
             readable,
             ppid: info.ppid,
             started_ns,
@@ -1017,6 +1051,7 @@ impl Monitor {
                 write_rate,
                 disk_bytes_read,
                 disk_bytes_written,
+                energy_nj,
                 readable,
                 ppid,
                 started_ns,
@@ -1052,6 +1087,7 @@ impl Monitor {
                             network_received: 0,
                             network_sent_rate: 0.0,
                             network_received_rate: 0.0,
+                            power: 0.0,
                             unreadable: 0,
                             measured: 0,
                             memory_readable: 0,
@@ -1064,6 +1100,7 @@ impl Monitor {
                             write_rate_measured: 0,
                             network_readable: 0,
                             network_rate_readable: 0,
+                            power_measured: 0,
                             lowest_pid: 0,
                         },
                     );
@@ -1107,6 +1144,8 @@ impl Monitor {
                     cpu_ns,
                     disk_bytes_read,
                     disk_bytes_written,
+                    power: None,
+                    energy_nj,
                     readable,
                     seen: self.generation,
                     ppid,
@@ -1239,6 +1278,7 @@ impl Monitor {
             group.network_received = 0;
             group.network_sent_rate = 0.0;
             group.network_received_rate = 0.0;
+            group.power = 0.0;
             group.unreadable = 0;
             group.measured = 0;
             group.memory_readable = 0;
@@ -1251,6 +1291,7 @@ impl Monitor {
             group.write_rate_measured = 0;
             group.network_readable = 0;
             group.network_rate_readable = 0;
+            group.power_measured = 0;
             group.lowest_pid = pid_t::MAX;
         }
         for process in self.processes.values() {
@@ -1312,6 +1353,10 @@ impl Monitor {
             }
             if let Some(rate) = process.network_received_rate {
                 group.network_received_rate += rate;
+            }
+            if let Some(power) = process.power {
+                group.power += power;
+                group.power_measured += 1;
             }
             group.lowest_pid = group.lowest_pid.min(process.pid);
         }
@@ -1781,6 +1826,10 @@ impl Monitor {
             if let Some(rate) = process.network_received_rate {
                 figures.network_received_rate += rate;
             }
+            if let Some(power) = process.power {
+                figures.power += power;
+                figures.power_measured += 1;
+            }
             figures.lowest_pid = figures.lowest_pid.min(pid);
         }
         figures
@@ -1863,6 +1912,8 @@ fn clear_process_figures(process: &mut TrackedProcess) {
     process.bytes_written = None;
     process.read_rate = None;
     process.write_rate = None;
+    process.power = None;
+    process.energy_nj = None;
 }
 
 fn clear_network_figures(process: &mut TrackedProcess) {
@@ -1940,7 +1991,7 @@ fn update_usage(
     keep_rates: bool,
     needs: Needs,
 ) {
-    match sys::usage(process.pid, needs.disk) {
+    match sys::usage(process.pid, needs.disk, needs.energy) {
         Some(usage) => {
             let since = sampled_at.max(usage.start_ns);
             let elapsed = now.saturating_sub(since);
@@ -1985,6 +2036,12 @@ fn update_usage(
                     process.write_rate = None;
                 }
             }
+            process.power = match (baseline, keep_rates && needs.energy) {
+                (true, _) => None,
+                (false, true) => process.power,
+                (false, false) => average_watts(process.energy_nj, usage.energy_nj, elapsed),
+            };
+            process.energy_nj = usage.energy_nj;
             process.cpu_ns = usage.cpu_ns;
         }
         None => {
@@ -2011,6 +2068,15 @@ fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> f32 {
     (bytes as f64 * 1_000_000_000.0 / elapsed_ns as f64) as f32
 }
 
+/// Average power between two readings of a cumulative energy counter, in
+/// watts. `None` without both readings, so a process first read now, or one
+/// whose energy macOS does not disclose, has no figure instead of a spike.
+fn average_watts(before_nj: Option<u64>, now_nj: Option<u64>, elapsed_ns: u64) -> Option<f32> {
+    let spent = now_nj?.checked_sub(before_nj?)?;
+    // One nanojoule per nanosecond is one watt.
+    (elapsed_ns > 0).then(|| (spent as f64 / elapsed_ns as f64) as f32)
+}
+
 fn detach(groups: &mut HashMap<GroupId, TrackedGroup>, id: GroupId, pid: pid_t) {
     if let Some(group) = groups.get_mut(&id)
         && let Some(index) = group.members.iter().position(|&member| member == pid)
@@ -2033,6 +2099,13 @@ fn compare_cpu(a: Option<f32>, b: Option<f32>) -> Ordering {
 
 fn compare_rate(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
+}
+
+/// Power compares as displayed: most processes draw next to nothing, and
+/// ordering them by what the table rounds away would shuffle rows that read
+/// the same on every sample.
+fn compare_power(a: Option<f32>, b: Option<f32>) -> Ordering {
+    a.map(Power::new).cmp(&b.map(Power::new))
 }
 
 fn directed(order: Ordering, sort: Sort) -> Ordering {
@@ -2093,6 +2166,7 @@ fn compare_groups(
             a_figures.readable_network_received_rate(),
             b_figures.readable_network_received_rate(),
         ),
+        Column::Power => compare_power(a_figures.readable_power(), b_figures.readable_power()),
         Column::Processes => a_figures.members.cmp(&b_figures.members),
         Column::Pid => a_figures.lowest_pid.cmp(&b_figures.lowest_pid),
     };
@@ -2118,6 +2192,7 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
         Column::ReceivedBytes => a.network_received.cmp(&b.network_received),
         Column::SentRate => compare_rate(a.network_sent_rate, b.network_sent_rate),
         Column::ReceivedRate => compare_rate(a.network_received_rate, b.network_received_rate),
+        Column::Power => compare_power(a.power, b.power),
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
@@ -3040,6 +3115,121 @@ mod tests {
         assert_eq!(bytes_per_second(1024, 0), 0.0);
     }
 
+    const ENERGY_NEEDS: Needs = Needs {
+        energy: true,
+        ..Needs::NONE
+    };
+
+    #[test]
+    fn average_watts_needs_two_readings() {
+        const SECOND: u64 = 1_000_000_000;
+        // 3 J over 2 s.
+        let (before, now) = (Some(5 * SECOND), Some(8 * SECOND));
+        assert_eq!(average_watts(before, now, 2 * SECOND), Some(1.5));
+        assert_eq!(average_watts(now, now, 2 * SECOND), Some(0.0));
+        assert_eq!(average_watts(None, now, 2 * SECOND), None);
+        assert_eq!(average_watts(before, None, 2 * SECOND), None);
+        assert_eq!(average_watts(None, None, 2 * SECOND), None);
+        assert_eq!(average_watts(before, now, 0), None);
+        assert_eq!(average_watts(now, before, SECOND), None, "never negative");
+    }
+
+    /// Whether this machine counts energy; false on Intel Macs and some
+    /// virtual machines, where every power figure must stay undisclosed.
+    fn counts_energy() -> bool {
+        let pid = std::process::id() as pid_t;
+        sys::usage(pid, false, true).is_some_and(|usage| usage.energy_nj.is_some())
+    }
+
+    #[test]
+    fn power_is_measured_only_between_two_energy_samples() {
+        let mut monitor = Monitor::new();
+        let pid = std::process::id() as pid_t;
+        let power = |monitor: &Monitor| monitor.process(pid).expect("own process").power;
+        let disclosed = counts_energy();
+        let interval = || std::thread::sleep(std::time::Duration::from_millis(20));
+
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor), None, "launching only sets the baseline");
+        assert!(
+            monitor
+                .groups
+                .values()
+                .all(|g| g.readable_power().is_none())
+        );
+        interval();
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor).is_some(), disclosed);
+        assert!(power(&monitor).is_none_or(|watts| (0.0..500.0).contains(&watts)));
+        let me = monitor.process(pid).unwrap();
+        assert!(me.cpu.is_none() && me.memory.is_none() && me.bytes_read.is_none());
+        let kept = power(&monitor);
+        monitor.refresh_keeping_rates(ENERGY_NEEDS);
+        assert_eq!(power(&monitor), kept);
+
+        monitor.resume();
+        interval();
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor), None, "no average over the pause");
+        interval();
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor).is_some(), disclosed);
+
+        // Another view reads no energy, even right after this one.
+        monitor.refresh_keeping_rates(ALL_NEEDS);
+        assert_eq!(power(&monitor), None);
+        interval();
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor), None, "no average over the other view");
+        interval();
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor).is_some(), disclosed);
+
+        // A reused pid is a new process: it starts from its own baseline.
+        let process = monitor.processes.get_mut(&pid).unwrap();
+        process.identity.unique_id += 1;
+        process.energy_nj = Some(1);
+        interval();
+        monitor.refresh(ENERGY_NEEDS);
+        assert_eq!(power(&monitor), None, "nothing from the old process");
+    }
+
+    #[test]
+    fn power_sums_readable_members_and_sorts_as_displayed() {
+        let mut monitor = fake_monitor();
+        for (pid, power) in [(4, 0.5), (6, 0.25), (8, 2.0), (9, 0.001), (10, 0.004)] {
+            monitor.processes.get_mut(&pid).unwrap().power = Some(power);
+        }
+        monitor.processes.get_mut(&5).unwrap().readable = false;
+        let figures = |id| {
+            monitor
+                .visible_group_figures(id, &Filter::default(), Hidden::default())
+                .unwrap()
+        };
+        assert_eq!(figures(2).readable_power(), Some(0.75));
+        assert_eq!(figures(2).unreadable, 1);
+        assert_eq!(figures(1).readable_power(), None, "no member is measured");
+
+        let sort = Sort {
+            column: Column::Power,
+            ascending: false,
+        };
+        let mut ids = Vec::new();
+        monitor.visible_groups(sort, &Filter::default(), Hidden::default(), &mut ids);
+        let names: Vec<_> = ids
+            .iter()
+            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .collect();
+        // Brave Browser and node both read 0.00 W, so they keep name order.
+        assert_eq!(
+            names,
+            ["Safari", "Terminal", "Brave Browser", "node", "macOS"]
+        );
+        let mut members = Vec::new();
+        monitor.visible_members(2, sort, &Filter::default(), &mut members);
+        assert_eq!(members[..2], [4, 6], "unmeasured members come last");
+    }
+
     #[test]
     fn keeping_rates_keeps_cpu_figures_and_machine_shares() {
         let mut monitor = Monitor::new();
@@ -3210,6 +3400,7 @@ mod tests {
                 network_received: 0,
                 network_sent_rate: 0.0,
                 network_received_rate: 0.0,
+                power: 0.0,
                 unreadable: 0,
                 measured: 0,
                 memory_readable: 0,
@@ -3222,6 +3413,7 @@ mod tests {
                 write_rate_measured: 0,
                 network_readable: 0,
                 network_rate_readable: 0,
+                power_measured: 0,
                 lowest_pid: 0,
             },
         );
@@ -3273,6 +3465,8 @@ mod tests {
                 cpu_ns: 0,
                 disk_bytes_read: 0,
                 disk_bytes_written: 0,
+                power: None,
+                energy_nj: None,
                 readable: memory.is_some(),
                 seen: 0,
                 ppid: 0,

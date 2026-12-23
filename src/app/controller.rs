@@ -18,7 +18,7 @@ use std::fmt::Write;
 use libc::pid_t;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
-use monirust::format::{Cpu, CpuTime, MISSING, Memory, Rate};
+use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort};
 use monirust::sys::{self, Identity};
@@ -84,6 +84,7 @@ struct Shown {
     received_bytes: Option<Memory>,
     sent_rate: Option<Rate>,
     received_rate: Option<Rate>,
+    power: Option<Power>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -226,6 +227,7 @@ impl State {
                         received_bytes: figures.readable_network_received().map(Memory::new),
                         sent_rate: figures.readable_network_sent_rate().map(Rate::new),
                         received_rate: figures.readable_network_received_rate().map(Rate::new),
+                        power: figures.readable_power().map(Power::new),
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -249,6 +251,7 @@ impl State {
                     received_bytes: process.network_received.map(Memory::new),
                     sent_rate: process.network_sent_rate.map(Rate::new),
                     received_rate: process.network_received_rate.map(Rate::new),
+                    power: process.power.map(Power::new),
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -371,6 +374,13 @@ impl State {
             },
             Col::ReceivedRate => match shown.received_rate {
                 Some(rate) => rate.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::Power => match shown.power {
+                Some(power) => power.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
                     return true;
@@ -681,9 +691,11 @@ define_class!(
             ui.window.makeKeyAndOrderFront(None);
             self.refresh();
             self.start_timer();
-            if views::VIEWS[index].needs().system_disk {
-                // The first machine disk sample only sets the baseline; take
-                // a fresh interval shortly after so rates appear at once.
+            let needs = views::VIEWS[index].needs();
+            if needs.system_disk || needs.energy {
+                // The first machine disk or energy sample only sets the
+                // baseline; take a fresh interval shortly after so rates
+                // appear at once.
                 self.refresh_after(RESUME_DELAY);
             }
             NSApplication::sharedApplication(mtm).activate();
@@ -1891,8 +1903,9 @@ impl Controller {
         if (!old_needs.system_cpu && new_needs.system_cpu)
             || (!old_needs.system_disk && new_needs.system_disk)
             || (!old_needs.network && new_needs.network)
+            || (!old_needs.energy && new_needs.energy)
         {
-            // The first machine CPU, disk or network sample after another
+            // The first machine CPU, disk, network or energy sample after another
             // view is only a baseline; take a fresh interval shortly after.
             self.refresh_after(RESUME_DELAY);
         }

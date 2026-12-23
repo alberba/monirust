@@ -180,7 +180,7 @@ pub fn evaluate(pid: pid_t, current_uid: u32, ignored: &Ignored) -> Option<Evide
     let identity = sys::identity(pid)?;
     let app = bundle::resolve(&bundle_id);
     let now = sys::now_ns();
-    let started_ns = sys::usage(pid, false).map_or(now, |usage| usage.start_ns);
+    let started_ns = sys::usage(pid, false, false).map_or(now, |usage| usage.start_ns);
     let running_secs = now.saturating_sub(started_ns) / 1_000_000_000;
     Some(Evidence {
         identity,
