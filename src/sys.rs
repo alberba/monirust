@@ -562,9 +562,7 @@ fn usage_with(
         match unsafe { rusage::<RusageInfoV6>(pid, flavor) } {
             Ok(info) => {
                 return Some(Usage {
-                    // A process that has run has used energy: zero means the
-                    // machine does not count it, not that it drew nothing.
-                    energy_nj: Some(info.ri_energy_nj).filter(|&energy| energy > 0),
+                    energy_nj: disclosed_energy(info.ri_energy_nj),
                     ..usage_from(&info.v4, disk)
                 });
             }
@@ -575,6 +573,12 @@ fn usage_with(
     // SAFETY: `rusage_info_v4` is the layout of the V4 flavor.
     let info = unsafe { rusage::<libc::rusage_info_v4>(pid, libc::RUSAGE_INFO_V4) }.ok()?;
     Some(usage_from(&info, disk))
+}
+
+/// The energy counter as a figure. A process that has run has used energy, so
+/// zero means the machine does not count it, not that it drew nothing.
+fn disclosed_energy(energy_nj: u64) -> Option<u64> {
+    (energy_nj > 0).then_some(energy_nj)
 }
 
 fn usage_from(info: &libc::rusage_info_v4, disk: bool) -> Usage {
@@ -1333,15 +1337,19 @@ fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
 /// Assertion types that keep the system from sleeping, as `pmset -g
 /// assertions` names them. The display ones count too: "while the display is
 /// prevented from dimming, the system cannot go into idle sleep"
-/// (`<IOKit/pwr_mgt/IOPMLib.h>`). The last two are the old names of the
-/// first two.
-const SLEEP_ASSERTIONS: [&str; 6] = [
+/// (`<IOKit/pwr_mgt/IOPMLib.h>`). `NoIdleSleepAssertion` and
+/// `NoDisplaySleepAssertion` are the old names of the first two. The last two
+/// are not in the public header, but `pmset -g` counts them as preventing
+/// sleep.
+const SLEEP_ASSERTIONS: [&str; 8] = [
     "PreventUserIdleSystemSleep",
     "PreventUserIdleDisplaySleep",
     "PreventSystemSleep",
     "NetworkClientActive",
     "NoIdleSleepAssertion",
     "NoDisplaySleepAssertion",
+    "InternalPreventSleep",
+    "DenySystemSleep",
 ];
 
 /// Fills `out` with the processes that own an active power assertion
@@ -1883,9 +1891,36 @@ mod tests {
         let with = usage(pid, true, true).expect("usage with energy");
         assert!(with.footprint > 0 && with.cpu_ns > 0 && with.start_ns > 0);
         assert!(with.disk.is_some());
-        assert_ne!(with.energy_nj, Some(0), "zero means not counted");
         // Another user's counters stay closed, whatever the flavor.
         assert!(usage(1, false, true).is_none());
+    }
+
+    #[test]
+    fn a_zero_energy_counter_is_not_a_figure() {
+        assert_eq!(disclosed_energy(0), None);
+        assert_eq!(disclosed_energy(1), Some(1));
+    }
+
+    #[test]
+    fn a_denied_read_does_not_turn_energy_off() {
+        let rejected = AtomicBool::new(false);
+        // launchd belongs to root: EPERM, whatever the flavor.
+        assert!(usage_with(1, false, Some(RUSAGE_INFO_V6), &rejected).is_none());
+        assert!(
+            !rejected.load(Ordering::Relaxed),
+            "a denied read is not an unknown flavor"
+        );
+    }
+
+    #[test]
+    fn a_rejected_energy_flavor_is_not_requested_again() {
+        let pid = std::process::id() as pid_t;
+        let rejected = AtomicBool::new(true);
+        // Tells the two apart only on a Mac that counts energy.
+        let usage = usage_with(pid, true, Some(RUSAGE_INFO_V6), &rejected).expect("V4 usage");
+        assert_eq!(usage.energy_nj, None);
+        assert!(usage.footprint > 0 && usage.cpu_ns > 0 && usage.start_ns > 0);
+        assert!(usage.disk.is_some());
     }
 
     #[test]
@@ -1941,6 +1976,9 @@ mod tests {
         for kind in SLEEP_ASSERTIONS {
             assert!(assertion_prevents_sleep(kind, 255), "{kind}");
             assert!(!assertion_prevents_sleep(kind, 0), "{kind} turned off");
+        }
+        for kind in ["InternalPreventSleep", "DenySystemSleep"] {
+            assert!(assertion_prevents_sleep(kind, 255), "{kind}");
         }
         for kind in ["UserIsActive", "BackgroundTask", "PreventDiskIdle", ""] {
             assert!(!assertion_prevents_sleep(kind, 255), "{kind}");
