@@ -33,16 +33,16 @@ points! {
         "Ofrece lo que puede hacer una app a Siri, Spotlight y Atajos.",
         "https://developer.apple.com/documentation/appintents, https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/";
     "com.apple.intents-service" => Siri,
-        "Lets you use an app through Siri.",
-        "Permite usar una app a través de Siri.",
-        "https://developer.apple.com/documentation/sirikit/creating-an-intents-app-extension, https://developer.apple.com/documentation/technologyoverviews/app-extensions";
+        "Lets Siri, Shortcuts or widgets use what an app offers.",
+        "Permite que Siri, Atajos o los widgets usen lo que ofrece una app.",
+        "https://developer.apple.com/documentation/sirikit, https://developer.apple.com/documentation/sirikit/creating-an-intents-app-extension";
     "com.apple.ctk-tokens" => Security,
         "Lets you sign in with a smart card or another security device.",
         "Permite identificarse con una tarjeta inteligente u otro dispositivo de seguridad.",
         "https://developer.apple.com/documentation/technologyoverviews/app-extensions, https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/";
     "com.apple.widgetkit-extension" => Desktop,
-        "Provides widgets.",
-        "Ofrece widgets.",
+        "Provides widgets or controls, such as those in Control Center.",
+        "Ofrece widgets o controles, como los del centro de control.",
         "https://developer.apple.com/documentation/widgetkit, https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/";
     "com.apple.wallpaper" => Desktop,
         "Provides wallpapers.",

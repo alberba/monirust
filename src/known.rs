@@ -104,7 +104,8 @@ pub fn find(pid: libc::pid_t, name: &str, path: Option<&str>) -> Option<&'static
 /// declare, so each file is read once, however many processes run it.
 #[derive(Default)]
 pub struct Finder {
-    /// By path. Only files macOS protects get here, so there are few.
+    /// By path, kept until monirust quits, also for a bundle that could not be
+    /// read. Only files macOS protects get here, so there are few.
     extensions: HashMap<String, Option<&'static Known>>,
 }
 

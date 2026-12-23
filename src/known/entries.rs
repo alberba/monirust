@@ -53,7 +53,7 @@ known! {
     }
     Siri {
         "assistantd" => "Makes the features of Siri work.",
-            "Hace funcionar las funciones de Siri.",
+            "Se ocupa de las funciones de Siri.",
             "assistantd(8)";
         "assistant_cdmd" => "Works out the meaning of what you ask Siri.",
             "Interpreta lo que le pides a Siri.",
@@ -89,7 +89,7 @@ known! {
             "Crea imágenes en segundo plano para Image Playground.",
             "imageplaygroundd(8)";
         "visualintelligenced" => "Runs the features of Visual Intelligence.",
-            "Hace funcionar las funciones de Inteligencia visual.",
+            "Se ocupa de las funciones de Inteligencia visual.",
             "visualintelligenced(8)";
         "intelligenceflowd" => "Connects apps with the intelligence services of macOS.",
             "Conecta las apps con los servicios inteligentes de macOS.",
@@ -125,7 +125,7 @@ known! {
             "Permite que las apps ejecuten modelos de aprendizaje automático en el Neural Engine.",
             "https://ane-guide.readthedocs.io/en/latest/part-2-reaching/05-software-stack.html";
         "translationd" => "Makes the Translation features work.",
-            "Hace funcionar las funciones de traducción.",
+            "Se ocupa de las funciones de traducción.",
             "translationd(8)";
         "Siri" => "Lets you ask Siri to get things done on this Mac.",
             "Te permite pedirle a Siri que haga cosas en este Mac.",
