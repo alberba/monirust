@@ -91,6 +91,21 @@ pub fn can_look_at(path: &str) -> bool {
     allowed(path, &homes, &mounts)
 }
 
+/// Like [`can_look_at`] for reading what is at `path`, wherever its symbolic
+/// links lead, those of its folders included.
+pub fn can_read(path: &str) -> bool {
+    let mounts = sys::mount_points();
+    let home = sys::home_dir(sys::current_uid());
+    let homes = home.map_or_else(Vec::new, |home| homes(&home, &mounts));
+    leads_to_allowed(path, &homes, &mounts)
+}
+
+fn leads_to_allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
+    path.starts_with('/')
+        && allowed(path, homes, mounts)
+        && allowed(&without_links(path, homes, mounts), homes, mounts)
+}
+
 fn allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
     !is_private(path, homes) && on_startup_disk(path, mounts)
 }
@@ -867,6 +882,19 @@ mod tests {
             "/Users/bob/Documents/eve/x"
         );
         // Neither a loop nor a missing folder matters.
+        // The same from the outside, for a file in a folder that is a link.
+        let mounts = [root.path("nas")];
+        let leads = |path: &str| leads_to_allowed(&root.path(path), &[], &mounts);
+        fs::create_dir_all(root.path("real/bin")).unwrap();
+        symlink(root.path("real"), root.path("near")).unwrap();
+        assert!(leads("real/bin/tool"));
+        assert!(leads("near/bin/tool"));
+        assert!(!leads("private/tool"), "a guarded folder");
+        assert!(!leads("nas/tool"), "another volume");
+        symlink(root.path("nas/bin"), root.path("far")).unwrap();
+        assert!(!leads("far/tool"), "a link to another volume");
+        assert!(!leads_to_allowed("bin/tool", &[], &mounts), "not a path");
+
         symlink("loop", root.path("loop")).unwrap();
         assert_eq!(
             without_links(&root.path("loop"), &[], &[]),

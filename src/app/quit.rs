@@ -6,8 +6,7 @@
 
 use block2::RcBlock;
 use libc::pid_t;
-use monirust::abandoned::{self, QuitOutcome};
-use monirust::group::{self, Kind};
+use monirust::group::Kind;
 use monirust::monitor::{Filter, Monitor, Sort};
 use monirust::reopen::came_back;
 use monirust::sys::{self, Identity, SignalError};
@@ -16,8 +15,7 @@ use monirust::texts;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSBorderType,
-    NSButton, NSButtonType, NSColor, NSControlStateValueOn, NSFont, NSLineBreakMode,
-    NSModalResponse, NSScrollView, NSTextField, NSView,
+    NSFont, NSLineBreakMode, NSModalResponse, NSScrollView, NSTextField, NSView,
 };
 use objc2_foundation::{NSObjectNSDelayedPerforming, NSPoint, NSRect, NSSize, NSString};
 
@@ -311,18 +309,26 @@ fn process_list(
     controller: &Controller,
     members: &[(pid_t, Identity, String)],
 ) -> objc2::rc::Retained<NSView> {
-    const WIDTH: f64 = 320.0;
-    const LINE_HEIGHT: f64 = 16.0;
-    const MAX_LINES: usize = 10;
-    let mtm = controller.mtm();
     let lines: Vec<String> = members
         .iter()
         .map(|(pid, _, name)| format!("{name} (PID {pid})"))
         .collect();
+    line_list(controller, &lines, 320.0)
+}
+
+/// A list for the inside of an alert, which scrolls when it is long.
+pub(super) fn line_list(
+    controller: &Controller,
+    lines: &[String],
+    width: f64,
+) -> objc2::rc::Retained<NSView> {
+    const LINE_HEIGHT: f64 = 16.0;
+    const MAX_LINES: usize = 10;
+    let mtm = controller.mtm();
     let height = lines.len() as f64 * LINE_HEIGHT;
     let content = NSView::initWithFrame(
         NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, height)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
     );
     for (index, line) in lines.iter().enumerate() {
         let label = NSTextField::labelWithString(&NSString::from_str(line), mtm);
@@ -332,14 +338,15 @@ fn process_list(
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         label.setFrame(NSRect::new(
             NSPoint::new(0.0, height - (index + 1) as f64 * LINE_HEIGHT),
-            NSSize::new(WIDTH - 16.0, LINE_HEIGHT),
+            NSSize::new(width - 16.0, LINE_HEIGHT),
         ));
+        label.setToolTip(Some(&NSString::from_str(line)));
         content.addSubview(&label);
     }
     let visible = lines.len().min(MAX_LINES) as f64 * LINE_HEIGHT;
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, visible)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, visible)),
     );
     scroll.setHasVerticalScroller(lines.len() > MAX_LINES);
     scroll.setDrawsBackground(false);
@@ -448,217 +455,6 @@ fn perform(target: &Target, force: bool) -> usize {
                 .count()
         }
     }
-}
-
-/// Seconds between SIGTERM and SIGKILL for abandoned processes that stay.
-const GRACE_SECONDS: f64 = 3.0;
-
-#[derive(Debug, Clone)]
-struct AbandonedEntry {
-    pid: pid_t,
-    identity: Identity,
-    name: String,
-    app: String,
-    reason: String,
-    memory: Option<u64>,
-}
-
-/// State kept between confirming the sheet and sending SIGKILL.
-pub struct PendingAbandoned {
-    terms: Vec<(pid_t, Identity)>,
-    outcome: QuitOutcome,
-}
-
-/// Whether the View command and toolbar button have anything to do. While a
-/// batch is in its SIGTERM grace period the command is disabled so a second
-/// confirmation cannot replace the pending batch.
-pub fn has_abandoned(controller: &Controller) -> bool {
-    let count = {
-        let state = controller.state();
-        state.monitor.abandoned_count(state.hidden)
-    };
-    // A second sheet would queue behind an open one and do nothing once
-    // confirmed, so the command waits until no sheet is attached.
-    count > 0
-        && !controller.has_pending_abandoned()
-        && controller.ui().window.attachedSheet().is_none()
-}
-
-fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
-    let state = controller.state();
-    let now = sys::now_ns();
-    let mut entries = Vec::new();
-    for process in state.monitor.abandoned_processes(state.hidden) {
-        let Some(reason) = process.abandoned_reason(now) else {
-            continue;
-        };
-        let app = process
-            .starter_app
-            .as_deref()
-            .map(group::bundle_name)
-            .or(process.bundle_id.as_deref())
-            .unwrap_or(texts::AN_APP.get())
-            .to_owned();
-        entries.push(AbandonedEntry {
-            pid: process.pid,
-            identity: process.identity,
-            name: process.display_name().to_owned(),
-            app,
-            reason,
-            // Views without a Memory column do not read it; the sheet does.
-            memory: process
-                .memory
-                .or_else(|| sys::usage(process.pid, false, false).map(|usage| usage.footprint)),
-        });
-    }
-    entries.sort_by(|a, b| {
-        a.app
-            .to_lowercase()
-            .cmp(&b.app.to_lowercase())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            .then_with(|| a.pid.cmp(&b.pid))
-    });
-    entries
-}
-
-struct AbandonedList {
-    view: objc2::rc::Retained<NSView>,
-    checkboxes: Vec<objc2::rc::Retained<NSButton>>,
-}
-
-fn build_abandoned_list(controller: &Controller, entries: &[AbandonedEntry]) -> AbandonedList {
-    const WIDTH: f64 = 560.0;
-    const ROW_HEIGHT: f64 = 52.0;
-    const MAX_VISIBLE_HEIGHT: f64 = 260.0;
-    let mtm = controller.mtm();
-    let total_height = (entries.len() as f64 * ROW_HEIGHT).max(ROW_HEIGHT);
-    let content = NSView::initWithFrame(
-        NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, total_height)),
-    );
-    let mut checkboxes = Vec::with_capacity(entries.len());
-    for (index, entry) in entries.iter().enumerate() {
-        let y = total_height - (index as f64 + 1.0) * ROW_HEIGHT;
-        let checkbox = NSButton::initWithFrame(
-            NSButton::alloc(mtm),
-            NSRect::new(NSPoint::new(0.0, y + 31.0), NSSize::new(WIDTH, 20.0)),
-        );
-        checkbox.setButtonType(NSButtonType::Switch);
-        let memory = controller.state().memory_text(entry.memory);
-        let title = format!(
-            "{} (PID {}) — {} — {memory}",
-            entry.name, entry.pid, entry.app
-        );
-        checkbox.setTitle(&NSString::from_str(&title));
-        checkbox.setState(NSControlStateValueOn);
-        checkbox.setToolTip(Some(&NSString::from_str(&format!(
-            "{} · {memory}",
-            entry.reason
-        ))));
-        content.addSubview(&checkbox);
-
-        let reason = NSTextField::wrappingLabelWithString(&NSString::from_str(&entry.reason), mtm);
-        reason.setFrame(NSRect::new(
-            NSPoint::new(20.0, y + 2.0),
-            NSSize::new(WIDTH - 20.0, 29.0),
-        ));
-        reason.setFont(Some(&NSFont::systemFontOfSize(
-            NSFont::smallSystemFontSize(),
-        )));
-        reason.setTextColor(Some(&NSColor::secondaryLabelColor()));
-        reason.setMaximumNumberOfLines(2);
-        reason.setUsesSingleLineMode(false);
-        reason.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
-        content.addSubview(&reason);
-        checkboxes.push(checkbox);
-    }
-    let visible_height = total_height.min(MAX_VISIBLE_HEIGHT);
-    let scroll = NSScrollView::initWithFrame(
-        NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, visible_height)),
-    );
-    scroll.setHasVerticalScroller(total_height > MAX_VISIBLE_HEIGHT);
-    scroll.setAutohidesScrollers(true);
-    scroll.setDrawsBackground(false);
-    scroll.setBorderType(NSBorderType::NoBorder);
-    scroll.setDocumentView(Some(&content));
-    AbandonedList {
-        view: objc2::rc::Retained::into_super(scroll),
-        checkboxes,
-    }
-}
-
-/// Lists the abandoned processes in a confirmation sheet; confirming checks
-/// them again before signalling.
-pub fn confirm_abandoned(controller: &Controller) {
-    if controller.has_pending_abandoned() {
-        return;
-    }
-    let entries = abandoned_entries(controller);
-    if entries.is_empty() {
-        return;
-    }
-    let mtm = controller.mtm();
-    let alert = NSAlert::new(mtm);
-    let count = entries.len();
-    alert.setMessageText(&NSString::from_str(&texts::quit_abandoned_question(count)));
-    alert.setInformativeText(&ns(texts::ABANDONED_INFO));
-    alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.addButtonWithTitle(&ns(texts::QUIT));
-    alert.addButtonWithTitle(&ns(texts::CANCEL));
-    let list = build_abandoned_list(controller, &entries);
-    alert.setAccessoryView(Some(&list.view));
-
-    let buttons = list.checkboxes;
-    let this = controller.retain();
-    let handler = RcBlock::new(move |response: NSModalResponse| {
-        if response != NSAlertFirstButtonReturn {
-            return;
-        }
-        let mut ticked = Vec::new();
-        for (entry, checkbox) in entries.iter().zip(buttons.iter()) {
-            if checkbox.state() == NSControlStateValueOn {
-                ticked.push((entry.pid, entry.identity));
-            }
-        }
-        quit_ticked(&this, ticked);
-    });
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
-}
-
-fn quit_ticked(controller: &Controller, targets: Vec<(pid_t, Identity)>) {
-    if controller.has_pending_abandoned() {
-        return;
-    }
-    let uid = sys::current_uid();
-    let ignored = controller.state().monitor.ignored().clone();
-    let stopping = abandoned::terminate_abandoned(&targets, uid, &ignored);
-    let has_terms = stopping.has_terms();
-    controller.set_pending_abandoned(Some(PendingAbandoned {
-        terms: stopping.terms,
-        outcome: stopping.outcome,
-    }));
-    let delay = if has_terms { GRACE_SECONDS } else { 0.0 };
-    // SAFETY: `finishAbandonedQuit:` takes one object argument (ignored).
-    unsafe {
-        controller.performSelector_withObject_afterDelay(sel!(finishAbandonedQuit:), None, delay);
-    }
-}
-
-/// Sends SIGKILL to those still alive after the grace period and reports.
-pub fn finish_abandoned(controller: &Controller) {
-    let Some(pending) = controller.take_pending_abandoned() else {
-        return;
-    };
-    let outcome = abandoned::force_abandoned(&pending.terms, pending.outcome);
-    controller.refresh_soon();
-    let mtm = controller.mtm();
-    let alert = NSAlert::new(mtm);
-    alert.setMessageText(&ns(texts::ABANDONED_DONE));
-    alert.setInformativeText(&NSString::from_str(&abandoned::outcome_text(&outcome)));
-    alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.addButtonWithTitle(&ns(texts::OK));
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
 }
 
 #[cfg(test)]

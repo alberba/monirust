@@ -1,13 +1,17 @@
 //! `unknown`: processes outside apps and macOS, and suspicious apps.
 
-use monirust::group::Kind;
-use monirust::monitor::{Monitor, Needs};
-use monirust::signature::{Signature, SignatureCache};
-use monirust::sys;
-use monirust::unknown as rules;
+use monirust::monitor::Monitor;
+use monirust::signature::SignatureCache;
+use monirust::unknown::{self as rules, Finding};
 
 use crate::json::Json;
 use crate::{SCHEMA_VERSION, signature_json, signature_text, utc_time};
+
+fn token(process: &rules::Member) -> Option<String> {
+    process
+        .start_ns
+        .map(|start| crate::token(process.pid, start))
+}
 
 pub const HELP: &str = "\
 Usage: monirust-cli unknown [--json]
@@ -45,39 +49,6 @@ Recommended order for agents:
   unknown | candidates -> inspect <process> -> quit --dry-run <process> -> quit <process>.
 ";
 
-struct MemberFinding {
-    pid: i32,
-    name: String,
-    token: Option<String>,
-    start_time: Option<String>,
-    memory: Option<u64>,
-}
-
-struct ProcessFinding {
-    pid: i32,
-    name: String,
-    path: Option<String>,
-    group: String,
-    token: Option<String>,
-    start_time: Option<String>,
-    memory: Option<u64>,
-    reasons: Vec<rules::Reason>,
-}
-
-struct AppFinding {
-    name: String,
-    bundle: String,
-    signature: Signature,
-    memory: Option<u64>,
-    reasons: Vec<rules::Reason>,
-    members: Vec<MemberFinding>,
-}
-
-enum Finding {
-    Process(ProcessFinding),
-    App(AppFinding),
-}
-
 pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         print!("{HELP}");
@@ -91,87 +62,9 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut monitor = Monitor::new();
-    let needs = Needs {
-        memory: true,
-        ..Needs::NONE
-    };
-    monitor.refresh(needs);
+    monitor.refresh(rules::NEEDS);
     let mut cache = SignatureCache::default();
-    let mut processes = Vec::new();
-    let mut apps = Vec::new();
-
-    for group in monitor.groups() {
-        match group.kind() {
-            Kind::System => {}
-            Kind::Other => {
-                let reasons = rules::process_reasons(group.kind());
-                if reasons.is_empty() {
-                    continue;
-                }
-                for &pid in &group.members {
-                    let Some(process) = monitor.process(pid) else {
-                        continue;
-                    };
-                    let start_ns = sys::short_info(pid).and_then(|info| info.start_ns);
-                    let token = start_ns.map(|start| crate::token(pid, start));
-                    let start_time = start_ns.map(utc_time);
-                    processes.push(ProcessFinding {
-                        pid,
-                        name: process.name.clone(),
-                        path: process.path.clone(),
-                        group: group.name.clone(),
-                        token,
-                        start_time,
-                        memory: process.memory,
-                        reasons: reasons.clone(),
-                    });
-                }
-            }
-            Kind::App => {
-                let Some(bundle) = group.key.bundle() else {
-                    continue;
-                };
-                let signature = cache.get(bundle).clone();
-                let reasons = rules::app_reasons(bundle, &signature);
-                if reasons.is_empty() {
-                    continue;
-                }
-                let mut members = Vec::new();
-                let mut pids = group.members.clone();
-                pids.sort_unstable();
-                for pid in pids {
-                    let Some(process) = monitor.process(pid) else {
-                        continue;
-                    };
-                    let start_ns = sys::short_info(pid).and_then(|info| info.start_ns);
-                    let token = start_ns.map(|start| crate::token(pid, start));
-                    let start_time = start_ns.map(utc_time);
-                    members.push(MemberFinding {
-                        pid,
-                        name: process.name.clone(),
-                        token,
-                        start_time,
-                        memory: process.memory,
-                    });
-                }
-                apps.push(AppFinding {
-                    name: group.name.clone(),
-                    bundle: bundle.to_owned(),
-                    signature,
-                    memory: group.readable_memory(),
-                    reasons,
-                    members,
-                });
-            }
-        }
-    }
-
-    processes.sort_by_key(|finding| finding.pid);
-    apps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.bundle.cmp(&b.bundle)));
-
-    let mut findings = Vec::new();
-    findings.extend(processes.into_iter().map(Finding::Process));
-    findings.extend(apps.into_iter().map(Finding::App));
+    let findings = rules::find(&monitor, |bundle, _| Some(cache.get(bundle).clone()));
 
     if json {
         let unknown = findings
@@ -179,13 +72,16 @@ pub fn run(args: &[String]) -> i32 {
             .map(|finding| match finding {
                 Finding::Process(process) => Json::object([
                     ("kind", Json::string("process")),
-                    ("token", Json::opt_string(process.token.clone())),
-                    ("pid", Json::Int(i64::from(process.pid))),
-                    ("name", Json::string(&process.name)),
+                    ("token", Json::opt_string(token(&process.process))),
+                    ("pid", Json::Int(i64::from(process.process.pid))),
+                    ("name", Json::string(&process.process.name)),
                     ("path", Json::opt_string(process.path.clone())),
                     ("group", Json::string(&process.group)),
-                    ("start_time", Json::opt_string(process.start_time.clone())),
-                    ("memory_bytes", Json::opt_u64(process.memory)),
+                    (
+                        "start_time",
+                        Json::opt_string(process.process.start_ns.map(utc_time)),
+                    ),
+                    ("memory_bytes", Json::opt_u64(process.process.memory)),
                     (
                         "reasons",
                         Json::array(
@@ -200,7 +96,10 @@ pub fn run(args: &[String]) -> i32 {
                     ("kind", Json::string("app")),
                     ("name", Json::string(&app.name)),
                     ("bundle", Json::string(&app.bundle)),
-                    ("signature", signature_json(&app.signature)),
+                    (
+                        "signature",
+                        app.signature.as_ref().map_or(Json::Null, signature_json),
+                    ),
                     ("memory_bytes", Json::opt_u64(app.memory)),
                     (
                         "reasons",
@@ -210,10 +109,13 @@ pub fn run(args: &[String]) -> i32 {
                         "processes",
                         Json::array(app.members.iter().map(|member| {
                             Json::object([
-                                ("token", Json::opt_string(member.token.clone())),
+                                ("token", Json::opt_string(token(member))),
                                 ("pid", Json::Int(i64::from(member.pid))),
                                 ("name", Json::string(&member.name)),
-                                ("start_time", Json::opt_string(member.start_time.clone())),
+                                (
+                                    "start_time",
+                                    Json::opt_string(member.start_ns.map(utc_time)),
+                                ),
                                 ("memory_bytes", Json::opt_u64(member.memory)),
                             ])
                         })),
@@ -236,13 +138,11 @@ pub fn run(args: &[String]) -> i32 {
     for finding in &findings {
         match finding {
             Finding::Process(process) => {
-                let label = process
-                    .token
-                    .as_deref()
-                    .map_or_else(|| process.pid.to_string(), str::to_owned);
+                let label =
+                    token(&process.process).unwrap_or_else(|| process.process.pid.to_string());
                 println!(
                     "process  {label}  {}  {}",
-                    process.name,
+                    process.process.name,
                     process.path.as_deref().unwrap_or("—")
                 );
                 println!("         reasons: {}", describe_reasons(&process.reasons));
@@ -261,7 +161,12 @@ pub fn run(args: &[String]) -> i32 {
                     app.memory
                         .map_or_else(|| "—".to_owned(), monirust::format::memory)
                 );
-                println!("         signature: {}", signature_text(&app.signature));
+                println!(
+                    "         signature: {}",
+                    app.signature
+                        .as_ref()
+                        .map_or_else(|| "—".to_owned(), signature_text)
+                );
                 println!("         reasons: {}", describe_reasons(&app.reasons));
             }
         }

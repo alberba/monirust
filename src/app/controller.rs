@@ -49,6 +49,7 @@ use objc2_foundation::{
 };
 
 use super::cells::Col;
+use super::clean_up;
 use super::ignored;
 use super::info;
 use super::lang::{self, ns};
@@ -595,7 +596,8 @@ pub struct Ivars {
     background: RefCell<Option<Sampler>>,
     /// Time the history graphs have recorded so far.
     timeline: Cell<Timeline>,
-    pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
+    /// Whether what was ticked in the clean-up sheet is being quit.
+    cleaning_up: Cell<bool>,
     /// The app that is quitting to be opened again, if any.
     pending_reopen: RefCell<Option<reopen::Pending>>,
     abandoned_item: RefCell<Option<Retained<NSToolbarItem>>>,
@@ -726,14 +728,9 @@ define_class!(
             web::open_target(self);
         }
 
-        #[unsafe(method(quitAbandoned:))]
-        fn quit_abandoned(&self, _sender: Option<&AnyObject>) {
-            quit::confirm_abandoned(self);
-        }
-
-        #[unsafe(method(finishAbandonedQuit:))]
-        fn finish_abandoned(&self, _sender: Option<&AnyObject>) {
-            quit::finish_abandoned(self);
+        #[unsafe(method(cleanUp:))]
+        fn clean_up(&self, _sender: Option<&AnyObject>) {
+            clean_up::open(self);
         }
 
         #[unsafe(method(toggleNeverAbandoned:))]
@@ -1060,14 +1057,12 @@ define_class!(
                 };
                 let item =
                     NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
-                item.setLabel(&ns(texts::quit_abandoned_label(count)));
-                item.setPaletteLabel(&ns(texts::QUIT_ABANDONED));
-                item.setToolTip(Some(&NSString::from_str(&texts::quit_abandoned_tooltip(
-                    count,
-                ))));
+                item.setLabel(&ns(texts::clean_up_label(count)));
+                item.setPaletteLabel(&ns(texts::CLEAN_UP));
+                item.setToolTip(Some(&NSString::from_str(&texts::clean_up_tooltip(count))));
                 let button = self.make_abandoned_button(count);
                 item.setView(Some(&button));
-                item.setEnabled(!self.has_pending_abandoned());
+                item.setEnabled(!self.is_cleaning_up());
                 *self.ivars().abandoned_button.borrow_mut() = Some(button);
                 *self.ivars().abandoned_item.borrow_mut() = Some(item.clone());
                 Some(item)
@@ -1231,7 +1226,7 @@ define_class!(
                         }
                     }
                 }
-                Some(action) if action == sel!(quitAbandoned:) => quit::has_abandoned(self),
+                Some(action) if action == sel!(cleanUp:) => clean_up::can_open(self),
                 Some(action) if action == sel!(toggleNeverAbandoned:) => {
                     let state = self.target_row().and_then(Row::pid).and_then(|pid| {
                         let mut guard = self.ivars().state.borrow_mut();
@@ -1266,7 +1261,7 @@ define_class!(
         fn validate_toolbar_item(&self, item: &NSToolbarItem) -> bool {
             match item.action() {
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
-                Some(action) if action == sel!(quitAbandoned:) => quit::has_abandoned(self),
+                Some(action) if action == sel!(cleanUp:) => clean_up::can_open(self),
                 _ => true,
             }
         }
@@ -1286,7 +1281,7 @@ impl Controller {
             timer: RefCell::new(None),
             background: RefCell::new(None),
             timeline: Cell::new(Timeline::default()),
-            pending_abandoned: RefCell::new(None),
+            cleaning_up: Cell::new(false),
             pending_reopen: RefCell::new(None),
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
@@ -1393,21 +1388,13 @@ impl Controller {
         &self.ivars().pending_reopen
     }
 
-    pub(crate) fn has_pending_abandoned(&self) -> bool {
-        self.ivars().pending_abandoned.borrow().is_some()
+    pub(super) fn is_cleaning_up(&self) -> bool {
+        self.ivars().cleaning_up.get()
     }
 
-    pub(crate) fn set_pending_abandoned(&self, pending: Option<quit::PendingAbandoned>) {
-        {
-            *self.ivars().pending_abandoned.borrow_mut() = pending;
-        }
+    pub(super) fn set_cleaning_up(&self, cleaning_up: bool) {
+        self.ivars().cleaning_up.set(cleaning_up);
         self.update_abandoned_toolbar();
-    }
-
-    pub(crate) fn take_pending_abandoned(&self) -> Option<quit::PendingAbandoned> {
-        let pending = { self.ivars().pending_abandoned.borrow_mut().take() };
-        self.update_abandoned_toolbar();
-        pending
     }
 
     /// Samples and brings the window up to date without adding graph
@@ -1507,7 +1494,7 @@ impl Controller {
     fn make_abandoned_button(&self, count: usize) -> Retained<NSButton> {
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             ns_string!("xmark.octagon.fill"),
-            Some(&ns(texts::QUIT_ABANDONED)),
+            Some(&ns(texts::CLEAN_UP)),
         )
         .expect("SF Symbol xmark.octagon.fill");
         image.setSize(NSSize::new(16.0, 16.0));
@@ -1516,7 +1503,7 @@ impl Controller {
                 &NSString::from_str(&count.to_string()),
                 &image,
                 Some(self),
-                Some(sel!(quitAbandoned:)),
+                Some(sel!(cleanUp:)),
                 self.mtm(),
             )
         };
@@ -1528,10 +1515,8 @@ impl Controller {
         button.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             size, weight,
         )));
-        button.setToolTip(Some(&NSString::from_str(&texts::quit_abandoned_tooltip(
-            count,
-        ))));
-        button.setEnabled(!self.has_pending_abandoned());
+        button.setToolTip(Some(&NSString::from_str(&texts::clean_up_tooltip(count))));
+        button.setEnabled(!self.is_cleaning_up());
         button.sizeToFit();
         button
     }
@@ -1544,7 +1529,7 @@ impl Controller {
         let Some(toolbar) = self.ui().window.toolbar() else {
             return;
         };
-        let pending = self.has_pending_abandoned();
+        let pending = self.is_cleaning_up();
         let present = self.ivars().abandoned_item.borrow().is_some();
         if count == 0 {
             if present {
@@ -1572,7 +1557,7 @@ impl Controller {
             );
             return;
         }
-        let tooltip = NSString::from_str(&texts::quit_abandoned_tooltip(count));
+        let tooltip = NSString::from_str(&texts::clean_up_tooltip(count));
         if let Some(button) = self.ivars().abandoned_button.borrow().as_ref().cloned() {
             button.setTitle(&NSString::from_str(&count.to_string()));
             button.setToolTip(Some(&tooltip));
@@ -1580,7 +1565,7 @@ impl Controller {
             button.sizeToFit();
         }
         if let Some(item) = self.ivars().abandoned_item.borrow().as_ref().cloned() {
-            item.setLabel(&ns(texts::quit_abandoned_label(count)));
+            item.setLabel(&ns(texts::clean_up_label(count)));
             item.setToolTip(Some(&tooltip));
             item.setEnabled(!pending);
         }
