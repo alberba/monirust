@@ -161,13 +161,14 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 `NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column). Its columns depend on the view (see Views).
 
 - **Group row:** disclosure triangle, icon, name, summed % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep, process count. PID is blank.
-- **Process row:** indented under its group, no icon, name, its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
+- **Process row:** indented under its group, no icon, name (see Process names), its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
+- **Process names:** the executable's file name, unless it says little. An executable named only after a version shows its `argv[0]` file name (`claude`); node, bun, deno, python, ruby, perl, sh, bash and zsh show their script's file name (`e2e-server.mjs`), or a known tool with a known subcommand (`playwright test`); a known Chromium `--type=` adds its role in parentheses (`chrome-headless-shell (GPU)`). Never copy an argument: it can be a secret. Inline code, an unknown option before the script or any other doubt shows the executable's name. The table, the confirmation sheets and Get Info show this name; the tooltip keeps the executable path.
 - **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
 - **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort. Only the text of loaded rows whose rounded figures changed is rewritten.
 
 ### Search
 
-`NSSearchToolbarItem`, placeholder "Search", filters as the user types. Matching is case-insensitive on group and process names; a number also matches that PID. A group whose own name matches shows all its processes; a group shown only for some of its processes shows just those, and is expanded while the search lasts. ⌘F focuses the field; Escape clears it.
+`NSSearchToolbarItem`, placeholder "Search", filters as the user types. Matching is case-insensitive on group and process names, and on a process's executable name when the row shows another; a number also matches that PID. A group whose own name matches shows all its processes; a group shown only for some of its processes shows just those, and is expanded while the search lasts. ⌘F focuses the field; Escape clears it.
 
 ### Filters
 
@@ -184,7 +185,7 @@ SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q)
 
 ### Search the Web command
 
-View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
+View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, even when the row shows the script it runs, whose name can be private, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
 
 ### Quit Abandoned Processes
 
@@ -299,6 +300,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Present the summed power of the readable processes as the power of the Mac.
 - Let a missing private framework crash or leave stale per-process network figures instead of "—".
 - Bold or colour rows to signal state; the table stays uniform.
+- Show a raw argument outside Get Info, or send a script's name to the web.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
 - Send any identifier of the user or machine, or make a request while the window is hidden beyond the single launch check.
 
@@ -373,6 +375,7 @@ Where each part of this reference lives in the code:
 | Update check, sheet and in-place install | `src/app/updater.rs` |
 | Menu bar | `src/app/menu.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
+| Process names from what they run | `src/naming.rs` |
 | Bundle identifier resolution | `src/bundle.rs` |
 | Process environment and descriptor reads; process resource counters, including disk bytes and energy; IOKit block-storage, power assertion and battery reads; machine network reads | `src/sys.rs` |
 | Per-process network counters (private NetworkStatistics framework) | `src/nstat.rs` |

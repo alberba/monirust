@@ -19,7 +19,8 @@ Flags:
   --cpu          sort by CPU instead of memory
   --expand       list the processes inside each group (human output)
   --top N        show only the first N groups
-  --filter TEXT  show only groups and processes whose name contains TEXT
+  --filter TEXT  show only groups and processes whose name contains TEXT;
+                 a process matches by the name shown or its executable
   --hide-macos   hide the macOS group
   --hide-apple   hide apps signed by Apple
   --json         print JSON instead of the table
@@ -28,7 +29,9 @@ JSON (--json), schema_version 1:
   groups[]        name, kind (app|system|other), bundle, process_count,
                   unreadable, cpu_percent (null when unreadable), memory_bytes
                   (null when unreadable), processes[]
-  processes[]     token, pid, name, start_time, cpu_percent, memory_bytes
+  processes[]     token, pid, name (executable), display_name (the name shown:
+                  the script, tool or role it runs, else the executable),
+                  start_time, cpu_percent, memory_bytes
   totals          processes, groups (whole machine, matching the footer)
   token           \"PID:START_NS\"; pass it to inspect or quit.
   On error: schema_version, error (usage), message.
@@ -130,6 +133,7 @@ pub fn run(args: &[String]) -> i32 {
                         ("token", token),
                         ("pid", Json::UInt(process.pid as u64)),
                         ("name", Json::string(&process.name)),
+                        ("display_name", Json::string(process.display_name())),
                         ("start_time", start_time),
                         ("cpu_percent", percent_json(process.cpu)),
                         ("memory_bytes", Json::opt_u64(process.memory)),
@@ -167,7 +171,7 @@ pub fn run(args: &[String]) -> i32 {
 
     let mut members = Vec::new();
     println!(
-        "{:<34} {:>5} {:>7} {:>10}",
+        "{:<42} {:>5} {:>7} {:>10}",
         "NAME", "PROCS", "CPU %", "MEMORY"
     );
     for &id in groups.iter().take(options.top) {
@@ -188,10 +192,10 @@ pub fn run(args: &[String]) -> i32 {
                 &mut members,
             );
             for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
-                let label = format!("{:>6} {}", process.pid, process.name);
+                let label = format!("{:>6} {}", process.pid, process.display_name());
                 println!(
-                    "  {:<32} {:>5} {:>7} {:>10}",
-                    truncate(&label, 32),
+                    "  {:<40} {:>5} {:>7} {:>10}",
+                    truncate(&label, 40),
                     "",
                     process.cpu.map_or(MISSING.to_owned(), format::cpu),
                     process.memory.map_or(MISSING.to_owned(), format::memory),
@@ -214,8 +218,8 @@ fn print_group(group: &TrackedGroup, figures: &GroupFigures) {
         (hidden, _) => format!("  ({hidden} not readable without root)"),
     };
     println!(
-        "{:<34} {:>5} {:>7} {:>10}{note}",
-        truncate(&group.name, 34),
+        "{:<42} {:>5} {:>7} {:>10}{note}",
+        truncate(&group.name, 42),
         figures.members,
         figures
             .readable_cpu()

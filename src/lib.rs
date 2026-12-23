@@ -15,6 +15,7 @@ pub mod group;
 pub mod history;
 pub mod launch_items;
 pub mod monitor;
+pub mod naming;
 pub mod nstat;
 pub mod plist;
 pub mod release_notes;

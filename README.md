@@ -307,7 +307,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Switch views | The centred All / CPU / Memory / Disk / Network / Energy selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy (⌘1 to ⌘6) |
 | See an app's processes | Click the disclosure triangle |
 | Sort | Click a column header; click again to reverse |
-| Filter | ⌘F, then type part of a name or a PID |
+| Filter | ⌘F, then type part of a name (a process also answers to its executable's) or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | Get info on a process or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
@@ -421,7 +421,8 @@ cargo run --release --bin monirust-cli -- quit <token>
 | `quit <process>…` / `quit --group <name\|bundle>` | Polite quit (regular apps are asked to quit as from their Quit menu; other processes get `SIGTERM`), or `--force` with `SIGKILL`; `--dry-run` prints `would_quit` and signals nothing. |
 
 Every command accepts `--json`; each object carries `"schema_version": 1` and
-`--help` on the command lists its fields and exit codes. Usage errors under
+`--help` on the command lists its fields and exit codes. In `list`, a process's
+`name` is its executable and `display_name` the name the table shows. Usage errors under
 `--json` also print JSON with a non-zero exit. `quit` names processes by the
 token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
 bare PID is accepted only with `--dry-run`. It asks regular apps to quit
@@ -513,6 +514,29 @@ browser, and rule 3 is why everything you start from a terminal is charged to
 that terminal. Rules 1–3 keep priority over rule 4, which attaches processes
 launchd adopted or detached themselves to the app whose environment they
 carry. Rule 6 is where an unknown process stands out on its own row.
+
+## How processes are named
+
+A process row shows the file name of its executable, except when that says
+little about what is running:
+
+| Executable | Shown | Example |
+| --- | --- | --- |
+| Named only after a version | what the program calls itself (`argv[0]`) | `2.1.357` → `claude` |
+| `node`, `bun`, `deno`, `python`, `ruby`, `perl`, `sh`, `bash`, `zsh` | the file name of the script it runs | `node` → `e2e-server.mjs` |
+| The same, running a tool monirust knows | the tool, with its subcommand when that is known too | `node` → `playwright test` |
+| Started with a Chromium `--type=` | the executable and its role | `chrome-headless-shell (GPU)` |
+
+**Arguments are never shown as they are**, because they can hold passwords and
+tokens. Inline code (`-e`, `-c`), an option monirust does not know before the
+script, an address or anything else in doubt leaves the executable's name. Only
+**Get Info** and `monirust-cli inspect` show a process's arguments, for the one
+you ask about.
+
+The name changes nothing else: groups, the path in the tooltip, the abandoned
+list and `quit` work as before, and search finds a process by either name.
+**Search the Web** always sends the executable's name, never the script's, which
+could be private; the menu says which name it will search for.
 
 ## Known limitations
 

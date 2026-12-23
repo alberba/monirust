@@ -333,6 +333,8 @@ pub struct DiskStats {
 /// What [`process_strings`] reads from a process's `KERN_PROCARGS2` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessStrings {
+    /// What the process calls itself, which can be anything.
+    pub argv0: String,
     /// Command-line arguments after `argv[0]`.
     pub args: Vec<String>,
     /// The value of `__CFBundleIdentifier` in the environment, if set.
@@ -414,8 +416,10 @@ fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
             bundle_id = Some(String::from_utf8_lossy(value).into_owned());
         }
     }
+    let mut argv = argv.into_iter();
     Some(ProcessStrings {
-        args: argv.into_iter().skip(1).collect(),
+        argv0: argv.next().unwrap_or_default(),
+        args: argv.collect(),
         bundle_id,
     })
 }
@@ -1729,6 +1733,7 @@ mod tests {
         buf.extend_from_slice(b"__CFBundleIdentifier=com.t3tools.t3code\0");
         buf.extend_from_slice(b"OTHER=1\0");
         let parsed = parse_procargs(&buf).expect("parsed");
+        assert_eq!(parsed.argv0, "node");
         assert_eq!(parsed.args, ["/usr/bin/tool"]);
         assert_eq!(parsed.bundle_id.as_deref(), Some("com.t3tools.t3code"));
 
