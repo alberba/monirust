@@ -9,7 +9,8 @@
 //! 3. [`Controller::update_cells`] rewrites the text of rows that are loaded
 //!    and whose displayed figures changed.
 //!
-//! Nothing is sampled while the window is not visible.
+//! That happens only while the window can be seen. The rest of the time a slow
+//! timer reads just the counters behind the graphs ([`Sampler`]).
 
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
@@ -522,7 +523,13 @@ define_class!(
 
         #[unsafe(method(hiddenTick:))]
         fn hidden_tick(&self, _sender: Option<&AnyObject>) {
-            self.record_hidden();
+            // A safety net: should no notification have said that the window
+            // can be seen again, it does not stay frozen past this tick.
+            if self.window_visible() {
+                self.resume_sampling();
+            } else {
+                self.record_hidden();
+            }
         }
 
         #[unsafe(method(refreshDelayed:))]
@@ -1616,8 +1623,12 @@ impl Controller {
 
     /// Starts sampling again after the window becomes visible (from being
     /// occluded, hidden or minimised). The graphs keep what they recorded
-    /// meanwhile, brought up to now by one last hidden sample. Memory is current at once; CPU figures
-    /// need two samples a short time apart, so the first is only a baseline.
+    /// meanwhile, brought up to now by one last hidden sample. Memory is
+    /// current at once; CPU figures need two samples a short time apart, so
+    /// the first is only a baseline.
+    ///
+    /// Unhidden or deminiaturised behind another window, it stays paused:
+    /// uncovering it reports a change of occlusion, which comes back here.
     fn resume_sampling(&self) {
         if self.sampling() {
             return;
@@ -1625,7 +1636,7 @@ impl Controller {
         let Some(ui) = self.ivars().ui.get() else {
             return;
         };
-        if !ui.window.isVisible() {
+        if !self.window_visible() {
             return;
         }
         self.update_filter_item();
