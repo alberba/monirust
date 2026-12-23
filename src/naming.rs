@@ -116,6 +116,15 @@ pub fn is_interpreter(executable: &str) -> bool {
     )
 }
 
+/// Whether `executable` is a command shell, which starts whatever the user
+/// types in it.
+pub fn is_shell(executable: &str) -> bool {
+    matches!(
+        without_version(executable),
+        "sh" | "bash" | "zsh" | "dash" | "ksh" | "csh" | "tcsh" | "fish"
+    )
+}
+
 /// Whether `argv[0]` still names an interpreter, as `-bash` or a path to
 /// `python3` do. A program that writes a title over it can leave only pieces
 /// of its arguments behind.

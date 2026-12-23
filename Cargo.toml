@@ -18,3 +18,7 @@ objc2-foundation = "0.3.2"
 lto = true
 codegen-units = 1
 strip = true
+
+[[test]]
+name = "outline"
+harness = false

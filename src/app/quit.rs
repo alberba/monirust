@@ -29,6 +29,8 @@ pub enum Target {
         pid: pid_t,
         identity: Identity,
         name: String,
+        /// Processes folded in its row, which are not quit.
+        held: usize,
     },
     Project {
         name: String,
@@ -67,7 +69,7 @@ pub fn can_quit_row(controller: &Controller, row: Row) -> bool {
     let state = controller.state();
     let uid = sys::current_uid();
     match row {
-        Row::Process(pid) => state
+        Row::Process(pid) | Row::Holder(pid) => state
             .monitor
             .process(pid)
             .is_some_and(|process| pid > 1 && process.uid == uid),
@@ -100,12 +102,13 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
     let state = controller.state();
     let uid = sys::current_uid();
     Some(match row {
-        Row::Process(pid) => {
+        Row::Process(pid) | Row::Holder(pid) => {
             let process = state.monitor.process(pid)?;
             Target::Process {
                 pid,
                 identity: process.identity,
                 name: process.display_name().to_owned(),
+                held: process.held.len(),
             }
         }
         Row::Project(id) => {
@@ -282,10 +285,16 @@ fn process_list(
 fn describe(target: &Target) -> (String, String) {
     let loss = texts::FORCE_QUIT_LOSS;
     match target {
-        Target::Process { pid, name, .. } => (
-            texts::quit_process_question(name, pid),
-            format!("{} {loss}", texts::QUIT_ASKS_PROCESS),
-        ),
+        Target::Process {
+            pid, name, held, ..
+        } => {
+            let mut info = format!("{} {loss}", texts::QUIT_ASKS_PROCESS);
+            if *held > 0 {
+                info.push(' ');
+                info.push_str(&texts::only_this_process(*held));
+            }
+            (texts::quit_process_question(name, pid), info)
+        }
         Target::Project {
             name,
             app,
@@ -580,4 +589,26 @@ pub fn finish_abandoned(controller: &Controller) {
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.addButtonWithTitle(&ns(texts::OK));
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quitting_a_process_that_holds_others_says_it_goes_alone() {
+        let target = |held| Target::Process {
+            pid: 42,
+            identity: Identity {
+                unique_id: 1,
+                version: 1,
+            },
+            name: "tool".to_owned(),
+            held,
+        };
+        let (question, info) = describe(&target(7));
+        assert_eq!(question, "Quit “tool” (PID 42)?");
+        assert!(info.ends_with("Only this process is quit, not the 7 processes it started."));
+        assert!(!describe(&target(0)).1.contains("Only this process"));
+    }
 }

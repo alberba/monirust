@@ -1,0 +1,508 @@
+//! Drives a real outline view through random steps and compares it with what
+//! it should show after each one: rows, open rows, selection and scroll.
+//!
+//! AppKit only works on the main thread, which the usual test harness does not
+//! give, so this is a plain program. Its window never appears.
+
+#[path = "../src/app/outline.rs"]
+#[allow(dead_code)]
+mod outline;
+#[path = "../src/app/rows.rs"]
+#[allow(dead_code, unused_imports)]
+mod rows;
+
+use std::cell::{OnceCell, RefCell};
+use std::collections::HashSet;
+
+use libc::pid_t;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, ProtocolObject};
+use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSBackingStoreType, NSControlTextEditingDelegate,
+    NSOutlineView, NSOutlineViewDataSource, NSOutlineViewDelegate, NSScrollView, NSTableColumn,
+    NSWindow, NSWindowStyleMask,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSInteger, NSNotification, NSNumber, NSPoint, NSRect, NSSize, ns_string,
+};
+
+use outline::{Host, Tree};
+use rows::Row;
+
+/// A process of the model. Its place in the list is its place in the table.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Process {
+    pid: pid_t,
+    group: u64,
+    project: Option<u64>,
+    /// Always a process of the same project that has no holder.
+    holder: Option<pid_t>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Model {
+    processes: Vec<Process>,
+    /// Group left out, as by a search.
+    hidden: Option<u64>,
+    /// The only process a search finds.
+    found: Option<pid_t>,
+}
+
+impl Model {
+    fn process(&self, pid: pid_t) -> Option<&Process> {
+        self.processes.iter().find(|process| process.pid == pid)
+    }
+
+    fn holds(&self, pid: pid_t) -> bool {
+        self.processes.iter().any(|other| other.holder == Some(pid))
+    }
+
+    fn row(&self, process: &Process) -> Row {
+        if self.holds(process.pid) {
+            Row::Holder(process.pid)
+        } else {
+            Row::Process(process.pid)
+        }
+    }
+
+    fn rows(&self, parent: Option<Row>) -> Vec<Row> {
+        let mut rows: Vec<Row> = Vec::new();
+        let found = self.found.and_then(|pid| self.process(pid));
+        for process in &self.processes {
+            if found.is_some_and(|found| found != process && found.holder != Some(process.pid)) {
+                continue;
+            }
+            let project = process.project.map(Row::Project);
+            let row = match parent {
+                None if self.hidden != Some(process.group) => Row::Group(process.group),
+                Some(Row::Group(id)) if process.group == id => {
+                    project.unwrap_or_else(|| self.row(process))
+                }
+                Some(Row::Project(_)) if project == parent && process.holder.is_none() => {
+                    self.row(process)
+                }
+                Some(Row::Holder(pid)) if process.holder == Some(pid) => self.row(process),
+                _ => continue,
+            };
+            if !rows.contains(&row) {
+                rows.push(row);
+            }
+        }
+        // Projects first, as in the table.
+        rows.sort_by_key(|row| matches!(row, Row::Holder(_) | Row::Process(_)));
+        rows
+    }
+
+    /// The rows in sight when those of `open` are open.
+    fn in_sight(&self, open: &HashSet<Row>) -> Vec<Row> {
+        fn add(model: &Model, open: &HashSet<Row>, parent: Option<Row>, out: &mut Vec<Row>) {
+            for row in model.rows(parent) {
+                out.push(row);
+                if open.contains(&row) {
+                    add(model, open, Some(row), out);
+                }
+            }
+        }
+        let mut rows = Vec::new();
+        add(self, open, None, &mut rows);
+        rows
+    }
+
+    fn exists(&self, row: Row) -> bool {
+        self.processes.iter().any(|process| match row {
+            Row::Group(id) => process.group == id,
+            Row::Project(id) => process.project == Some(id),
+            Row::Holder(pid) | Row::Process(pid) => process.pid == pid,
+        })
+    }
+
+    fn place(&self, row: Row) -> Vec<Row> {
+        let process = row.pid().and_then(|pid| self.process(pid));
+        process
+            .filter(|process| self.hidden != Some(process.group))
+            .map_or_else(Vec::new, |process| {
+                let holder = process.holder.map(Row::Holder);
+                let project = process.project.map(Row::Project);
+                holder.into_iter().chain(project).collect()
+            })
+    }
+}
+
+struct Ivars {
+    model: RefCell<Model>,
+    tree: RefCell<Tree>,
+    outline: OnceCell<Retained<NSOutlineView>>,
+}
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements and `Source` does not
+    // implement Drop.
+    #[unsafe(super = NSObject)]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Ivars]
+    struct Source;
+
+    unsafe impl NSObjectProtocol for Source {}
+
+    unsafe impl NSOutlineViewDataSource for Source {
+        #[unsafe(method(outlineView:numberOfChildrenOfItem:))]
+        fn number_of_children(&self, _: &NSOutlineView, item: Option<&AnyObject>) -> NSInteger {
+            outline::number_of_children(self, item) as NSInteger
+        }
+
+        #[unsafe(method_id(outlineView:child:ofItem:))]
+        fn child(
+            &self,
+            _: &NSOutlineView,
+            index: NSInteger,
+            item: Option<&AnyObject>,
+        ) -> Retained<NSNumber> {
+            outline::child(self, index as usize, item)
+        }
+
+        #[unsafe(method(outlineView:isItemExpandable:))]
+        fn is_expandable(&self, _: &NSOutlineView, item: &AnyObject) -> bool {
+            Row::from_item(item).is_some_and(Row::opens)
+        }
+    }
+
+    unsafe impl NSControlTextEditingDelegate for Source {}
+
+    unsafe impl NSOutlineViewDelegate for Source {
+        #[unsafe(method(outlineViewItemDidExpand:))]
+        fn did_expand(&self, notification: &NSNotification) {
+            outline::did_expand(self, outline::row_of(notification).unwrap());
+        }
+
+        #[unsafe(method(outlineViewItemDidCollapse:))]
+        fn did_collapse(&self, notification: &NSNotification) {
+            outline::did_collapse(self, outline::row_of(notification).unwrap());
+        }
+    }
+);
+
+impl Host for Source {
+    fn outline(&self) -> &NSOutlineView {
+        self.ivars().outline.get().unwrap()
+    }
+
+    fn tree(&self) -> &RefCell<Tree> {
+        &self.ivars().tree
+    }
+
+    fn wanted(&self, parent: Option<Row>, out: &mut Vec<Row>) {
+        *out = self.ivars().model.borrow().rows(parent);
+    }
+
+    fn holders(&self, row: Row) -> Vec<Row> {
+        self.ivars().model.borrow().place(row)
+    }
+}
+
+struct Random(u32);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        self.0 as usize % limit
+    }
+}
+
+/// Changes the model as one refresh of a busy Mac could.
+fn disturb(model: &mut Model, next_id: &mut pid_t, random: &mut Random) {
+    for _ in 0..=random.below(3) {
+        let count = model.processes.len();
+        let at = random.below(count.max(1));
+        match if count > 60 { 2 } else { random.below(8) } {
+            // One starts, on its own or from another.
+            0 | 1 => {
+                *next_id += 1;
+                let group = 1 + random.below(3) as u64;
+                let mut process = Process {
+                    pid: *next_id,
+                    group,
+                    // A project is of one group.
+                    project: (random.below(4) > 0)
+                        .then(|| a_project(&model.processes, group, next_id, random)),
+                    holder: None,
+                };
+                if let Some(parent) = model.processes.get(at).copied()
+                    && parent.project.is_some()
+                    && random.below(2) == 0
+                {
+                    process = Process {
+                        pid: *next_id,
+                        holder: parent.holder.or(Some(parent.pid)),
+                        ..parent
+                    };
+                }
+                model.processes.insert(random.below(count + 1), process);
+            }
+            // One exits, and what it held stays without a holder.
+            2 if count > 12 => {
+                let gone = model.processes.remove(at).pid;
+                release(model, gone);
+            }
+            // One is folded in another, with all it held.
+            3 if count > 0 => {
+                let (process, into) = (model.processes[at], random.below(count));
+                let holder = model.processes[into];
+                if process.project.is_some()
+                    && holder.project == process.project
+                    && holder.holder.is_none()
+                    && holder.pid != process.pid
+                {
+                    for other in &mut model.processes {
+                        if other.pid == process.pid || other.holder == Some(process.pid) {
+                            other.holder = Some(holder.pid);
+                        }
+                    }
+                }
+            }
+            // One goes on its own again, or stops holding.
+            4 if count > 0 => {
+                model.processes[at].holder = None;
+                let pid = model.processes[at].pid;
+                if random.below(2) == 0 {
+                    release(model, pid);
+                }
+            }
+            // One changes project or leaves it, with or without what it held.
+            5 if count > 0 => {
+                let Process { pid, group, .. } = model.processes[at];
+                let project = (random.below(3) > 0)
+                    .then(|| a_project(&model.processes, group, next_id, random));
+                if project.is_none() || random.below(2) == 0 {
+                    release(model, pid);
+                }
+                model.processes[at].holder = None;
+                for other in &mut model.processes {
+                    if other.pid == pid || other.holder == Some(pid) {
+                        other.project = project;
+                    }
+                }
+            }
+            // The figures change the order.
+            6 if count > 0 => {
+                for _ in 0..random.below(6) {
+                    model
+                        .processes
+                        .swap(random.below(count), random.below(count));
+                }
+            }
+            7 => model.hidden = (random.below(3) == 0).then(|| 1 + random.below(3) as u64),
+            _ => {}
+        }
+    }
+}
+
+/// A project of `group`, now and then a new one. As in the monitor, the id of
+/// one that is gone is never used again.
+fn a_project(processes: &[Process], group: u64, next_id: &mut pid_t, random: &mut Random) -> u64 {
+    let of_group = processes.iter().filter(|process| process.group == group);
+    let projects: Vec<u64> = of_group.filter_map(|process| process.project).collect();
+    if projects.is_empty() || random.below(10) == 0 {
+        *next_id += 1;
+        *next_id as u64
+    } else {
+        projects[random.below(projects.len())]
+    }
+}
+
+fn release(model: &mut Model, holder: pid_t) {
+    for process in &mut model.processes {
+        if process.holder == Some(holder) {
+            process.holder = None;
+        }
+    }
+}
+
+const ROW_HEIGHT: f64 = 20.0;
+/// Of each walk; about a second.
+const STEPS: usize = 500;
+
+fn walk(source: &Source, scroll: &NSScrollView, seed: u32, steps: usize) {
+    let view = source.outline();
+    let mut random = Random(seed);
+    let mut next_id = 100;
+    // What the user has open, whether or not it is in the table now.
+    let mut open: HashSet<Row> = HashSet::new();
+    for step in 0..steps {
+        let context = format!("seed {seed:#x}, step {step}");
+        // The user opens or closes a row, selects one and scrolls.
+        let shown = source.ivars().model.borrow().in_sight(&open);
+        let item = |index: usize| view.itemAtRow(index as NSInteger).unwrap();
+        let at = random.below(shown.len().max(1));
+        if let Some(&row) = shown.get(at)
+            && row.opens()
+        {
+            // SAFETY: the item is a row of this outline.
+            unsafe {
+                if !open.insert(row) && random.below(3) == 0 {
+                    open.remove(&row);
+                    view.collapseItem(Some(&item(at)));
+                } else {
+                    view.expandItem(Some(&item(at)));
+                }
+            }
+        }
+        let shown = source.ivars().model.borrow().in_sight(&open);
+        assert_eq!(rows_of(view), shown, "{context}: after opening or closing");
+        let selected = (!shown.is_empty()).then(|| {
+            let index = random.below(shown.len());
+            view.selectRowIndexes_byExtendingSelection(
+                &objc2_foundation::NSIndexSet::indexSetWithIndex(index),
+                false,
+            );
+            shown[index]
+        });
+        let clip = scroll.contentView();
+        let bottom = || (view.frame().size.height - clip.bounds().size.height).max(0.0);
+        clip.scrollToPoint(NSPoint::new(
+            0.0,
+            (random.below(20) as f64 * 7.0).min(bottom()),
+        ));
+        scroll.reflectScrolledClipView(&clip);
+        let scrolled = clip.bounds().origin.y;
+        let before = selected.map(|row| source.holders(row));
+
+        disturb(
+            &mut source.ivars().model.borrow_mut(),
+            &mut next_id,
+            &mut random,
+        );
+        outline::sync(source);
+        let model = source.ivars().model.borrow().clone();
+        source.tree().borrow_mut().prune(|row| model.exists(row));
+        open.retain(|&row| model.exists(row));
+
+        let shown = model.in_sight(&open);
+        assert_eq!(rows_of(view), shown, "{context}: {model:?}, open {open:?}");
+        for (index, row) in shown.iter().enumerate() {
+            // SAFETY: the item is a row of this outline.
+            unsafe {
+                assert_eq!(
+                    view.isExpandable(Some(&item(index))),
+                    row.opens(),
+                    "{context}"
+                );
+                assert_eq!(
+                    view.isItemExpanded(Some(&item(index))),
+                    open.contains(row),
+                    "{context}: {row:?}"
+                );
+            }
+        }
+
+        // The selected process stays selected, or the row it moved into.
+        let wanted = selected.and_then(|row| {
+            let same = |shown: &&Row| match row.pid() {
+                Some(pid) => shown.pid() == Some(pid),
+                None => **shown == row,
+            };
+            let now = model.place(row);
+            let into = || {
+                (Some(&now) != before.as_ref())
+                    .then(|| now.iter().find(|row| shown.contains(row)))
+                    .flatten()
+            };
+            shown.iter().find(same).or_else(into).copied()
+        });
+        assert_eq!(
+            outline::selected_row(view),
+            wanted,
+            "{context}: {selected:?} was selected, {model:?}"
+        );
+        let scrolled = scrolled.min(bottom());
+        assert_eq!(clip.bounds().origin.y, scrolled, "{context}: scroll");
+
+        if step % 10 == 0 && !model.processes.is_empty() {
+            let found = model.processes[random.below(model.processes.len())];
+            search(source, &found, &shown, &context);
+        }
+    }
+}
+
+/// Searches for a process, which opens all that holds it, and clears the
+/// search, which leaves the table as it was.
+fn search(source: &Source, found: &Process, before: &[Row], context: &str) {
+    let view = source.outline();
+    let set = |hidden, only| {
+        let mut model = source.ivars().model.borrow_mut();
+        model.found = only;
+        std::mem::replace(&mut model.hidden, hidden)
+    };
+    let hidden = set(None, Some(found.pid));
+    outline::sync(source);
+    let itself = |row: Row| row.pid() == Some(found.pid);
+    outline::expand_matches(source, &|row| !itself(row));
+    let mut wanted = vec![Row::Group(found.group)];
+    wanted.extend(found.project.map(Row::Project));
+    wanted.extend(found.holder.map(Row::Holder));
+    let rows = rows_of(view);
+    assert_eq!(rows[..rows.len() - 1], wanted, "{context}: search");
+    assert!(itself(rows[rows.len() - 1]), "{context}: search");
+    set(hidden, None);
+    outline::sync(source);
+    outline::expand_matches(source, &|_| false);
+    assert_eq!(rows_of(view), before, "{context}: after the search");
+}
+
+fn rows_of(view: &NSOutlineView) -> Vec<Row> {
+    (0..view.numberOfRows())
+        .map(|row| Row::from_item(&view.itemAtRow(row).unwrap()).unwrap())
+        .collect()
+}
+
+fn main() {
+    let mtm = MainThreadMarker::new().expect("runs on the main thread");
+    NSApplication::sharedApplication(mtm)
+        .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    for seed in [0x2545_f491, 0x1234_5678, 0x0bad_cafe, 7] {
+        objc2::rc::autoreleasepool(|_| {
+            let source = Source::alloc(mtm).set_ivars(Ivars {
+                model: RefCell::default(),
+                tree: RefCell::default(),
+                outline: OnceCell::new(),
+            });
+            // SAFETY: NSObject's `init` has this signature.
+            let source: Retained<Source> = unsafe { msg_send![super(source), init] };
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 130.0));
+            // SAFETY: it is not released when closed, as it is never closed.
+            let window = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(mtm),
+                    frame,
+                    NSWindowStyleMask::Borderless,
+                    NSBackingStoreType::Buffered,
+                    true,
+                )
+            };
+            // SAFETY: `window` keeps it alive.
+            unsafe { window.setReleasedWhenClosed(false) };
+            let view = NSOutlineView::initWithFrame(NSOutlineView::alloc(mtm), frame);
+            let column =
+                NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("name"));
+            view.addTableColumn(&column);
+            view.setHeaderView(None);
+            view.setRowHeight(ROW_HEIGHT);
+            view.setIntercellSpacing(NSSize::new(0.0, 0.0));
+            // SAFETY: the column belongs to this outline, and `source`
+            // outlives its use.
+            unsafe {
+                view.setOutlineTableColumn(Some(&column));
+                view.setDataSource(Some(ProtocolObject::from_ref(&*source)));
+                view.setDelegate(Some(ProtocolObject::from_ref(&*source)));
+            }
+            let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+            scroll.setDocumentView(Some(&view));
+            window.setContentView(Some(&scroll));
+            source.ivars().outline.set(view).unwrap();
+            walk(&source, &scroll, seed, STEPS);
+        });
+    }
+    println!("outline: 4 walks of {STEPS} random steps ... ok");
+}
