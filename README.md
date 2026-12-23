@@ -710,7 +710,7 @@ or one that makes no sense, the row looks as it does without this. The socket mu
 be yours and not a link to somewhere else.
 
 **What it costs.** With 14 containers and the row open, monirust took about half a
-point more of one core, and OrbStack about five more: some 21 % instead of 16 %.
+point more of one core, and OrbStack about six more: some 19 % instead of 13 %.
 OrbStack pays about the same whether it is asked every two seconds or every eight.
 Closed, nothing is asked.
 
