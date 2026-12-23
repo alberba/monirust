@@ -10,7 +10,7 @@ use monirust::abandoned::{self, QuitOutcome};
 use monirust::group::{self, Kind};
 use monirust::monitor::{Filter, Sort};
 use monirust::sys::{self, Identity, SignalError};
-use monirust::terminate::ask_app_to_quit;
+use monirust::terminate::{ask_app_to_quit, is_main_process};
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSBorderType,
@@ -27,6 +27,15 @@ pub enum Target {
         pid: pid_t,
         identity: Identity,
         name: String,
+    },
+    Project {
+        name: String,
+        /// The app it is in, which keeps running.
+        app: String,
+        /// Processes of the current user, by the name shown.
+        members: Vec<(pid_t, Identity, String)>,
+        others: usize,
+        hidden: usize,
     },
     Group {
         name: String,
@@ -60,6 +69,14 @@ pub fn can_quit_row(controller: &Controller, row: Row) -> bool {
             .monitor
             .process(pid)
             .is_some_and(|process| pid > 1 && process.uid == uid),
+        Row::Project(id) => state.monitor.project(id).is_some_and(|project| {
+            project.members.iter().any(|&pid| {
+                state
+                    .monitor
+                    .process(pid)
+                    .is_some_and(|process| process.uid == uid)
+            })
+        }),
         Row::Group(id) => state.monitor.group(id).is_some_and(|group| {
             // The macOS group includes loginwindow: quitting it all would
             // log the user out.
@@ -87,6 +104,39 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 pid,
                 identity: process.identity,
                 name: process.display_name().to_owned(),
+            }
+        }
+        Row::Project(id) => {
+            let project = state.monitor.project(id)?;
+            let group = state.monitor.group(project.group)?;
+            // The monitor keeps the app itself out of its projects; ask macOS
+            // too, as quitting it here would be a surprise.
+            let bundle = group.key.bundle()?;
+            let all: Vec<_> = project
+                .members
+                .iter()
+                .filter(|&&pid| !is_main_process(pid, bundle))
+                .filter_map(|&pid| state.monitor.process(pid))
+                .collect();
+            let mut members: Vec<_> = all
+                .iter()
+                .filter(|process| process.uid == uid)
+                .map(|process| {
+                    let name = process.display_name().to_owned();
+                    (process.pid, process.identity, name)
+                })
+                .collect();
+            members.sort_by_key(|(pid, _, name)| (name.to_lowercase(), *pid));
+            let shown = state
+                .monitor
+                .visible_project_figures(id, &Filter::default(), state.hidden)
+                .map_or(0, |figures| figures.members);
+            Target::Project {
+                name: project.name.clone(),
+                app: group.name.clone(),
+                others: all.len() - members.len(),
+                hidden: all.len().saturating_sub(shown),
+                members,
             }
         }
         Row::Group(id) => {
@@ -139,6 +189,9 @@ pub fn confirm_row(controller: &Controller, row: Row) {
     alert.setMessageText(&NSString::from_str(&message));
     alert.setInformativeText(&NSString::from_str(&info));
     alert.setAlertStyle(NSAlertStyle::Warning);
+    if let Target::Project { members, .. } = &target {
+        alert.setAccessoryView(Some(&process_list(controller, members)));
+    }
     alert.addButtonWithTitle(ns_string!("Quit"));
     alert.addButtonWithTitle(ns_string!("Force Quit"));
     // NSAlert gives a button titled Cancel the Escape key.
@@ -188,6 +241,52 @@ pub fn show_failure(controller: &Controller, message: &NSString) {
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
 }
 
+/// The processes a project's confirmation is about to quit, one per line.
+fn process_list(
+    controller: &Controller,
+    members: &[(pid_t, Identity, String)],
+) -> objc2::rc::Retained<NSView> {
+    const WIDTH: f64 = 320.0;
+    const LINE_HEIGHT: f64 = 16.0;
+    const MAX_LINES: usize = 10;
+    let mtm = controller.mtm();
+    let lines: Vec<String> = members
+        .iter()
+        .map(|(pid, _, name)| format!("{name} (PID {pid})"))
+        .collect();
+    let height = lines.len() as f64 * LINE_HEIGHT;
+    let content = NSView::initWithFrame(
+        NSView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, height)),
+    );
+    for (index, line) in lines.iter().enumerate() {
+        let label = NSTextField::labelWithString(&NSString::from_str(line), mtm);
+        label.setFont(Some(&NSFont::systemFontOfSize(
+            NSFont::smallSystemFontSize(),
+        )));
+        label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
+        label.setFrame(NSRect::new(
+            NSPoint::new(0.0, height - (index + 1) as f64 * LINE_HEIGHT),
+            NSSize::new(WIDTH - 16.0, LINE_HEIGHT),
+        ));
+        content.addSubview(&label);
+    }
+    let visible = lines.len().min(MAX_LINES) as f64 * LINE_HEIGHT;
+    let scroll = NSScrollView::initWithFrame(
+        NSScrollView::alloc(mtm),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, visible)),
+    );
+    scroll.setHasVerticalScroller(lines.len() > MAX_LINES);
+    scroll.setDrawsBackground(false);
+    scroll.setBorderType(NSBorderType::NoBorder);
+    scroll.setDocumentView(Some(&content));
+    // The list reads from the top.
+    let clip = scroll.contentView();
+    clip.scrollToPoint(NSPoint::new(0.0, height - visible));
+    scroll.reflectScrolledClipView(&clip);
+    objc2::rc::Retained::into_super(scroll)
+}
+
 fn describe(target: &Target) -> (String, String) {
     const LOSS: &str = "Force Quit stops it at once, and any unsaved changes are lost.";
     match target {
@@ -195,6 +294,20 @@ fn describe(target: &Target) -> (String, String) {
             format!("Quit “{name}” (PID {pid})?"),
             format!("Quit asks the process to close as it normally would. {LOSS}"),
         ),
+        Target::Project {
+            name,
+            app,
+            members,
+            others,
+            hidden,
+        } => {
+            let mut info = format!(
+                "Quit asks each process below to close as it normally would. {LOSS} \
+                 “{app}” itself keeps running."
+            );
+            note_exceptions(&mut info, *others, *hidden);
+            (quit_question(name, members.len() + others), info)
+        }
         Target::Group {
             name,
             kind,
@@ -202,29 +315,36 @@ fn describe(target: &Target) -> (String, String) {
             others,
             hidden,
         } => {
-            let count = members.len() + others;
-            let message = format!(
-                "Quit “{name}” and its {count} {}?",
-                plural(count, "process", "processes")
-            );
+            let message = quit_question(name, members.len() + others);
             let mut info = match kind {
                 Kind::App => format!("Quit asks the app to close as it normally would. {LOSS}"),
                 _ => format!("Quit asks each process to close as it normally would. {LOSS}"),
             };
-            if *others > 0 {
-                info.push_str(&format!(
-                    " {others} of them {} to another user and will keep running.",
-                    if *others == 1 { "belongs" } else { "belong" }
-                ));
-            }
-            if *hidden > 0 {
-                info.push_str(&format!(
-                    " {hidden} of them {} hidden by Hide Apple Apps.",
-                    if *hidden == 1 { "is" } else { "are" }
-                ));
-            }
+            note_exceptions(&mut info, *others, *hidden);
             (message, info)
         }
+    }
+}
+
+fn quit_question(name: &str, count: usize) -> String {
+    format!(
+        "Quit “{name}” and its {count} {}?",
+        plural(count, "process", "processes")
+    )
+}
+
+fn note_exceptions(info: &mut String, others: usize, hidden: usize) {
+    if others > 0 {
+        info.push_str(&format!(
+            " {others} of them {} to another user and will keep running.",
+            if others == 1 { "belongs" } else { "belong" }
+        ));
+    }
+    if hidden > 0 {
+        info.push_str(&format!(
+            " {hidden} of them {} hidden by Hide Apple Apps.",
+            if hidden == 1 { "is" } else { "are" }
+        ));
     }
 }
 
@@ -239,6 +359,14 @@ fn perform(target: &Target, force: bool) -> usize {
             }
             usize::from(denied(sys::signal(*pid, *identity, signal)))
         }
+        // Each on its own: unlike an app's helpers, none follows another.
+        Target::Project { members, .. } => members
+            .iter()
+            .filter(|(pid, identity, _)| {
+                (force || !ask_app_to_quit(*pid, *identity))
+                    && denied(sys::signal(*pid, *identity, signal))
+            })
+            .count(),
         Target::Group { members, .. } => {
             if !force {
                 // Ask the apps to quit as from their own menu; helpers follow.

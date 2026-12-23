@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use libc::pid_t;
 
@@ -16,6 +17,7 @@ use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
 use crate::naming;
 use crate::nstat::{NetworkStatistics, ProcessTraffic};
+use crate::project::{self, Finder, Found, Repository};
 use crate::signature::{Signature, SignatureCache};
 use crate::sys::{
     self, Battery, CpuTicks, DiskStats, Identity, MemoryPressure, MemoryStats, NetworkTotals,
@@ -23,6 +25,14 @@ use crate::sys::{
 
 /// Stable for the life of a group; never reused.
 pub type GroupId = u64;
+
+/// Stable for the life of a project row; never reused. The same repository
+/// has one per app that works in it.
+pub type ProjectId = u64;
+
+/// Samples between reads of a process's working folder (~10 s at the
+/// two-second refresh interval), spread so each sample reads a few.
+const FOLDER_RECHECK_SAMPLES: u64 = 5;
 
 /// Cumulative per-process traffic from the network manager, keyed by PID and
 /// process identity.
@@ -45,6 +55,8 @@ pub struct TrackedProcess {
     running: Option<String>,
     pub path: Option<String>,
     pub group: GroupId,
+    /// Project the process works in, inside an app's group.
+    pub project: Option<ProjectId>,
     pub identity: Identity,
     /// CPU usage over the last interval, where 100 is one full core. `None`
     /// when the kernel denies access or the view does not show it.
@@ -121,6 +133,10 @@ pub struct TrackedProcess {
     /// Identity of the parent when `ppid` was last verified; `None` when its
     /// parent is launchd or was not tracked.
     parent_identity: Option<Identity>,
+    /// Repository containing its own working folder.
+    repository: Option<Rc<Repository>>,
+    /// Whether the working folder was ever asked for.
+    folder_read: bool,
     /// Whether the environment and arguments were read for this process.
     strings_read: bool,
     /// Sample in which abandonment was last evaluated; 0 means due now.
@@ -273,6 +289,24 @@ impl TrackedGroup {
     pub fn readable_power(&self) -> Option<f32> {
         (self.power_measured > 0).then_some(self.power)
     }
+}
+
+/// The processes of one app that work in one repository.
+pub struct TrackedProject {
+    pub id: ProjectId,
+    pub group: GroupId,
+    /// Repository name, with part of its path when another project of the
+    /// app has the same name.
+    pub name: String,
+    pub repository: Rc<Repository>,
+    pub members: Vec<pid_t>,
+}
+
+/// A row directly under a group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Member {
+    Project(ProjectId),
+    Process(pid_t),
 }
 
 /// Whole-machine disk figures: bytes since boot and bytes per second over
@@ -590,6 +624,81 @@ pub struct GroupFigures {
 }
 
 impl GroupFigures {
+    fn empty() -> Self {
+        GroupFigures {
+            lowest_pid: pid_t::MAX,
+            ..GroupFigures::default()
+        }
+    }
+
+    /// Adds one visible process.
+    fn add(&mut self, process: &TrackedProcess, network_view: bool) {
+        self.members += 1;
+        let unreadable = if network_view {
+            !process.network_readable
+        } else {
+            !process.readable
+        };
+        if unreadable {
+            self.unreadable += 1;
+        }
+        if let Some(cpu) = process.cpu {
+            self.cpu += cpu;
+            self.measured += 1;
+        }
+        if let Some(cpu_time) = process.cpu_time {
+            self.cpu_time += cpu_time;
+            self.cpu_time_readable += 1;
+        }
+        if let Some(threads) = process.threads {
+            self.threads += u64::from(threads);
+            self.threads_readable += 1;
+        }
+        if let Some(memory) = process.memory {
+            self.memory += memory;
+            self.memory_readable += 1;
+        }
+        if let Some(compressed) = process.compressed {
+            self.compressed += compressed;
+            self.compressed_readable += 1;
+        }
+        if let Some(bytes) = process.bytes_read {
+            self.bytes_read = self.bytes_read.saturating_add(bytes);
+            self.bytes_read_readable += 1;
+        }
+        if let Some(bytes) = process.bytes_written {
+            self.bytes_written = self.bytes_written.saturating_add(bytes);
+            self.bytes_written_readable += 1;
+        }
+        if let Some(rate) = process.read_rate {
+            self.read_rate += rate;
+            self.read_rate_measured += 1;
+        }
+        if let Some(rate) = process.write_rate {
+            self.write_rate += rate;
+            self.write_rate_measured += 1;
+        }
+        if let (Some(sent), Some(received)) = (process.network_sent, process.network_received) {
+            self.network_sent += sent;
+            self.network_received += received;
+            self.network_readable += 1;
+        }
+        if let Some(rate) = process.network_sent_rate {
+            self.network_sent_rate += rate;
+            self.network_rate_readable += 1;
+        }
+        if let Some(rate) = process.network_received_rate {
+            self.network_received_rate += rate;
+        }
+        if let Some(power) = process.power {
+            self.power += power;
+            self.power_measured += 1;
+        }
+        // `None` < `Some(false)` < `Some(true)`: yes if any member does.
+        self.preventing_sleep = self.preventing_sleep.max(process.preventing_sleep);
+        self.lowest_pid = self.lowest_pid.min(process.pid);
+    }
+
     /// `None` when no visible member has a CPU figure.
     pub fn readable_cpu(&self) -> Option<f32> {
         (self.measured > 0).then_some(self.cpu)
@@ -691,6 +800,13 @@ pub struct Monitor {
     groups: HashMap<GroupId, TrackedGroup>,
     by_key: HashMap<Key, GroupId>,
     next_group: GroupId,
+    projects: HashMap<ProjectId, TrackedProject>,
+    project_ids: HashMap<(GroupId, String), ProjectId>,
+    next_project: ProjectId,
+    finder: Finder,
+    /// A process came, left or changed folder, group or parent since
+    /// projects were last assigned.
+    projects_stale: bool,
     /// Number of samples taken so far.
     generation: u64,
     sampled_at: u64,
@@ -735,6 +851,8 @@ impl Monitor {
         Monitor {
             uid: sys::current_uid(),
             next_group: 1,
+            next_project: 1,
+            finder: Finder::new(sys::home_dir(sys::current_uid())),
             ..Monitor::default()
         }
     }
@@ -912,9 +1030,11 @@ impl Monitor {
         }
 
         let groups = &mut self.groups;
+        let stale = &mut self.projects_stale;
         self.processes.retain(|&pid, process| {
             let alive = process.seen == generation;
             if !alive {
+                *stale = true;
                 detach(groups, process.group, pid);
             }
             alive
@@ -924,6 +1044,7 @@ impl Monitor {
         self.groups.retain(|_, group| !group.members.is_empty());
         let groups = &self.groups;
         self.by_key.retain(|_, id| groups.contains_key(id));
+        self.update_projects();
         apply_process_network(
             &mut self.processes,
             reads_network,
@@ -968,6 +1089,7 @@ impl Monitor {
     fn forget(&mut self, pid: pid_t) {
         if let Some(process) = self.processes.remove(&pid) {
             detach(&mut self.groups, process.group, pid);
+            self.projects_stale = true;
         }
     }
 
@@ -1097,6 +1219,7 @@ impl Monitor {
         if self.fresh.is_empty() {
             return;
         }
+        self.projects_stale = true;
         let apps = {
             let (processes, groups) = (&self.processes, &self.groups);
             let known = |pid| {
@@ -1194,6 +1317,9 @@ impl Monitor {
                     running,
                     path: process.path,
                     group: id,
+                    project: None,
+                    repository: None,
+                    folder_read: false,
                     identity,
                     cpu: process.cpu,
                     cpu_time,
@@ -1330,11 +1456,157 @@ impl Monitor {
             if let Some(process) = self.processes.get_mut(&pid) {
                 if process.ppid != info.ppid {
                     process.ppid = info.ppid;
+                    self.projects_stale = true;
                     process.abandoned = false;
                     process.abandoned_checked = 0;
                 }
                 process.uid = info.uid;
                 process.parent_identity = parent_identity;
+            }
+        }
+    }
+
+    /// Finds the project of each process inside an app. The working folder is
+    /// read when a process appears and every few samples after that.
+    fn update_projects(&mut self) {
+        let generation = self.generation;
+        for process in self.processes.values_mut() {
+            let due = !process.folder_read
+                || (generation + process.pid as u64).is_multiple_of(FOLDER_RECHECK_SAMPLES);
+            if !due || process.uid != self.uid {
+                continue;
+            }
+            let in_app = self
+                .groups
+                .get(&process.group)
+                .is_some_and(|group| group.kind() == Kind::App);
+            if !in_app {
+                continue;
+            }
+            process.folder_read = true;
+            let repository = match sys::working_folder(process.pid)
+                .map(|folder| self.finder.find(&folder, generation))
+            {
+                Some(Found::Repository(repository)) => Some(repository),
+                Some(Found::Nothing) => None,
+                // Its work did not move: keep the last answer.
+                Some(Found::Gone) | None => continue,
+            };
+            if process.repository != repository {
+                process.repository = repository;
+                self.projects_stale = true;
+            }
+        }
+        if generation.is_multiple_of(FOLDER_RECHECK_SAMPLES) {
+            self.finder.forget_old(generation);
+        }
+        if std::mem::take(&mut self.projects_stale) {
+            self.assign_projects();
+        }
+    }
+
+    fn assign_projects(&mut self) {
+        for project in self.projects.values_mut() {
+            project.members.clear();
+        }
+        let before = self.next_project;
+        let found: Vec<(pid_t, GroupId, Option<Rc<Repository>>)> = self
+            .processes
+            .values()
+            .map(|process| (process.pid, process.group, self.repository_of(process)))
+            .collect();
+        for (pid, group, repository) in found {
+            let id = repository.map(|repository| {
+                let id = *self
+                    .project_ids
+                    .entry((group, repository.key.clone()))
+                    .or_insert_with(|| {
+                        self.next_project += 1;
+                        self.next_project - 1
+                    });
+                let project = self.projects.entry(id).or_insert_with(|| TrackedProject {
+                    id,
+                    group,
+                    name: repository.name.clone(),
+                    repository,
+                    members: Vec::new(),
+                });
+                project.members.push(pid);
+                id
+            });
+            if let Some(process) = self.processes.get_mut(&pid) {
+                process.project = id;
+            }
+        }
+        let count = self.projects.len();
+        self.projects
+            .retain(|_, project| !project.members.is_empty());
+        let projects = &self.projects;
+        self.project_ids.retain(|_, id| projects.contains_key(id));
+        if self.next_project != before || projects.len() != count {
+            self.name_projects();
+        }
+    }
+
+    /// The repository `process` works in: its own folder's or, failing that,
+    /// its nearest ancestor's in the same app. The app's own main process has
+    /// none, wherever it was started from, so quitting a project never quits
+    /// the app.
+    fn repository_of(&self, process: &TrackedProcess) -> Option<Rc<Repository>> {
+        let group = self.groups.get(&process.group)?;
+        if group.kind() != Kind::App {
+            return None;
+        }
+        let mut current = process;
+        // Parents read at different times could form a cycle.
+        for _ in 0..64 {
+            if current.group == process.group {
+                if self.is_app_itself(current, group) {
+                    return None;
+                }
+                if current.repository.is_some() {
+                    return current.repository.clone();
+                }
+            }
+            if current.ppid <= 1 {
+                return None;
+            }
+            current = self.processes.get(&current.ppid)?;
+        }
+        None
+    }
+
+    /// Whether `process` runs the app's own code and nothing in the app
+    /// started it.
+    fn is_app_itself(&self, process: &TrackedProcess, group: &TrackedGroup) -> bool {
+        let own_code = process
+            .path
+            .as_deref()
+            .and_then(group::user_facing_bundle)
+            .is_some_and(|bundle| group.key.bundle() == Some(bundle));
+        own_code
+            && self
+                .processes
+                .get(&process.ppid)
+                .is_none_or(|parent| parent.group != group.id)
+    }
+
+    /// Names the projects of each app so that no two look the same.
+    fn name_projects(&mut self) {
+        let mut by_group: HashMap<GroupId, Vec<ProjectId>> = HashMap::new();
+        for project in self.projects.values() {
+            by_group.entry(project.group).or_default().push(project.id);
+        }
+        for ids in by_group.into_values() {
+            let repositories: Vec<&Repository> = ids
+                .iter()
+                .map(|id| &*self.projects[id].repository)
+                .collect();
+            let names = project::labels(&repositories);
+            for (id, name) in ids.iter().zip(names) {
+                if let Some(project) = self.projects.get_mut(id) {
+                    project.name = name;
+                }
             }
         }
     }
@@ -1710,6 +1982,27 @@ impl Monitor {
         self.processes.get(&pid)
     }
 
+    pub fn project(&self, id: ProjectId) -> Option<&TrackedProject> {
+        self.projects.get(&id)
+    }
+
+    /// Whether `project` is shown by its own name under `filter`, or its
+    /// group's, as opposed to only for some of its processes.
+    pub fn project_name_matches(&self, id: ProjectId, filter: &Filter) -> bool {
+        self.projects.get(&id).is_some_and(|project| {
+            filter.matches(&project.name) || self.group_name_matches(project.group, filter)
+        })
+    }
+
+    /// Whether `process` passes `filter` by itself or through its project.
+    fn member_matches(&self, process: &TrackedProcess, filter: &Filter) -> bool {
+        filter.matches_process(process)
+            || process
+                .project
+                .and_then(|id| self.projects.get(&id))
+                .is_some_and(|project| filter.matches(&project.name))
+    }
+
     /// Every tracked process, in no particular order.
     pub fn processes(&self) -> impl Iterator<Item = &TrackedProcess> {
         self.processes.values()
@@ -1843,89 +2136,34 @@ impl Monitor {
     /// Figures over the members of `group` that pass `filter` and are not
     /// hidden by the options.
     fn group_figures(&self, group: &TrackedGroup, filter: &Filter, hidden: Hidden) -> GroupFigures {
-        let mut figures = GroupFigures {
-            lowest_pid: pid_t::MAX,
-            ..GroupFigures::default()
-        };
+        self.figures_of(group, &group.members, filter, hidden)
+    }
+
+    /// Like [`Self::group_figures`], over some `members` of `group`.
+    fn figures_of(
+        &self,
+        group: &TrackedGroup,
+        members: &[pid_t],
+        filter: &Filter,
+        hidden: Hidden,
+    ) -> GroupFigures {
+        let mut figures = GroupFigures::empty();
         if group.kind() == Kind::System && hidden.macos {
             return figures;
         }
         let apple_group = self.is_apple_group(group, hidden);
         let all_match = filter.matches(&group.name);
-        for &pid in &group.members {
+        for &pid in members {
             let Some(process) = self.processes.get(&pid) else {
                 continue;
             };
             if self.member_hidden(group, process, hidden, apple_group) {
                 continue;
             }
-            if !all_match && !filter.matches_process(process) {
+            if !all_match && !self.member_matches(process, filter) {
                 continue;
             }
-            figures.members += 1;
-            let unreadable = if self.reads_network_last {
-                !process.network_readable
-            } else {
-                !process.readable
-            };
-            if unreadable {
-                figures.unreadable += 1;
-            }
-            if let Some(cpu) = process.cpu {
-                figures.cpu += cpu;
-                figures.measured += 1;
-            }
-            if let Some(cpu_time) = process.cpu_time {
-                figures.cpu_time += cpu_time;
-                figures.cpu_time_readable += 1;
-            }
-            if let Some(threads) = process.threads {
-                figures.threads += u64::from(threads);
-                figures.threads_readable += 1;
-            }
-            if let Some(memory) = process.memory {
-                figures.memory += memory;
-                figures.memory_readable += 1;
-            }
-            if let Some(compressed) = process.compressed {
-                figures.compressed += compressed;
-                figures.compressed_readable += 1;
-            }
-            if let Some(bytes) = process.bytes_read {
-                figures.bytes_read = figures.bytes_read.saturating_add(bytes);
-                figures.bytes_read_readable += 1;
-            }
-            if let Some(bytes) = process.bytes_written {
-                figures.bytes_written = figures.bytes_written.saturating_add(bytes);
-                figures.bytes_written_readable += 1;
-            }
-            if let Some(rate) = process.read_rate {
-                figures.read_rate += rate;
-                figures.read_rate_measured += 1;
-            }
-            if let Some(rate) = process.write_rate {
-                figures.write_rate += rate;
-                figures.write_rate_measured += 1;
-            }
-            if let (Some(sent), Some(received)) = (process.network_sent, process.network_received) {
-                figures.network_sent += sent;
-                figures.network_received += received;
-                figures.network_readable += 1;
-            }
-            if let Some(rate) = process.network_sent_rate {
-                figures.network_sent_rate += rate;
-                figures.network_rate_readable += 1;
-            }
-            if let Some(rate) = process.network_received_rate {
-                figures.network_received_rate += rate;
-            }
-            if let Some(power) = process.power {
-                figures.power += power;
-                figures.power_measured += 1;
-            }
-            // `None` < `Some(false)` < `Some(true)`: yes if any member does.
-            figures.preventing_sleep = figures.preventing_sleep.max(process.preventing_sleep);
-            figures.lowest_pid = figures.lowest_pid.min(pid);
+            figures.add(process, self.reads_network_last);
         }
         figures
     }
@@ -1977,9 +2215,90 @@ impl Monitor {
                 return false;
             };
             !self.member_hidden(group, process, hidden, apple_group)
-                && (all || filter.matches_process(process))
+                && (all || self.member_matches(process, filter))
         }));
         out.sort_by(|a, b| compare_processes(&self.processes[a], &self.processes[b], sort));
+    }
+
+    /// Figures of project `id` over the members the options leave visible, or
+    /// `None` when it is not shown under `filter`; as for a group.
+    pub fn visible_project_figures(
+        &self,
+        id: ProjectId,
+        filter: &Filter,
+        hidden: Hidden,
+    ) -> Option<GroupFigures> {
+        let project = self.projects.get(&id)?;
+        let group = self.groups.get(&project.group)?;
+        let figures = |filter: &Filter| self.figures_of(group, &project.members, filter, hidden);
+        (figures(filter).members > 0).then(|| figures(&Filter::default()))
+    }
+
+    /// Fills `out` with the processes of project `id` shown under `filter`
+    /// and the visibility options.
+    pub fn visible_project_members(
+        &self,
+        id: ProjectId,
+        sort: Sort,
+        filter: &Filter,
+        hidden: Hidden,
+        out: &mut Vec<pid_t>,
+    ) {
+        out.clear();
+        if let Some(project) = self.projects.get(&id) {
+            self.visible_members_with_hidden(project.group, sort, filter, hidden, out);
+            out.retain(|pid| self.processes[pid].project == Some(id));
+        }
+    }
+
+    /// Fills `out` with the rows directly under group `id`: its projects and
+    /// the processes without one, sorted together.
+    pub fn visible_children(
+        &self,
+        id: GroupId,
+        sort: Sort,
+        filter: &Filter,
+        hidden: Hidden,
+        out: &mut Vec<Member>,
+    ) {
+        out.clear();
+        let mut members = Vec::new();
+        self.visible_members_with_hidden(id, sort, filter, hidden, &mut members);
+        let mut projects: Vec<ProjectId> = members
+            .iter()
+            .filter_map(|pid| self.processes[pid].project)
+            .collect();
+        projects.sort_unstable();
+        projects.dedup();
+        if projects.is_empty() {
+            out.extend(members.into_iter().map(Member::Process));
+            return;
+        }
+        let mut rows: Vec<(Member, &str, GroupFigures)> = Vec::new();
+        for id in projects {
+            if let Some(figures) = self.visible_project_figures(id, filter, hidden) {
+                rows.push((Member::Project(id), &self.projects[&id].name, figures));
+            }
+        }
+        for pid in members {
+            let process = &self.processes[&pid];
+            if process.project.is_none() {
+                let mut figures = GroupFigures::empty();
+                figures.add(process, self.reads_network_last);
+                rows.push((Member::Process(pid), process.display_name(), figures));
+            }
+        }
+        rows.sort_by(|(_, a_name, a), (_, b_name, b)| {
+            let mut order = compare_figures(a_name, a, b_name, b, sort);
+            if sort.column == Column::Processes {
+                // Processes sort by pid in this column.
+                order = order.then(a.lowest_pid.cmp(&b.lowest_pid));
+            }
+            directed(order, sort)
+                .then_with(|| compare_names(a_name, b_name))
+                .then(a.lowest_pid.cmp(&b.lowest_pid))
+        });
+        out.extend(rows.into_iter().map(|(member, ..)| member));
     }
 }
 
@@ -2231,8 +2550,23 @@ fn compare_groups(
     b_figures: &GroupFigures,
     sort: Sort,
 ) -> Ordering {
-    let order = match sort.column {
-        Column::Name => compare_names(&a.name, &b.name),
+    let order = compare_figures(&a.name, a_figures, &b.name, b_figures, sort);
+    // Ties keep a fixed order so rows do not swap places between samples.
+    directed(order, sort)
+        .then_with(|| compare_names(&a.name, &b.name))
+        .then(a.id.cmp(&b.id))
+}
+
+/// Ascending order of two rows by the figures they show.
+fn compare_figures(
+    a_name: &str,
+    a_figures: &GroupFigures,
+    b_name: &str,
+    b_figures: &GroupFigures,
+    sort: Sort,
+) -> Ordering {
+    match sort.column {
+        Column::Name => compare_names(a_name, b_name),
         Column::Cpu => compare_cpu(a_figures.readable_cpu(), b_figures.readable_cpu()),
         Column::CpuTime => a_figures
             .readable_cpu_time()
@@ -2278,11 +2612,7 @@ fn compare_groups(
         Column::PreventingSleep => a_figures.preventing_sleep.cmp(&b_figures.preventing_sleep),
         Column::Processes => a_figures.members.cmp(&b_figures.members),
         Column::Pid => a_figures.lowest_pid.cmp(&b_figures.lowest_pid),
-    };
-    // Ties keep a fixed order so rows do not swap places between samples.
-    directed(order, sort)
-        .then_with(|| compare_names(&a.name, &b.name))
-        .then(a.id.cmp(&b.id))
+    }
 }
 
 fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Ordering {
@@ -3645,6 +3975,9 @@ mod tests {
                 running: None,
                 path: Some(path.to_owned()),
                 group,
+                project: None,
+                repository: None,
+                folder_read: false,
                 identity: Identity {
                     unique_id: pid as u64,
                     version: 1,
@@ -4167,6 +4500,234 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(shown, "nightly-report.sh");
         assert!(naming::is_interpreter(&executable), "{executable}");
+    }
+
+    fn work_in(monitor: &mut Monitor, pid: pid_t, folder: &str) {
+        monitor.processes.get_mut(&pid).unwrap().repository = Some(Rc::new(Repository {
+            key: format!("{folder}/.git"),
+            folder: folder.to_owned(),
+            name: folder.rsplit('/').next().unwrap().to_owned(),
+        }));
+    }
+
+    fn project_of(monitor: &Monitor, pid: pid_t) -> Option<&str> {
+        let id = monitor.process(pid)?.project?;
+        Some(&monitor.project(id)?.name)
+    }
+
+    /// Terminal (4) started zsh (5), which started tool (6) in a project and
+    /// cargo (7) from it.
+    fn project_monitor() -> Monitor {
+        let mut monitor = fake_monitor();
+        for (pid, ppid) in [(4, 1), (5, 4), (6, 5), (7, 6)] {
+            monitor.processes.get_mut(&pid).unwrap().ppid = ppid;
+        }
+        work_in(&mut monitor, 6, "/w/shop");
+        monitor.assign_projects();
+        monitor
+    }
+
+    const HIGHEST_CPU: Sort = Sort {
+        column: Column::Cpu,
+        ascending: false,
+    };
+
+    fn children(monitor: &Monitor, sort: Sort, filter: &str, hidden: Hidden) -> Vec<Member> {
+        let mut out = Vec::new();
+        monitor.visible_children(2, sort, &Filter::new(filter), hidden, &mut out);
+        out
+    }
+
+    #[test]
+    fn a_process_without_a_project_takes_its_nearest_ancestors() {
+        let mut monitor = project_monitor();
+        assert_eq!(project_of(&monitor, 5), None, "a parent does not inherit");
+        assert_eq!(project_of(&monitor, 7), Some("shop"));
+        work_in(&mut monitor, 5, "/w/blog");
+        monitor.assign_projects();
+        assert_eq!(project_of(&monitor, 5), Some("blog"));
+        assert_eq!(project_of(&monitor, 7), Some("shop"), "the nearest");
+        // Its own folder wins.
+        work_in(&mut monitor, 7, "/w/blog");
+        monitor.assign_projects();
+        assert_eq!(project_of(&monitor, 7), Some("blog"));
+        // Rows that stay keep their id; empty ones go.
+        let blog = monitor.process(7).unwrap().project.unwrap();
+        work_in(&mut monitor, 6, "/w/blog");
+        monitor.assign_projects();
+        assert_eq!(monitor.process(6).unwrap().project, Some(blog));
+        assert_eq!(monitor.projects.len(), 1);
+    }
+
+    #[test]
+    fn the_app_itself_is_never_in_a_project() {
+        let mut monitor = fake_monitor();
+        for (pid, ppid) in [(4, 5000), (5, 4), (6, 5), (7, 6)] {
+            monitor.processes.get_mut(&pid).unwrap().ppid = ppid;
+        }
+        // Started from a project's folder, it does not pass it on either.
+        work_in(&mut monitor, 4, "/w/shop");
+        monitor.assign_projects();
+        for pid in 4..=7 {
+            assert_eq!(project_of(&monitor, pid), None, "{pid}");
+        }
+    }
+
+    #[test]
+    fn only_apps_have_projects_and_none_spans_two() {
+        let mut monitor = project_monitor();
+        for pid in [2, 9, 10] {
+            work_in(&mut monitor, pid, "/w/shop");
+        }
+        // Not the browser itself, but a tool it started.
+        monitor.processes.get_mut(&9).unwrap().path = Some("/opt/tool".to_owned());
+        monitor.assign_projects();
+        assert_eq!(project_of(&monitor, 2), None, "macOS");
+        assert_eq!(project_of(&monitor, 10), None, "a program outside apps");
+        assert_eq!(project_of(&monitor, 9), Some("shop"));
+        assert_ne!(
+            monitor.process(9).unwrap().project,
+            monitor.process(6).unwrap().project
+        );
+    }
+
+    #[test]
+    fn project_rows_add_up_and_sort_among_processes() {
+        let mut monitor = project_monitor();
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        let none = Hidden::default();
+        let rows = children(&monitor, HIGHEST_CPU, "", none);
+        assert_eq!(
+            rows,
+            [
+                Member::Project(shop),
+                Member::Process(5),
+                Member::Process(4)
+            ]
+        );
+        let everything = Filter::default();
+        let project = monitor
+            .visible_project_figures(shop, &everything, none)
+            .unwrap();
+        assert_eq!((project.members, project.cpu), (2, 12.0));
+        let group = monitor.visible_group_figures(2, &everything, none).unwrap();
+        assert_eq!((group.members, group.cpu), (4, 15.0));
+        assert_eq!(group.memory, project.memory + 100 + 200);
+
+        let by_name = Sort {
+            column: Column::Name,
+            ascending: true,
+        };
+        assert_eq!(
+            children(&monitor, by_name, "", none),
+            [
+                Member::Project(shop),
+                Member::Process(4),
+                Member::Process(5)
+            ]
+        );
+        // Undisclosed figures sort last and show nothing, as for a group.
+        for pid in [6, 7] {
+            monitor.processes.get_mut(&pid).unwrap().cpu = None;
+        }
+        assert_eq!(
+            children(&monitor, HIGHEST_CPU, "", none).last(),
+            Some(&Member::Project(shop))
+        );
+        let project = monitor
+            .visible_project_figures(shop, &everything, none)
+            .unwrap();
+        assert_eq!(project.readable_cpu(), None);
+    }
+
+    #[test]
+    fn search_and_hiding_reach_into_projects() {
+        let mut monitor = project_monitor();
+        work_in(&mut monitor, 5, "/w/blog");
+        monitor.assign_projects();
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        let members = |filter: &str, hidden| {
+            let mut out = Vec::new();
+            let filter = Filter::new(filter);
+            monitor.visible_project_members(shop, HIGHEST_CPU, &filter, hidden, &mut out);
+            out
+        };
+        let none = Hidden::default();
+        // By the project's name, all of it; by a process's, only that one.
+        for (text, shown) in [("shop", vec![7, 6]), ("cargo", vec![7])] {
+            assert_eq!(members(text, none), shown, "{text}");
+            let rows = children(&monitor, HIGHEST_CPU, text, none);
+            assert_eq!(rows, [Member::Project(shop)], "{text}");
+        }
+        assert!(monitor.project_name_matches(shop, &Filter::new("SHOP")));
+        assert!(!monitor.project_name_matches(shop, &Filter::new("cargo")));
+        assert!(monitor.project_name_matches(shop, &Filter::new("terminal")));
+        // `blog` holds only Apple's shell.
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        let rows = children(&monitor, HIGHEST_CPU, "", apple);
+        assert_eq!(rows, [Member::Project(shop)]);
+    }
+
+    #[test]
+    fn projects_with_one_name_are_told_apart() {
+        let mut monitor = project_monitor();
+        work_in(&mut monitor, 7, "/other/shop");
+        monitor.assign_projects();
+        assert_eq!(project_of(&monitor, 6), Some("shop (w)"));
+        assert_eq!(project_of(&monitor, 7), Some("shop (other)"));
+        work_in(&mut monitor, 7, "/w/shop");
+        monitor.assign_projects();
+        assert_eq!(project_of(&monitor, 6), Some("shop"));
+    }
+
+    #[test]
+    fn a_process_that_changes_folder_moves_within_a_few_samples() {
+        let root = std::env::temp_dir().join(format!("monirust-move-{}", std::process::id()));
+        let root = {
+            std::fs::create_dir_all(&root).unwrap();
+            root.canonicalize().unwrap()
+        };
+        for name in ["one", "two"] {
+            std::fs::create_dir_all(root.join(name).join(".git")).unwrap();
+            std::fs::write(root.join(name).join(".git/HEAD"), "").unwrap();
+        }
+        let mut child = std::process::Command::new("/bin/bash")
+            .args(["-c", "read -r _; cd ../two; read -r _"])
+            .current_dir(root.join("one"))
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as pid_t;
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        // The test may run outside any app: put the shell in one.
+        monitor.forget(pid);
+        let app = GroupId::MAX;
+        add_group(&mut monitor, app, Key::App("/A.app".to_owned()), &[pid]);
+        monitor.by_key.insert(Key::App("/A.app".to_owned()), app);
+        add_process(&mut monitor, pid, app, "/bin/bash", None, None);
+        {
+            let uid = monitor.uid;
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.identity = sys::identity(pid).unwrap();
+            process.uid = uid;
+        }
+        monitor.refresh(Needs::NONE);
+        let first = project_of(&monitor, pid).map(str::to_owned);
+        std::io::Write::write_all(child.stdin.as_mut().unwrap(), b"\n").unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        for _ in 0..FOLDER_RECHECK_SAMPLES {
+            monitor.refresh(Needs::NONE);
+        }
+        let second = project_of(&monitor, pid).map(str::to_owned);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(first.as_deref(), Some("one"));
+        assert_eq!(second.as_deref(), Some("two"));
     }
 
     #[test]

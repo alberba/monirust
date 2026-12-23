@@ -13,7 +13,7 @@ use block2::RcBlock;
 use libc::pid_t;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId, Needs};
+use monirust::monitor::{Filter, GroupId, Needs, ProjectId};
 use monirust::sys::{self, Identity};
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, Message, sel};
@@ -91,6 +91,9 @@ enum Target {
     },
     Group {
         id: GroupId,
+    },
+    Project {
+        id: ProjectId,
     },
 }
 
@@ -204,7 +207,7 @@ pub fn open_double_click(controller: &Controller) {
     let Some(row) = single_row(outline, index) else {
         return;
     };
-    if matches!(row, Row::Group(_))
+    if matches!(row, Row::Group(_) | Row::Project(_))
         && let Some(event) = NSApplication::sharedApplication(controller.mtm()).currentEvent()
         && matches!(
             event.r#type(),
@@ -256,11 +259,7 @@ fn single_row(outline: &objc2_app_kit::NSOutlineView, index: isize) -> Option<Ro
 }
 
 fn exists(controller: &Controller, row: Row) -> bool {
-    let state = controller.state();
-    match row {
-        Row::Group(id) => state.monitor.group(id).is_some(),
-        Row::Process(pid) => state.monitor.process(pid).is_some(),
-    }
+    controller.state().exists(row)
 }
 
 fn open(controller: &Controller, row: Row) {
@@ -308,7 +307,18 @@ pub fn show_in_finder(controller: &Controller) {
     let Some(path) = path else {
         return;
     };
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path));
+    // Said to be a folder or not here, as finding out would look inside a
+    // project's folder, which can be one macOS asks the user about.
+    let folder = controller.info_mut(|slot| {
+        slot.as_ref()
+            .is_some_and(|sheet| matches!(sheet.target, Target::Project { .. }))
+    });
+    let path = NSString::from_str(&path);
+    let url = if folder {
+        NSURL::fileURLWithPath_isDirectory(&path, true)
+    } else {
+        NSURL::fileURLWithPath(&path)
+    };
     let urls = NSArray::from_retained_slice(&[url]);
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
 }
@@ -378,6 +388,7 @@ pub fn update(controller: &Controller) {
                 .process(pid)
                 .is_some_and(|process| process.identity == identity),
             Target::Group { id } => state.monitor.group(id).is_some(),
+            Target::Project { id } => state.monitor.project(id).is_some(),
         };
         if !alive {
             sheet.exited = true;
@@ -445,12 +456,31 @@ fn live_value(
                 _ => MISSING.to_owned(),
             }
         }
-        Target::Group { id } => {
-            let group = state.monitor.group(*id);
-            let figures =
-                state
-                    .monitor
-                    .visible_group_figures(*id, &Filter::default(), state.hidden);
+        Target::Group { .. } | Target::Project { .. } => {
+            let everything = Filter::default();
+            let (figures, members, group) = match target {
+                Target::Project { id } => {
+                    let project = state.monitor.project(*id);
+                    (
+                        state
+                            .monitor
+                            .visible_project_figures(*id, &everything, state.hidden),
+                        project.map_or(0, |project| project.members.len()),
+                        project.and_then(|project| state.monitor.group(project.group)),
+                    )
+                }
+                Target::Group { id } => {
+                    let group = state.monitor.group(*id);
+                    (
+                        state
+                            .monitor
+                            .visible_group_figures(*id, &everything, state.hidden),
+                        group.map_or(0, |group| group.members.len()),
+                        group,
+                    )
+                }
+                Target::Process { .. } => unreachable!("matched above"),
+            };
             match field {
                 LiveField::Processes => group.map_or_else(
                     || MISSING.to_owned(),
@@ -464,7 +494,7 @@ fn live_value(
                         } else {
                             "Hide Apple Apps"
                         };
-                        group_processes_text(group.members.len(), visible, option)
+                        group_processes_text(members, visible, option)
                     },
                 ),
                 LiveField::GroupCpu => {
@@ -521,6 +551,10 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 identity,
                 start_unix_ns,
             };
+            let project = process
+                .project
+                .and_then(|id| state.monitor.project(id))
+                .map_or_else(|| MISSING.to_owned(), |project| project.name.clone());
             let sections = vec![
                 SectionData {
                     title: "Identity and Origin",
@@ -528,6 +562,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                         field("Name", process.display_name().to_owned()),
                         number("PID", pid.to_string()),
                         field("App", app_name),
+                        field("Project", project),
                         field("Parent Process", parent),
                         field("Responsible Process", responsible),
                         field("User", user),
@@ -570,6 +605,29 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 exit_message: "This process has exited. Showing the last known information.",
             })
         }
+        Row::Project(id) => {
+            let project = state.monitor.project(id)?;
+            let app = state.monitor.group(project.group)?.name.clone();
+            let folder = project.repository.folder.clone();
+            Some(Content {
+                title: project.name.clone(),
+                subtitle: "Project".to_owned(),
+                sections: vec![
+                    SectionData {
+                        title: "Identity and Origin",
+                        fields: vec![
+                            field("Name", project.name.clone()),
+                            field("App", app),
+                            field("Folder", folder.clone()),
+                        ],
+                    },
+                    usage_section(),
+                ],
+                target: Target::Project { id },
+                finder_path: Some(folder),
+                exit_message: "These processes have exited. Showing the last known information.",
+            })
+        }
         Row::Group(id) => {
             let group = state.monitor.group(id)?;
             let kind = group.kind();
@@ -608,15 +666,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                         field("Version", version.unwrap_or_else(|| MISSING.to_owned())),
                     ],
                 },
-                SectionData {
-                    title: "Usage",
-                    fields: vec![
-                        live("Processes", LiveField::Processes),
-                        live("% CPU", LiveField::GroupCpu),
-                        live("CPU Time", LiveField::GroupCpuTime),
-                        live("Memory", LiveField::GroupMemory),
-                    ],
-                },
+                usage_section(),
             ];
             let exit_message = match kind {
                 Kind::App => "This app is no longer running. Showing the last known information.",
@@ -631,6 +681,19 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 exit_message,
             })
         }
+    }
+}
+
+/// Summed usage of a group or project.
+fn usage_section() -> SectionData {
+    SectionData {
+        title: "Usage",
+        fields: vec![
+            live("Processes", LiveField::Processes),
+            live("% CPU", LiveField::GroupCpu),
+            live("CPU Time", LiveField::GroupCpuTime),
+            live("Memory", LiveField::GroupMemory),
+        ],
     }
 }
 

@@ -62,6 +62,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
 - **Spot what does not belong.** Anything that is not part of an app or of
   macOS gets a row of its own, named after its executable. Processes an app
   left running after it quit are marked **Abandoned** and can be quit together.
+- **See which project it is for.** Inside a terminal or an editor, the
+  processes working in the same Git repository share a row of their own, with
+  their total. [How projects are found](#projects-inside-an-app).
 - **Look at one resource at a time.** All keeps today's table; CPU adds CPU
   Time, Threads and the machine's thread count; Memory adds Compressed Memory
   and the machine's memory figures; Disk adds Bytes Written and Bytes Read per
@@ -212,7 +215,9 @@ search fields, and `SetStoreUpdateService`.</sub>
   whose output is a file, terminal or `/dev/null` is ruled out for good. Later
   samples cost one identity check per process, which also catches reused PIDs,
   plus one usage read; a process's parent is read again only when that parent
-  leaves the list.
+  leaves the list. Working folders are read when a process appears and then
+  every five samples, and the repository of each folder is remembered for about
+  a minute.
 - **Rows are updated in place.** Only the figures that changed are redrawn, so
   the selection, expanded groups and scroll position stay put.
 
@@ -305,13 +310,13 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Action | How |
 | --- | --- |
 | Switch views | The centred All / CPU / Memory / Disk / Network / Energy selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy (⌘1 to ⌘6) |
-| See an app's processes | Click the disclosure triangle |
+| See an app's processes and projects | Click the disclosure triangle; a project has its own |
 | Sort | Click a column header; click again to reverse |
-| Filter | ⌘F, then type part of a name (a process also answers to its executable's) or a PID |
+| Filter | ⌘F, then type part of a name (a process also answers to its executable's, and a project to its own) or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
-| Get info on a process or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
+| Get info on a process, project or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
-| Quit a process or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
+| Quit a process, project or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 | Update monirust | Click **Update Available** in the toolbar, or monirust › Check for Updates… |
 | Turn automatic checks off | monirust › Check for Updates Automatically |
 | See what changed | Help › What's New |
@@ -332,7 +337,9 @@ hidden. Hidden rows stay hidden while searching.
 
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
-the processes that keep your session running.
+the processes that keep your session running. Quitting a project lists its
+processes in the confirmation and closes those alone: the app itself keeps
+running.
 
 **Get Info** opens a sheet on the main window with four parts: identity and
 origin (name, PID, app, parent and responsible process, user, executable path,
@@ -344,7 +351,8 @@ not on the macOS group), Copy every field as text, and Quit… (which opens the
 same confirmation as the toolbar and menu). On an app row the sheet describes
 the bundle: path, version, signature, number of processes and summed usage,
 matching the row's visible members and naming any members the hide option
-leaves out. Values are selectable; what macOS does not disclose, such as
+leaves out. On a project row it shows the project's name, app, folder, number
+of processes and summed usage. Values are selectable; what macOS does not disclose, such as
 another user's arguments, shows "—". If the process or app exits while the
 sheet is open, it says so and keeps the last values readable. Only one sheet
 is open at a time: Get Info, the Quit commands and Help › What's New are
@@ -391,7 +399,7 @@ it onto your `PATH` as `monirust-cli`. From a checkout:
 ```sh
 cargo run --release --bin monirust-cli                     # groups sorted by memory
 cargo run --release --bin monirust-cli -- --cpu            # sorted by CPU
-cargo run --release --bin monirust-cli -- --expand         # list the processes inside each group
+cargo run --release --bin monirust-cli -- --expand         # list the projects and processes inside each group
 cargo run --release --bin monirust-cli -- --top 15         # only the first 15 groups
 cargo run --release --bin monirust-cli -- --filter brave   # only matching groups and processes
 cargo run --release --bin monirust-cli -- --hide-macos     # drop the macOS group
@@ -422,7 +430,9 @@ cargo run --release --bin monirust-cli -- quit <token>
 
 Every command accepts `--json`; each object carries `"schema_version": 1` and
 `--help` on the command lists its fields and exit codes. In `list`, a process's
-`name` is its executable and `display_name` the name the table shows. Usage errors under
+`name` is its executable, `display_name` the name the table shows and `project`
+the folder of its project, or `null`; each group lists its `projects` with their
+totals. Usage errors under
 `--json` also print JSON with a non-zero exit. `quit` names processes by the
 token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
 bare PID is accepted only with `--dry-run`. It asks regular apps to quit
@@ -515,6 +525,31 @@ that terminal. Rules 1–3 keep priority over rule 4, which attaches processes
 launchd adopted or detached themselves to the app whose environment they
 carry. Rule 6 is where an unknown process stands out on its own row.
 
+### Projects inside an app
+
+Within an app, processes that work in the same Git repository are put together
+under a row with a folder icon and the repository's name. The app's total does
+not change.
+
+- **Which repository.** The one that holds the process's working folder. All the
+  linked worktrees of a repository count as that repository; a submodule is a
+  repository of its own. A process whose own folder is in no repository joins the
+  project of the closest process that started it, within the same app.
+- **What stays outside.** The app's own main process, always, and any process
+  with no repository. The **macOS** group and programs outside any app have no
+  projects.
+- **Names.** Two repositories with the same name in one app show their parent
+  folder too: `api (acme)` and `api (globex)`.
+- **Your home folder is not a project**, even if it is a Git repository, as with
+  some dotfiles setups. Otherwise it would take in everything below it.
+
+**monirust never asks for access to your folders to do this.** It decides from
+the path alone, without touching the disk, that it will not look inside Desktop,
+Documents, Downloads, Movies, Music, Pictures, the Trash, `~/Library` (iCloud
+Drive and other cloud drives included), any network or removable volume, or
+anything under `/Volumes`. Processes working there show without a project. It
+finds repositories by reading a few small files and never runs `git`.
+
 ## How processes are named
 
 A process row shows the file name of its executable, except when that says
@@ -572,6 +607,10 @@ could be private; the menu says which name it will search for.
 - **Preventing Sleep names the process that holds the assertion**, as `pmset`
   does. Some system services hold one on behalf of an app: while an app plays
   audio, `coreaudiod` in the **macOS** group is the one that says Yes.
+- **Repositories in guarded folders are not projects.** One kept in Documents
+  or on an external disk is not looked for, because reading it would make macOS
+  ask you for access. A process started by one that has since quit also loses the
+  project it took from it, unless its own folder is in the repository.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.

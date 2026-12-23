@@ -161,14 +161,15 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 `NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column). Its columns depend on the view (see Views).
 
 - **Group row:** disclosure triangle, icon, name, summed % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep, process count. PID is blank.
-- **Process row:** indented under its group, no icon, name (see Process names), its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
+- **Project row:** only inside an app group, between it and its processes: disclosure triangle, folder icon, repository name (`api (acme)` when two in the app share it), and the same figures and process count as a group row, over its visible members. PID is blank. Its tooltip is the folder. It sorts among the app's other processes by the same column and starts collapsed. The app's own main process is never inside one, and the macOS group and programs outside any app have none.
+- **Process row:** indented under its group or project, no icon, name (see Process names), its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
 - **Process names:** the executable's file name, unless it says little. An executable named only after a version shows its `argv[0]` file name (`claude`); node, bun, deno, python, ruby, perl, sh, bash and zsh show their script's file name (`e2e-server.mjs`), or a known tool with a known subcommand (`playwright test`); a known Chromium `--type=` adds its role in parentheses (`chrome-headless-shell (GPU)`). Never copy an argument: it can be a secret. Inline code, an unknown option before the script or any other doubt shows the executable's name. The table, the confirmation sheets and Get Info show this name; the tooltip keeps the executable path.
 - **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
-- **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort. Only the text of loaded rows whose rounded figures changed is rewritten.
+- **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort, also when a process moves to another project. Only the text of loaded rows whose rounded figures changed is rewritten.
 
 ### Search
 
-`NSSearchToolbarItem`, placeholder "Search", filters as the user types. Matching is case-insensitive on group and process names, and on a process's executable name when the row shows another; a number also matches that PID. A group whose own name matches shows all its processes; a group shown only for some of its processes shows just those, and is expanded while the search lasts. ⌘F focuses the field; Escape clears it.
+`NSSearchToolbarItem`, placeholder "Search", filters as the user types. Matching is case-insensitive on group, project and process names, and on a process's executable name when the row shows another; a number also matches that PID. A group whose own name matches shows all its processes; a group shown only for some of its processes shows just those, and is expanded while the search lasts. A project whose name matches shows all its processes, and one that holds a match is expanded in the same way; rows the user had already opened stay open afterwards. ⌘F focuses the field; Escape clears it.
 
 ### Filters
 
@@ -181,11 +182,11 @@ Both sit in the View menu with a checkmark and in the toolbar's filter control (
 
 ### Quit button and command
 
-SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group with at least one such process. The **macOS** group can never be quit as a whole: it contains `loginwindow`, and quitting it would log the user out.
+SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group or project with at least one such process. The **macOS** group can never be quit as a whole: it contains `loginwindow`, and quitting it would log the user out.
 
 ### Search the Web command
 
-View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, even when the row shows the script it runs, whose name can be private, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group.
+View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, even when the row shows the script it runs, whose name can be private, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group or a project, whose name can be private.
 
 ### Quit Abandoned Processes
 
@@ -197,6 +198,7 @@ View › Quit Abandoned Processes…, and a toolbar button that appears only whi
 
 - Title: `Quit “Safari” and its 12 processes?` or `Quit “node” (PID 4242)?`
 - Body: what Quit does (asks the app or process to close as it normally would), what Force Quit does (stops it at once, unsaved changes are lost), and how many processes belong to another user and will keep running. A group row stands for the whole app: quitting it also quits members that Hide Apple Apps keeps out of the table, and the body says how many.
+- A project row: `Quit “storefront” and its 5 processes?`, a scrollable list of `name (PID n)`, and a body that says the app itself keeps running. Each process is signalled on its own after its identity is checked again, and the app's main process never is.
 - If some processes refuse for lack of rights, a second sheet says how many and why.
 
 ### Information sheet
@@ -205,11 +207,11 @@ A sheet attached to the main window (never a separate window), opened by ⌘I, a
 
 Three sections of selectable label/value rows, plus an action row:
 
-1. **Identity and Origin:** process rows show name, PID, app, parent process, responsible process, user, executable path, arguments, start time and running time; group rows show name and bundle path.
-2. **Signature and Provenance:** who signed the executable (Apple, Developer ID or App Store with name and team, ad hoc, unsigned), bundle identifier and version. Group rows describe their `.app` bundle.
+1. **Identity and Origin:** process rows show name, PID, app, parent process, responsible process, user, executable path, arguments, start time and running time; group rows show name and bundle path; project rows show name, app and folder. A process in a project also shows it.
+2. **Signature and Provenance:** who signed the executable (Apple, Developer ID or App Store with name and team, ad hoc, unsigned), bundle identifier and version. Group rows describe their `.app` bundle; project rows have no such section.
 3. **Usage:** process rows show % CPU, CPU time, memory and threads; group rows show process count and summed % CPU, CPU time and memory over the members the table shows, naming any members the hide option leaves out (Hide Apple Apps, or Hide macOS Processes for the macOS group). Figures update on every sample while the sheet is open, in the same format and semantic colours as the table, in every view: while the sheet is open the sample fills the sheet's usage figures from the usage read the views already take, and reads `sys::threads` only for the sheet's process when the current view does not read thread counts.
 
-The action row has **Show in Finder**, **Search the Web**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape), in that order. **Search the Web** opens the default browser for the same name as View › Search the Web (the executable name of a process, the app name of a group) and leaves the sheet open; like the command, it is absent on the **macOS** group, which is no app to search for. On the main window the table keeps refreshing behind the sheet; the usage fields come from the read every view already takes (only the open process's thread count is read on demand when the view does not show threads), so nothing extra is read for other processes. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
+The action row has **Show in Finder**, **Search the Web**, **Copy** (every field as text), **Quit…** (opens the standard confirmation sheet) and **Close** (Escape), in that order. **Search the Web** opens the default browser for the same name as View › Search the Web (the executable name of a process, the app name of a group) and leaves the sheet open; like the command, it is absent on the **macOS** group, which is no app to search for, and on a project. On the main window the table keeps refreshing behind the sheet; the usage fields come from the read every view already takes (only the open process's thread count is read on demand when the view does not show threads), so nothing extra is read for other processes. Values macOS does not disclose for the current user show "—" in secondary text. If the process or app exits while the sheet is open, a line under the title says so, live updates stop and the last values stay readable. A sheet stays at most 560 pt tall; longer values such as a long command line scroll inside it.
 
 ### What's New sheet
 
@@ -279,6 +281,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Keep the user's place: selection, expanded groups and scroll position survive refreshes and view switches.
 - Name things as Activity Monitor does (% CPU, CPU Time, Memory, Compressed Memory, Threads, Preventing Sleep, Processes, PID, Quit, Force Quit) so nothing needs learning.
 - Decide whether an app is Apple's from its code signature, not from where it is installed.
+- Decide from the path alone, before any disk access, whether a working folder may be looked into; keep the answer for about a minute.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop full sampling whenever the window cannot be seen, and read only the counters behind the current view's graphs, on the slow timer.
 - Read only the figures the visible view or an open information sheet shows.
@@ -300,7 +303,8 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Present the summed power of the readable processes as the power of the Mac.
 - Let a missing private framework crash or leave stale per-process network figures instead of "—".
 - Bold or colour rows to signal state; the table stays uniform.
-- Show a raw argument outside Get Info, or send a script's name to the web.
+- Show a raw argument outside Get Info, or send a script's or project's name to the web.
+- Touch the disk, not even with `stat`, inside a home's Desktop, Documents, Downloads, Movies, Music, Pictures, Trash or Library, or on any volume but the startup disk: macOS would ask the user for access. Nor run `git`.
 - Offer to quit the whole macOS group, or anything that needs root: monirust has no privileged helper.
 - Send any identifier of the user or machine, or make a request while the window is hidden beyond the single launch check.
 
@@ -311,6 +315,7 @@ From back to front: window background (summary bar) → table rows (alternating)
 ## Iconography
 
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
+- **Project rows:** the SF Symbol `folder`, at the size of a group icon.
 - **Process rows:** no icon; indentation marks them.
 - **Toolbar:** SF Symbols only (`xmark.octagon` for Quit, `xmark.octagon.fill` for Quit Abandoned with its count, `line.horizontal.3.decrease.circle` / `.fill` for the filter control, `arrow.down.circle` for Update Available), rendered by the toolbar in the system style.
 - **Notes lists:** a typographic `•` in `secondaryLabelColor` for each entry; no SF Symbol.
@@ -376,6 +381,7 @@ Where each part of this reference lives in the code:
 | Menu bar | `src/app/menu.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
 | Process names from what they run | `src/naming.rs` |
+| Projects: the repository of a working folder, and where not to look | `src/project.rs` |
 | Bundle identifier resolution | `src/bundle.rs` |
 | Process environment and descriptor reads; process resource counters, including disk bytes and energy; IOKit block-storage, power assertion and battery reads; machine network reads | `src/sys.rs` |
 | Per-process network counters (private NetworkStatistics framework) | `src/nstat.rs` |
