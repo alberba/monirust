@@ -48,7 +48,7 @@ jobs:
           sha256=$(cut -d ' ' -f 1 monirust.zip.sha256)
           sed -e "s/@VERSION@/${GITHUB_REF_NAME#v}/" -e "s/@SHA256@/$sha256/" \
             packaging/homebrew/monirust.rb > monirust-cask.rb
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: cask
           path: monirust-cask.rb
@@ -73,7 +73,7 @@ jobs:
         with:
           repository: alberba/homebrew-tap
           ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: cask
       - name: Push the updated cask
