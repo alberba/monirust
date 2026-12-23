@@ -376,30 +376,35 @@ pub fn process_strings(pid: pid_t) -> Option<ProcessStrings> {
             0,
         )
     };
-    if status != 0 {
+    // A full buffer means the block did not fit, as when the process ran
+    // `exec` in between: the kernel then drops its beginning, not its end.
+    if status != 0 || len >= buf.len() {
         return None;
     }
-    buf.truncate(len.min(buf.len()));
+    buf.truncate(len);
     parse_procargs(&buf)
 }
 
 /// Parses the block `KERN_PROCARGS2` returns: a 4-byte `argc`, the
 /// executable path, NUL padding, `argc` arguments and then the environment,
-/// all NUL-terminated.
+/// all NUL-terminated. `None` if it does not have that shape.
+///
+/// XNU pads the path to the size of a pointer (`exec_extract_strings`), which
+/// is 8 bytes in every process macOS 11 or later runs. Any further NUL is an
+/// empty argument: skipping it would move every other one a place.
 fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
-    if buf.len() < 4 {
+    let (argc, buf) = buf.split_first_chunk()?;
+    let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
+    // Each argument takes one byte or more.
+    if argc > buf.len() {
         return None;
     }
-    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if argc < 0 || argc as usize > buf.len() / 2 + 1 {
+    let (path, end) = next_string(buf, 0)?;
+    let mut offset = end.next_multiple_of(8);
+    if path.is_empty() || buf.get(end..offset)?.iter().any(|&byte| byte != 0) {
         return None;
     }
-    let mut offset = 4;
-    offset = next_string(buf, offset)?.1;
-    while offset < buf.len() && buf[offset] == 0 {
-        offset += 1;
-    }
-    let mut argv = Vec::with_capacity(argc as usize);
+    let mut argv = Vec::with_capacity(argc);
     for _ in 0..argc {
         let (value, next) = next_string(buf, offset)?;
         argv.push(String::from_utf8_lossy(value).into_owned());
@@ -411,7 +416,7 @@ fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
         offset = next;
         if let Some(value) = entry
             .strip_prefix(b"__CFBundleIdentifier=")
-            .filter(|value| !value.is_empty())
+            .filter(|value| is_bundle_id(value))
         {
             bundle_id = Some(String::from_utf8_lossy(value).into_owned());
         }
@@ -422,6 +427,13 @@ fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
         args: argv.collect(),
         bundle_id,
     })
+}
+
+/// Whether `value` is written as a bundle identifier. The environment can
+/// hold anything, and this value can be shown as the name of an app.
+fn is_bundle_id(value: &[u8]) -> bool {
+    let plain = |byte: &u8| byte.is_ascii_alphanumeric() || b".-_".contains(byte);
+    !value.is_empty() && value.iter().all(plain)
 }
 
 fn next_string(buf: &[u8], offset: usize) -> Option<(&[u8], usize)> {
@@ -996,72 +1008,11 @@ pub fn home_dir(uid: u32) -> Option<String> {
     passwd_string(uid, |passwd| passwd.pw_dir).filter(|home| !home.is_empty())
 }
 
-/// Command-line arguments of `pid`, or `None` when the kernel refuses them.
+/// Command line of `pid` with its `argv[0]`, or `None` when the kernel refuses
+/// it.
 pub fn arguments(pid: pid_t) -> Option<Vec<String>> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
-    let mut size = 0usize;
-    // SAFETY: `mib` is an array of three ints and a null buffer asks for size.
-    let status = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 || size <= size_of::<i32>() || size > 4 * 1024 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; size];
-    let mut written = size;
-    // SAFETY: `buf` has `size` writable bytes.
-    let status = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as u32,
-            buf.as_mut_ptr().cast::<c_void>(),
-            &mut written,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if status != 0 {
-        return None;
-    }
-    buf.truncate(written.min(buf.len()));
-    parse_procargs2(&buf)
-}
-
-/// Parses a `KERN_PROCARGS2` buffer: the argument count, the executable path,
-/// then that many NUL-terminated arguments.
-fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
-    let header: [u8; 4] = buf.get(..4)?.try_into().ok()?;
-    let argc = usize::try_from(i32::from_ne_bytes(header)).ok()?;
-    let mut pos = 4;
-    while pos < buf.len() && buf[pos] != 0 {
-        pos += 1;
-    }
-    if pos >= buf.len() {
-        return None;
-    }
-    while pos < buf.len() && buf[pos] == 0 {
-        pos += 1;
-    }
-    let mut args = Vec::with_capacity(argc.min(4096));
-    for _ in 0..argc {
-        if pos >= buf.len() {
-            break;
-        }
-        let start = pos;
-        while pos < buf.len() && buf[pos] != 0 {
-            pos += 1;
-        }
-        args.push(String::from_utf8_lossy(&buf[start..pos]).into_owned());
-        pos = (pos + 1).min(buf.len());
-    }
-    (args.len() == argc).then_some(args)
+    let strings = process_strings(pid)?;
+    Some([vec![strings.argv0], strings.args].concat())
 }
 
 /// Why a signal was not delivered.
@@ -1770,18 +1721,15 @@ mod tests {
         assert!(responsible_alive(1));
     }
 
-    #[test]
-    fn parses_procargs2_and_reads_own_arguments() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&3i32.to_ne_bytes());
-        buf.extend_from_slice(b"/bin/echo\0\0\0echo\0hi\0there\0\0");
-        assert_eq!(
-            parse_procargs2(&buf),
-            Some(vec!["echo".to_owned(), "hi".to_owned(), "there".to_owned()])
-        );
-        assert_eq!(parse_procargs2(&[]), None);
-        let args = arguments(std::process::id() as pid_t).expect("own arguments");
-        assert!(!args.is_empty());
+    /// A `KERN_PROCARGS2` block as the kernel lays it out.
+    fn procargs(path: &str, argv: &[&str], env: &[&str]) -> Vec<u8> {
+        let mut block = format!("{path}\0").into_bytes();
+        block.resize(block.len().next_multiple_of(8), 0);
+        for text in argv.iter().chain(env) {
+            block.extend_from_slice(text.as_bytes());
+            block.push(0);
+        }
+        [&(argv.len() as i32).to_ne_bytes()[..], &block].concat()
     }
 
     #[test]
@@ -1795,29 +1743,82 @@ mod tests {
 
     #[test]
     fn parses_the_procargs_block() {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&2i32.to_ne_bytes()); // argc
-        buf.extend_from_slice(b"/opt/homebrew/bin/node\0");
-        buf.extend_from_slice(&[0, 0, 0]); // alignment padding
-        buf.extend_from_slice(b"node\0");
-        buf.extend_from_slice(b"/usr/bin/tool\0");
-        buf.extend_from_slice(b"PATH=/bin\0");
-        buf.extend_from_slice(b"__CFBundleIdentifier=com.t3tools.t3code\0");
-        buf.extend_from_slice(b"OTHER=1\0");
-        let parsed = parse_procargs(&buf).expect("parsed");
-        assert_eq!(parsed.argv0, "node");
-        assert_eq!(parsed.args, ["/usr/bin/tool"]);
-        assert_eq!(parsed.bundle_id.as_deref(), Some("com.t3tools.t3code"));
-
-        // No bundle identifier in the environment.
-        let mut plain = Vec::new();
-        plain.extend_from_slice(&1i32.to_ne_bytes());
-        plain.extend_from_slice(b"/bin/sleep\0\0");
-        plain.extend_from_slice(b"sleep\0");
-        plain.extend_from_slice(b"PATH=/bin\0");
-        let parsed = parse_procargs(&plain).expect("parsed plain");
+        let env = ["PATH=/bin", "__CFBundleIdentifier=com.example.acme", "A=1"];
+        // Every length of padding, with an ordinary and an empty `argv[0]`.
+        for length in 1..=16 {
+            let path = format!("/{}", "x".repeat(length));
+            for argv0 in ["node", ""] {
+                let block = procargs(&path, &[argv0, "p.js", "", "hunter2"], &env);
+                let parsed = parse_procargs(&block).expect("parsed");
+                assert_eq!(parsed.argv0, argv0, "{path}");
+                assert_eq!(parsed.args, ["p.js", "", "hunter2"], "{path}");
+                assert_eq!(parsed.bundle_id.as_deref(), Some("com.example.acme"));
+            }
+        }
+        let parsed = parse_procargs(&procargs("/bin/sleep", &["sleep"], &["A=1"])).unwrap();
         assert!(parsed.args.is_empty());
         assert_eq!(parsed.bundle_id, None);
+        // The kernel leaves out the environment of protected processes.
+        let parsed = parse_procargs(&procargs("/bin/ls", &["", "-l"], &[])).unwrap();
+        assert_eq!(
+            (&*parsed.argv0, &*parsed.args),
+            ("", &["-l".to_owned()][..])
+        );
+    }
+
+    #[test]
+    fn a_block_of_another_shape_gives_nothing() {
+        let block = procargs("/bin/bash", &["bash", "p.sh"], &[]);
+        for length in 0..block.len() {
+            assert_eq!(parse_procargs(&block[..length]), None, "{length}");
+        }
+        // Something other than padding after the path.
+        let mut shifted = block.clone();
+        shifted[4 + "/bin/bash".len() + 1] = b'x';
+        assert_eq!(parse_procargs(&shifted), None);
+        let mut endless = block;
+        endless[..4].copy_from_slice(&i32::MAX.to_ne_bytes());
+        assert_eq!(parse_procargs(&endless), None);
+        assert_eq!(parse_procargs(&procargs("", &["bash", "p.sh"], &[])), None);
+    }
+
+    #[test]
+    fn only_a_bundle_identifier_is_taken_from_the_environment() {
+        for text in ["", "token hunter2", "/work/hunter2", "a\u{1b}[2J"] {
+            let entry = format!("__CFBundleIdentifier={text}");
+            let parsed = parse_procargs(&procargs("/bin/ls", &["ls"], &[&entry])).unwrap();
+            assert_eq!(parsed.bundle_id, None, "{text}");
+        }
+    }
+
+    #[test]
+    fn real_processes_keep_an_empty_argv0() {
+        use std::os::unix::process::CommandExt;
+        let folder = std::env::temp_dir().join(format!("monirust-argv-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        // The block holds the path as it was given: links of every length
+        // cover every padding.
+        for length in 1..=8 {
+            let link = folder.join("x".repeat(length));
+            std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
+            let mut child = std::process::Command::new(&link)
+                .arg0("")
+                .args(["-u", "-"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            let pid = child.id() as pid_t;
+            let strings = process_strings(pid);
+            let all = arguments(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            let strings = strings.expect("strings");
+            assert_eq!(strings.argv0, "", "{length}");
+            assert_eq!(strings.args, ["-u", "-"], "{length}");
+            assert_eq!(all.unwrap(), ["", "-u", "-"], "{length}");
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(!arguments(std::process::id() as pid_t).unwrap().is_empty());
     }
 
     #[test]

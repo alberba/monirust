@@ -1180,7 +1180,10 @@ impl Monitor {
         let mut running = None;
         let (args, bundle_id, starter_app, strings_read) = match strings.flatten() {
             Some(strings) => {
-                running = naming::display_name(&name, &strings.argv0, &strings.args);
+                // After an `exec` in between, these would be the arguments of
+                // another program than `name`. The next sample starts again.
+                running = naming::display_name(&name, &strings.argv0, &strings.args)
+                    .filter(|_| sys::identity(pid) == Some(identity));
                 let bundle_id = strings.bundle_id.filter(|id| !id.is_empty());
                 let starter_app = bundle_id.as_deref().and_then(bundle::resolve);
                 (Some(strings.args), bundle_id, starter_app, true)

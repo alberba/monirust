@@ -90,12 +90,11 @@ const TOOLS: [(&str, &[&str]); 37] = [
 /// `None` when that name is already the best one that is safe to show.
 pub fn display_name(executable: &str, argv0: &str, args: &[String]) -> Option<String> {
     let own = is_version(executable)
-        .then(|| file_name(argv0))
-        .flatten()
-        .filter(|name| is_program_name(name));
+        .then(|| program_name(argv0))
+        .flatten();
     let program = own.unwrap_or(executable);
     let name = if is_interpreter(program) {
-        script_name(program, argv0, args)
+        script_name(program, args).filter(|_| names_interpreter(argv0))
     } else if program.ends_with(')') {
         // Helpers of Chromium apps can have the role in their own name.
         None
@@ -108,11 +107,22 @@ pub fn display_name(executable: &str, argv0: &str, args: &[String]) -> Option<St
 
 /// Whether `executable` runs scripts, so its arguments are worth reading.
 pub fn is_interpreter(executable: &str) -> bool {
-    // Homebrew's and Apple's Python run as `Python`.
+    // Homebrew's and Apple's Python run as `Python`. bun and deno are left
+    // out: their first argument can be a subcommand or a task, and with
+    // `BUN_OPTIONS="--print …"` bun runs that code and not the file.
     matches!(
         without_version(executable),
-        "node" | "bun" | "deno" | "python" | "Python" | "ruby" | "perl" | "sh" | "bash" | "zsh"
+        "node" | "python" | "Python" | "ruby" | "perl" | "sh" | "bash" | "zsh"
     )
+}
+
+/// Whether `argv[0]` still names an interpreter, as `-bash` or a path to
+/// `python3` do. A program that writes a title over it can leave only pieces
+/// of its arguments behind.
+fn names_interpreter(argv0: &str) -> bool {
+    !is_title(argv0)
+        && file_name(argv0)
+            .is_some_and(|name| is_interpreter(name.strip_prefix('-').unwrap_or(name)))
 }
 
 /// `python3.12` and `perl5.34` carry their version.
@@ -130,14 +140,25 @@ fn is_version(name: &str) -> bool {
             .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-/// Whether `argv[0]`'s file name looks like a program's: programs can write
-/// anything there, so only a plain word counts.
-fn is_program_name(name: &str) -> bool {
-    name.len() <= MAX_LENGTH
+/// The program `argv[0]` names. Programs can write anything there, so it only
+/// counts as a whole: a plain word, or an absolute path to one.
+fn program_name(argv0: &str) -> Option<&str> {
+    let name = if argv0.starts_with('/') && !is_title(argv0) {
+        file_name(argv0)?
+    } else {
+        argv0
+    };
+    let plain = name.len() <= MAX_LENGTH
         && name.starts_with(|c: char| c.is_ascii_alphabetic())
         && name
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'+'));
+    plain.then_some(name)
+}
+
+/// Whether a program wrote free text over its `argv[0]`.
+fn is_title(argv0: &str) -> bool {
+    argv0.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
 fn file_name(path: &str) -> Option<&str> {
@@ -151,31 +172,13 @@ fn file_name(path: &str) -> Option<&str> {
 }
 
 /// The script `program` runs: its first argument, or nothing.
-fn script_name(program: &str, argv0: &str, args: &[String]) -> Option<String> {
+fn script_name(program: &str, args: &[String]) -> Option<String> {
     let first = args.first()?;
-    let is_script = match without_version(program) {
-        // Here the first word can also be a subcommand or a task. Under
-        // another name, such as `bunx`, they run packages, not files.
-        "bun" | "deno" => file_name(argv0) == Some(program) && is_source_file(first),
-        // `node inspect app.js` debugs a script.
-        "node" => first != "inspect",
-        _ => true,
-    };
-    if !is_script || first.starts_with(['-', '+']) {
+    // `node inspect app.js` debugs a script.
+    if first.starts_with(['-', '+']) || (program == "node" && first == "inspect") {
         return None;
     }
     script(first, args.get(1))
-}
-
-/// Whether bun and deno would run `arg` as a file, going by how it is written.
-/// `npm:` and other schemes name packages.
-fn is_source_file(arg: &str) -> bool {
-    const EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
-    !arg.contains(':')
-        && (arg.starts_with(['/', '.'])
-            || arg
-                .rsplit_once('.')
-                .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension)))
 }
 
 /// What a script is called: its file name, or the tool it is with the
@@ -260,6 +263,11 @@ mod tests {
             "worker token hunter2",
             "TOKEN=hunter2",
             "-claude",
+            "acme --key x/hunter2",
+            "/opt/acme --key x/hunter2",
+            "/opt/acme\nx/hunter2",
+            "x/hunter2",
+            "../hunter2",
         ] {
             assert_eq!(with_argv0("2.1.357", argv0, &[]), None, "{argv0}");
         }
@@ -287,8 +295,6 @@ mod tests {
             &["/work/shop/tests/e2e-server.mjs"],
             "e2e-server.mjs",
         );
-        check("bun", &["server.ts"], "server.ts");
-        check("deno", &["main.ts"], "main.ts");
         check("python3.12", &["./manage.py", "runserver"], "manage.py");
         check("Python", &["../tools/report.py"], "report.py");
         check("ruby", &["bin/job.rb"], "job.rb");
@@ -320,33 +326,35 @@ mod tests {
     }
 
     #[test]
-    fn bun_and_deno_name_only_a_first_source_file() {
-        check("bun", &["./app", "hunter2"], "app");
-        check("deno", &["/work/main.ts", "hunter2"], "main.ts");
+    fn bun_and_deno_keep_their_name() {
         for executable in ["bun", "deno"] {
             for args in [
-                &["hunter2"][..],
-                &["hunter2.d"],
-                &["test", "hunter2.ts"],
-                &["serve", "./hunter2"],
-                &["serve", "hunter2.ts"],
-                &["x", "@acme/hunter2"],
-                &["eval", "hunter2.ts"],
-                // The word after `run` can be the name of a task instead.
+                &["./hunter2"][..],
+                &["hunter2.ts"],
                 &["run", "hunter2.ts"],
-                &["run", "./hunter2.ts"],
-                &["npm:hunter2.js"],
-                &["npm:@acme/hunter2.js"],
-                &["https://user:hunter2@example.com/mod.ts"],
+                &["serve", "./hunter2"],
+                &["x", "@acme/hunter2"],
             ] {
                 assert_eq!(name(executable, args), None, "{executable} {args:?}");
             }
         }
-        // Run as `bunx`, the first word is a package.
-        for args in [&["./hunter2.js"][..], &["@acme/hunter2.js"]] {
-            assert_eq!(with_argv0("bun", "/opt/bin/bunx", args), None);
+    }
+
+    #[test]
+    fn a_rewritten_title_hides_the_script() {
+        for title in [
+            "",
+            "worker",
+            "node: worker x",
+            "x hunter2/node",
+            "node\u{1b}",
+        ] {
+            assert_eq!(with_argv0("node", title, &["hunter2"]), None, "{title:?}");
         }
-        assert_eq!(with_argv0("deno", "dx", &["hunter2.js"]), None);
+        for argv0 in ["node", "-bash", "../venv/bin/python", "/opt/bin/node"] {
+            let shown = with_argv0("node", argv0, &["app.js", SECRET]);
+            assert_eq!(shown.as_deref(), Some("app.js"), "{argv0}");
+        }
     }
 
     #[test]
@@ -421,15 +429,6 @@ mod tests {
             ("node", &["-r=d.js", SECRET]),
             ("node", &["--require", "--eval", SECRET]),
             ("node", &["--run", SECRET]),
-            ("bun", &["--config", "d.js", SECRET]),
-            ("bun", &["--filter", "shop", SECRET]),
-            ("bun", &["-pe", SECRET]),
-            ("bun", &["serve", "./hunter2"]),
-            ("bun", &["serve", "hunter2.ts"]),
-            ("bun", &["--bun", "serve", "./hunter2.js"]),
-            ("deno", &["run", "--ext", "ts", SECRET]),
-            ("deno", &["run", "-A=x", SECRET]),
-            ("deno", &["-L", "info", SECRET]),
         ];
         for (executable, args) in rows {
             assert_eq!(name(executable, args), None, "{executable} {args:?}");
@@ -461,7 +460,7 @@ mod tests {
             options.push(format!("-e{letter}"));
         }
         for executable in [
-            "node", "bun", "deno", "python3", "Python", "ruby", "perl", "sh", "bash", "zsh",
+            "node", "python3", "Python", "ruby", "perl", "sh", "bash", "zsh",
         ] {
             for first in &options {
                 for second in options.iter().step_by(11) {
@@ -546,7 +545,7 @@ mod tests {
         for executable in ["node", "python3", "python3.12", "Python", "perl5.34", "zsh"] {
             assert!(is_interpreter(executable), "{executable}");
         }
-        for executable in ["nodemon", "3.12", "ssh", "fish", ""] {
+        for executable in ["bun", "deno", "nodemon", "3.12", "ssh", "fish", ""] {
             assert!(!is_interpreter(executable), "{executable}");
         }
     }
