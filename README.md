@@ -64,7 +64,8 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   left running after it quit are marked **Abandoned** and can be quit together.
 - **See which project it is for.** Inside a terminal or an editor, the
   processes working in the same Git repository share a row of their own, with
-  their total. [How projects are found](#projects-inside-an-app).
+  their total, each tool with the helpers it started folded into its row. [How
+  projects are found](#projects-inside-an-app).
 - **Look at one resource at a time.** All keeps today's table; CPU adds CPU
   Time, Threads and the machine's thread count; Memory adds Compressed Memory
   and the machine's memory figures; Disk adds Bytes Written and Bytes Read per
@@ -310,9 +311,9 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Action | How |
 | --- | --- |
 | Switch views | The centred All / CPU / Memory / Disk / Network / Energy selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy (⌘1 to ⌘6) |
-| See an app's processes and projects | Click the disclosure triangle; a project has its own |
+| See an app's processes and projects | Click the disclosure triangle; a project has its own, and so does a process that started others in it |
 | Sort | Click a column header; click again to reverse |
-| Filter | ⌘F, then type part of a name (a process also answers to its executable's, and a project to its own) or a PID |
+| Filter | ⌘F, then type part of a name (a process also answers to its executable's and to the branch it shows, and a project to its own) or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | Get info on a process, project or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
@@ -340,7 +341,8 @@ Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
 the processes that keep your session running. Quitting a project lists its
 processes in the confirmation and closes those alone: the app itself keeps
-running.
+running. Quitting a process that holds others in its row quits that process
+alone, and the confirmation says so.
 
 **Get Info** opens a sheet on the main window with four parts: identity and
 origin (name, PID, app, parent and responsible process, user, executable path,
@@ -353,7 +355,8 @@ same confirmation as the toolbar and menu). On an app row the sheet describes
 the bundle: path, version, signature, number of processes and summed usage,
 matching the row's visible members and naming any members the hide option
 leaves out. On a project row it shows the project's name, app, folder, number
-of processes and summed usage. Values are selectable; what macOS does not disclose, such as
+of processes and summed usage. A process that holds others shows both its own
+usage and the total. Values are selectable; what macOS does not disclose, such as
 another user's arguments, shows "—". If the process or app exits while the
 sheet is open, it says so and keeps the last values readable. Only one sheet
 is open at a time: Get Info, the Quit commands and Help › What's New are
@@ -410,7 +413,7 @@ it onto your `PATH` as `monirust-cli`. From a checkout:
 ```sh
 cargo run --release --bin monirust-cli                     # groups sorted by memory
 cargo run --release --bin monirust-cli -- --cpu            # sorted by CPU
-cargo run --release --bin monirust-cli -- --expand         # list the projects and processes inside each group
+cargo run --release --bin monirust-cli -- --expand         # list what is inside each group, helpers under their tool
 cargo run --release --bin monirust-cli -- --top 15         # only the first 15 groups
 cargo run --release --bin monirust-cli -- --filter brave   # only matching groups and processes
 cargo run --release --bin monirust-cli -- --hide-macos     # drop the macOS group
@@ -442,7 +445,9 @@ cargo run --release --bin monirust-cli -- quit <token>
 Every command accepts `--json`; each object carries `"schema_version": 1` and
 `--help` on the command lists its fields and exit codes. In `list`, a process's
 `name` is its executable, `display_name` the name the table shows and `project`
-the folder of its project, or `null`; each group lists its `projects` with their
+the folder of its project, or `null`. `branch` is the one it works on, when its
+project has processes in several worktrees, and `held_by` the PID of the process
+whose row it is folded into; both are `null` otherwise. Each group lists its `projects` with their
 totals. Usage errors under
 `--json` also print JSON with a non-zero exit. `quit` names processes by the
 token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
@@ -547,6 +552,15 @@ column sorts each of the two blocks.
   linked worktrees of a repository count as that repository; a submodule is a
   repository of its own. A process whose own folder is in no repository joins the
   project of the closest process that started it, within the same app.
+- **Helpers go with their tool.** The processes that come from another in the
+  same app and project are folded into its row, which shows the total of them
+  all. A shell holds nothing unless it runs a script, so the tools you start in a
+  terminal tab stay in sight. When a process exits, those it held get rows of
+  their own.
+- **Which branch.** When an app has processes in several worktrees of a project,
+  each one shows the branch it works on (`node — fix/login`), or the short
+  commit if none is checked out. A folded process shows it only if it differs. It
+  can take about ten seconds to notice a change.
 - **What stays outside.** The app's own main process, always, and any process
   with no repository. The **macOS** group and programs outside any app have no
   projects.
@@ -559,7 +573,8 @@ column sorts each of the two blocks.
 the path alone, without touching the disk, that it will not look inside Desktop,
 Documents, Downloads, Movies, Music, Pictures, the Trash, `~/Library` (iCloud
 Drive and other cloud drives included), any network or removable volume, or
-anything under `/Volumes`. Processes working there show without a project. It
+anything under `/Volumes`. Processes working there show without a project, and a worktree
+whose main repository is there shows no branch. It
 finds repositories by reading a few small files and never runs `git`. If your
 home folder is reached through a symbolic link, both of its paths are treated as
 home.

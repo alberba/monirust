@@ -632,6 +632,11 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                     ],
                 },
             ];
+            if let Some(branch) = process.branch() {
+                // After the project.
+                let branch = field(texts::BRANCH, branch.to_owned());
+                sections[0].fields.insert(4, branch);
+            }
             if holds {
                 sections.push(usage_section(texts::USAGE_WITH_STARTED));
             }
@@ -1293,6 +1298,7 @@ mod tests {
             texts::PID,
             texts::APP,
             texts::PROJECT,
+            texts::BRANCH,
             texts::PARENT_PROCESS,
             texts::RESPONSIBLE_PROCESS,
             texts::USER,

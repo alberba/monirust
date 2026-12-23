@@ -104,7 +104,8 @@ struct Shown {
     /// The age shown in an abandoned row's tooltip, rounded down to the unit
     /// it is shown in, so the cell is rewritten only when the text changes.
     abandoned_age: Option<u64>,
-    /// Changes with a project's name, which can gain or lose its folder.
+    /// Changes with a project's name, which can gain or lose its folder, and
+    /// with a process's branch.
     name: u64,
 }
 
@@ -284,6 +285,7 @@ impl State {
             abandoned_age: process.abandoned.then(|| {
                 shown_age(sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000)
             }),
+            name: hash(&self.monitor.shown_branch(process.pid, self.hidden)),
             ..shown
         }
     }
@@ -309,11 +311,9 @@ impl State {
                     preventing_sleep: figures.preventing_sleep,
                     count: figures.members,
                     name: match row {
-                        Row::Project(id) => self.monitor.project(id).map_or(0, |project| {
-                            let mut hasher = DefaultHasher::new();
-                            project.name.hash(&mut hasher);
-                            hasher.finish()
-                        }),
+                        Row::Project(id) => {
+                            hash(&self.monitor.project(id).map(|project| &project.name))
+                        }
                         _ => 0,
                     },
                     ..Shown::default()
@@ -366,6 +366,10 @@ impl State {
                 Row::Process(pid) | Row::Holder(pid) => {
                     if let Some(process) = self.monitor.process(pid) {
                         out.push_str(process.display_name());
+                        if let Some(branch) = self.monitor.shown_branch(pid, self.hidden) {
+                            out.push_str(" — ");
+                            out.push_str(branch);
+                        }
                         if process.abandoned {
                             out.push_str(texts::ABANDONED_MARK.get());
                         }
@@ -2172,6 +2176,12 @@ fn shown_age(seconds: u64) -> u64 {
         _ => DAY,
     };
     seconds / unit * unit
+}
+
+fn hash(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Puts the content of `row` in a cell of column `col`.

@@ -24,7 +24,8 @@ Flags:
                  in a project, under each process those it started, in its total
   --top N        show only the first N groups
   --filter TEXT  show only groups and processes whose name contains TEXT;
-                 a process matches by the name shown, its executable or project
+                 a process matches by the name shown, its executable, project
+                 or branch
   --hide-macos   hide the macOS group
   --hide-apple   hide apps signed by Apple
   --json         print JSON instead of the table
@@ -38,7 +39,9 @@ JSON (--json), schema_version 1:
   processes[]     token, pid, name (executable), display_name (the name shown:
                   the script, tool or role it runs, else the executable),
                   start_time, cpu_percent, memory_bytes (its own), project
-                  (path of its project, or null), held_by (pid of the process
+                  (path of its project, or null), branch (checked out where it
+                  works, or the short commit; null unless its project has
+                  processes in several worktrees), held_by (pid of the process
                   of that project it comes from, or null)
   totals          processes, groups (whole machine, matching the footer)
   token           \"PID:START_NS\"; pass it to inspect or quit.
@@ -155,6 +158,10 @@ pub fn run(args: &[String]) -> i32 {
                             ),
                         ),
                         (
+                            "branch",
+                            Json::opt_string(process.branch().map(str::to_owned)),
+                        ),
+                        (
                             "held_by",
                             Json::opt_u64(process.holder.map(|pid| pid as u64)),
                         ),
@@ -221,6 +228,13 @@ pub fn run(args: &[String]) -> i32 {
     let mut children = Vec::new();
     let mut members = Vec::new();
     let mut held = Vec::new();
+    let label = |process: &TrackedProcess| {
+        let name = format!("{:>6} {}", process.pid, process.display_name());
+        match monitor.shown_branch(process.pid, options.hidden) {
+            Some(branch) => format!("{name} — {branch}"),
+            None => name,
+        }
+    };
     println!(
         "{:<42} {:>5} {:>7} {:>10}",
         "NAME", "PROCS", "CPU %", "MEMORY"
@@ -246,7 +260,7 @@ pub fn run(args: &[String]) -> i32 {
                 match child {
                     Member::Process(pid) => {
                         if let Some(process) = monitor.process(pid) {
-                            print_process(process, 2);
+                            print_process(&label(process), process, 2);
                         }
                     }
                     Member::Project(id) => {
@@ -265,13 +279,13 @@ pub fn run(args: &[String]) -> i32 {
                         );
                         for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
                             if !monitor.holds_others(process.pid, options.hidden) {
-                                print_process(process, 4);
+                                print_process(&label(process), process, 4);
                                 continue;
                             }
                             if let Some(figures) =
                                 monitor.visible_held_figures(process.pid, options.hidden)
                             {
-                                print_row(&process_label(process), 4, &figures, "");
+                                print_row(&label(process), 4, &figures, "");
                             }
                             monitor.visible_held(
                                 process.pid,
@@ -281,7 +295,7 @@ pub fn run(args: &[String]) -> i32 {
                                 &mut held,
                             );
                             for process in held.iter().filter_map(|&pid| monitor.process(pid)) {
-                                print_process(process, 6);
+                                print_process(&label(process), process, 6);
                             }
                         }
                     }
@@ -325,20 +339,16 @@ fn print_row(name: &str, indent: usize, figures: &GroupFigures, note: &str) {
     );
 }
 
-fn print_process(process: &TrackedProcess, indent: usize) {
+fn print_process(label: &str, process: &TrackedProcess, indent: usize) {
     let width = NAME_WIDTH - indent;
     println!(
         "{:indent$}{:<width$} {:>5} {:>7} {:>10}",
         "",
-        truncate(&process_label(process), width),
+        truncate(label, width),
         "",
         process.cpu.map_or(MISSING.to_owned(), format::cpu),
         process.memory.map_or(MISSING.to_owned(), format::memory),
     );
-}
-
-fn process_label(process: &TrackedProcess) -> String {
-    format!("{:>6} {}", process.pid, process.display_name())
 }
 
 fn truncate(text: &str, width: usize) -> String {

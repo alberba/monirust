@@ -207,6 +207,7 @@ texts! {
     USAGE_OF_PROCESS = "Usage of This Process", "Uso de este proceso";
     USAGE_WITH_STARTED = "Total with the Processes It Started", "Total con los procesos que ha iniciado";
     APP = "App", "App";
+    BRANCH = "Branch", "Rama";
     PARENT_PROCESS = "Parent Process", "Proceso principal";
     RESPONSIBLE_PROCESS = "Responsible Process", "Proceso responsable";
     USER = "User", "Usuario";

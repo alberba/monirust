@@ -11,6 +11,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io::{ErrorKind, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::rc::Rc;
 
 use crate::sys;
@@ -21,6 +22,13 @@ const REUSE_SAMPLES: u64 = 30;
 
 /// A `.git` file holds one short line; anything longer is not one.
 const MAX_GIT_FILE: u64 = 4096;
+
+/// Samples a worktree's branch is reused for (~10 s at the two-second
+/// interval).
+const REUSE_BRANCH_SAMPLES: u64 = 5;
+
+/// Longest branch name kept, in characters.
+const MAX_BRANCH: usize = 64;
 
 /// Folders of a home directory that macOS guards, or that hold data it
 /// guards. `Library` includes iCloud Drive (`Mobile Documents`), other cloud
@@ -46,9 +54,28 @@ pub struct Repository {
     pub name: String,
 }
 
+/// One of the folders a repository is checked out in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Worktree {
+    folder: String,
+    /// Where Git keeps its `HEAD`, as written in the `.git` file; `None` when
+    /// that is unknown.
+    git_dir: Option<String>,
+}
+
+impl Worktree {
+    #[cfg(test)]
+    pub fn new(folder: &str, git_dir: Option<String>) -> Self {
+        Worktree {
+            folder: folder.to_owned(),
+            git_dir,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Found {
-    Repository(Rc<Repository>),
+    Repository(Rc<Repository>, Rc<Worktree>),
     /// Not in a repository, or in a folder we do not look into.
     Nothing,
     /// The folder no longer exists.
@@ -65,6 +92,8 @@ pub struct Finder {
     /// Sample in which `mounts` was read.
     mounts_read: u64,
     cache: HashMap<String, (u64, Found)>,
+    /// Branches by the folder of their worktree.
+    branches: HashMap<String, (u64, Option<Rc<str>>)>,
 }
 
 impl Finder {
@@ -85,18 +114,44 @@ impl Finder {
         {
             return found.clone();
         }
-        if self.mounts_read != sample {
-            self.mounts = sys::mount_points();
-            self.mounts_read = sample;
-        }
+        self.read_mounts(sample);
         let found = find(folder, &self.homes, &self.mounts);
         self.cache
             .insert(folder.to_owned(), (sample, found.clone()));
         found
     }
 
+    /// What is checked out in `worktree`: its branch or, without one, the
+    /// short commit. `None` when that cannot be read, or not without looking
+    /// into a folder we must not touch.
+    pub fn branch(&mut self, worktree: &Worktree, sample: u64) -> Option<Rc<str>> {
+        if let Some((read, branch)) = self.branches.get(&worktree.folder)
+            && sample.saturating_sub(*read) < REUSE_BRANCH_SAMPLES
+        {
+            return branch.clone();
+        }
+        self.read_mounts(sample);
+        let git_dir = worktree.git_dir.as_deref();
+        let branch: Option<Rc<str>> = git_dir
+            .and_then(|git_dir| read_head(git_dir, &self.homes, &self.mounts))
+            .and_then(|head| branch_name(&head))
+            .map(Rc::from);
+        self.branches
+            .insert(worktree.folder.clone(), (sample, branch.clone()));
+        branch
+    }
+
+    fn read_mounts(&mut self, sample: u64) {
+        if self.mounts_read != sample {
+            self.mounts = sys::mount_points();
+            self.mounts_read = sample;
+        }
+    }
+
     /// Drops the answers too old to be reused.
     pub fn forget_old(&mut self, sample: u64) {
+        self.branches
+            .retain(|_, (read, _)| sample.saturating_sub(*read) < REUSE_BRANCH_SAMPLES);
         self.cache
             .retain(|_, (read, _)| sample.saturating_sub(*read) < REUSE_SAMPLES);
     }
@@ -106,7 +161,7 @@ impl Finder {
 /// it.
 fn homes(home: &str, mounts: &[String]) -> Vec<String> {
     let mut homes = vec![without_data_volume(home).to_owned()];
-    let real = without_links(home, mounts);
+    let real = without_links(home, &[], mounts);
     if real != homes[0] {
         homes.push(real);
     }
@@ -117,7 +172,7 @@ fn homes(home: &str, mounts: &[String]) -> Vec<String> {
 /// keeping the rest as written, before anything on another volume or in a
 /// private folder, so unlike `fs::canonicalize` it never waits for a server or
 /// asks the user for access.
-fn without_links(path: &str, mounts: &[String]) -> String {
+fn without_links(path: &str, homes: &[String], mounts: &[String]) -> String {
     let mut real = String::from("/");
     let mut rest = path.to_owned();
     // As many links as the kernel follows.
@@ -131,7 +186,7 @@ fn without_links(path: &str, mounts: &[String]) -> String {
             return without_data_volume(&real).to_owned();
         }
         let next = resolve(&real, name);
-        if !on_startup_disk(&next, mounts) || is_private(&next, &[]) {
+        if !on_startup_disk(&next, mounts) || is_private(&next, homes) {
             return without_data_volume(&resolve(&next, after)).to_owned();
         }
         match fs::read_link(&next) {
@@ -165,11 +220,15 @@ fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
     // A repository at the home folder or above it, such as one for dotfiles,
     // would take in everything: the search stops below it.
     while !contains_home(at, homes) {
-        if let Some(repository) = repository_at(at) {
+        if let Some((repository, git_dir)) = repository_at(at) {
+            let worktree = Worktree {
+                folder: at.to_owned(),
+                git_dir,
+            };
             return if contains_home(&repository.folder, homes) {
                 Found::Nothing
             } else {
-                Found::Repository(Rc::new(repository))
+                Found::Repository(Rc::new(repository), Rc::new(worktree))
             };
         }
         at = parent(at);
@@ -177,8 +236,9 @@ fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
     Found::Nothing
 }
 
-/// The repository whose `.git` is directly in `folder`.
-fn repository_at(folder: &str) -> Option<Repository> {
+/// The repository whose `.git` is directly in `folder`, and the folder with
+/// its `HEAD` if that is known.
+fn repository_at(folder: &str) -> Option<(Repository, Option<String>)> {
     let git = format!("{folder}/.git");
     let own = || Repository {
         key: git.clone(),
@@ -188,12 +248,12 @@ fn repository_at(folder: &str) -> Option<Repository> {
     let kind = fs::symlink_metadata(&git).ok()?.file_type();
     if kind.is_symlink() {
         // It could lead to a folder we must not touch.
-        return Some(own());
+        return Some((own(), None));
     }
     if kind.is_dir() {
         let empty = fs::symlink_metadata(format!("{git}/HEAD"))
             .is_err_and(|error| error.kind() == ErrorKind::NotFound);
-        return (!empty).then(own);
+        return (!empty).then(|| (own(), Some(git.clone())));
     }
     if !kind.is_file() {
         return None;
@@ -201,14 +261,68 @@ fn repository_at(folder: &str) -> Option<Repository> {
     let mut text = Vec::new();
     let read = fs::File::open(&git).and_then(|file| file.take(MAX_GIT_FILE).read_to_end(&mut text));
     if read.is_err() {
-        return Some(own());
+        return Some((own(), None));
     }
     let text = String::from_utf8_lossy(&text);
     let target = text.strip_prefix("gitdir:")?.lines().next()?.trim();
     if target.is_empty() {
         return None;
     }
-    Some(from_git_dir(folder, &resolve(folder, target)))
+    let git_dir = resolve(folder, target);
+    Some((from_git_dir(folder, &git_dir), Some(git_dir)))
+}
+
+/// The contents of `HEAD` in `git_dir`, unless its path leads, also through
+/// symbolic links, to a private folder or another volume.
+fn read_head(git_dir: &str, homes: &[String], mounts: &[String]) -> Option<String> {
+    let git_dir = without_links(git_dir, homes, mounts);
+    let head = format!("{git_dir}/HEAD");
+    if is_private(&head, homes) || !on_startup_disk(&head, mounts) {
+        return None;
+    }
+    // Anyone can put anything there: a link would lead elsewhere, and a pipe
+    // would wait for a writer.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(head)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.take(MAX_GIT_FILE).read_to_end(&mut text).ok()?;
+    String::from_utf8(text).ok()
+}
+
+/// The name to show for the text of a `HEAD` file: the branch or, if it is
+/// detached, the short commit. Only what could be one: not longer than a row
+/// can show and nothing that would change how the text around it looks.
+fn branch_name(head: &str) -> Option<String> {
+    let head = head.trim_end_matches(['\n', '\r']);
+    let Some(name) = head.strip_prefix("ref: refs/heads/") else {
+        let commit = matches!(head.len(), 40 | 64) && head.bytes().all(|b| b.is_ascii_hexdigit());
+        return commit.then(|| head[..7].to_owned());
+    };
+    // `.invalid` stands for a branch kept in another format.
+    let plain = !name.is_empty() && !name.starts_with('.') && !name.contains(is_unseen);
+    plain.then(|| {
+        if name.chars().count() <= MAX_BRANCH {
+            return name.to_owned();
+        }
+        let start: String = name.chars().take(MAX_BRANCH - 1).collect();
+        format!("{start}…")
+    })
+}
+
+/// Whether `c` is a space, a control character or an invisible one, as those
+/// that change the direction of the text.
+fn is_unseen(c: char) -> bool {
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
 }
 
 /// The repository of a `.git` file in `folder` that points to `git_dir`.
@@ -435,7 +549,7 @@ mod tests {
     #[track_caller]
     fn repository(folder: &str) -> Rc<Repository> {
         match look(folder) {
-            Found::Repository(repository) => repository,
+            Found::Repository(repository, _) => repository,
             other => panic!("{folder}: {other:?}"),
         }
     }
@@ -566,7 +680,7 @@ mod tests {
         let look = |inside: &str| find(&root.folder(inside), &homes, &[]);
         assert_eq!(look("code"), Found::Nothing);
         assert_eq!(find(home, &homes, &[]), Found::Nothing);
-        assert!(matches!(look("code/shop/src"), Found::Repository(_)));
+        assert!(matches!(look("code/shop/src"), Found::Repository(..)));
         // Nor does a worktree of it.
         root.file(
             "tree/.git",
@@ -679,7 +793,10 @@ mod tests {
             assert_eq!(look("/documents"), Found::Nothing, "{home}");
             assert_eq!(look("/code"), Found::Nothing, "{home}");
             assert_eq!(look(""), Found::Nothing, "{home}");
-            assert!(matches!(look("/code/shop"), Found::Repository(_)), "{home}");
+            assert!(
+                matches!(look("/code/shop"), Found::Repository(..)),
+                "{home}"
+            );
         }
     }
 
@@ -705,21 +822,24 @@ mod tests {
         symlink(root.path("real"), root.path("nas/eve")).unwrap();
         symlink("nas/eve", root.path("home")).unwrap();
         let home = root.path("home");
-        assert_eq!(without_links(&home, &[]), root.path("real"));
+        assert_eq!(without_links(&home, &[], &[]), root.path("real"));
         let mount = root.path("nas");
         for mount in [format!("{}{mount}", sys::DATA_VOLUME), mount] {
-            assert_eq!(without_links(&home, &[mount]), root.path("nas/eve"));
+            assert_eq!(without_links(&home, &[], &[mount]), root.path("nas/eve"));
         }
         symlink("/Users/bob/Documents/eve", root.path("private")).unwrap();
         assert_eq!(
-            without_links(&root.path("private/x"), &[]),
+            without_links(&root.path("private/x"), &[], &[]),
             "/Users/bob/Documents/eve/x"
         );
         // Neither a loop nor a missing folder matters.
         symlink("loop", root.path("loop")).unwrap();
-        assert_eq!(without_links(&root.path("loop"), &[]), root.path("loop"));
         assert_eq!(
-            without_links(&root.path("no/one"), &[]),
+            without_links(&root.path("loop"), &[], &[]),
+            root.path("loop")
+        );
+        assert_eq!(
+            without_links(&root.path("no/one"), &[], &[]),
             root.path("no/one")
         );
     }
@@ -733,7 +853,7 @@ mod tests {
         root.repository("shop");
         assert_eq!(finder.find(&folder, REUSE_SAMPLES), Found::Nothing);
         let later = 1 + REUSE_SAMPLES;
-        assert!(matches!(finder.find(&folder, later), Found::Repository(_)));
+        assert!(matches!(finder.find(&folder, later), Found::Repository(..)));
         finder.forget_old(later + REUSE_SAMPLES);
         assert!(finder.cache.is_empty());
     }
@@ -757,5 +877,128 @@ mod tests {
         assert_eq!(labels_of(&bare[..2]), ["shop (x)", "shop.git (x)"]);
         let nested = ["/api", "/w/api"].map(make);
         assert_ne!(labels_of(&nested)[0], labels_of(&nested)[1]);
+    }
+
+    fn worktree(folder: &str) -> Rc<Worktree> {
+        match look(folder) {
+            Found::Repository(_, worktree) => worktree,
+            other => panic!("{folder}: {other:?}"),
+        }
+    }
+
+    fn branch(folder: &str) -> Option<String> {
+        let branch = Finder::new(None).branch(&worktree(folder), 1);
+        branch.map(|branch| branch.to_string())
+    }
+
+    #[test]
+    fn each_worktree_has_its_branch() {
+        let root = Folder::new("branches");
+        root.repository("shop");
+        root.file(
+            "fix/.git",
+            &format!("gitdir: {}\n", root.path("shop/.git/worktrees/fix")),
+        );
+        root.file(
+            "shop/.git/worktrees/fix/HEAD",
+            "ref: refs/heads/fix/login\n",
+        );
+        assert_eq!(branch(&root.folder("shop/src")).as_deref(), Some("main"));
+        assert_eq!(
+            branch(&root.folder("fix/src")).as_deref(),
+            Some("fix/login")
+        );
+        assert_ne!(worktree(&root.path("shop")), worktree(&root.path("fix")));
+        assert_eq!(worktree(&root.path("fix/src")), worktree(&root.path("fix")));
+        fs::remove_file(root.path("shop/.git/worktrees/fix/HEAD")).unwrap();
+        assert_eq!(branch(&root.path("fix")), None);
+    }
+
+    #[test]
+    fn head_is_not_read_in_a_guarded_folder() {
+        use std::os::unix::fs::symlink;
+        // The files are real, so touching the disk would give a branch.
+        let root = Folder::new("guarded-head");
+        for inside in ["Documents/shop", "mnt/shop", "code/shop"] {
+            root.file(
+                &format!("{inside}/.git/worktrees/fix/HEAD"),
+                "ref: refs/heads/fix\n",
+            );
+        }
+        symlink(root.path("Documents"), root.path("papers")).unwrap();
+        symlink(root.path("mnt/shop"), root.path("code/far")).unwrap();
+        let homes = [root.0.to_str().unwrap().to_owned()];
+        let mounts = [root.path("mnt")];
+        let head = |inside: &str| {
+            let git_dir = root.path(&format!("{inside}/.git/worktrees/fix"));
+            read_head(&git_dir, &homes, &mounts)
+        };
+        assert!(head("code/shop").is_some());
+        for inside in ["Documents/shop", "papers/shop", "mnt/shop", "code/far"] {
+            assert_eq!(head(inside), None, "{inside}");
+        }
+    }
+
+    #[test]
+    fn head_is_only_read_from_a_file() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("odd-head");
+        root.file("real", "ref: refs/heads/main\n");
+        root.folder("link");
+        symlink(root.path("real"), root.path("link/HEAD")).unwrap();
+        root.folder("folder/HEAD");
+        root.folder("pipe");
+        let pipe = std::ffi::CString::new(root.path("pipe/HEAD")).unwrap();
+        // SAFETY: `pipe` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(pipe.as_ptr(), 0o600) }, 0);
+        fs::create_dir_all(root.path("bytes")).unwrap();
+        fs::write(root.path("bytes/HEAD"), b"ref: refs/heads/\xff\n").unwrap();
+        for inside in ["link", "folder", "pipe", "bytes", "missing"] {
+            assert_eq!(read_head(&root.path(inside), &[], &[]), None, "{inside}");
+        }
+    }
+
+    #[test]
+    fn head_is_untrusted_text() {
+        let name = |head: &str| branch_name(head);
+        assert_eq!(name("ref: refs/heads/a/b\n").as_deref(), Some("a/b"));
+        assert_eq!(
+            name("ref: refs/heads/a\u{f1}o\n").as_deref(),
+            Some("a\u{f1}o")
+        );
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        assert_eq!(name(commit).as_deref(), Some("0123456"));
+        let long = name(&format!("ref: refs/heads/{}", "x".repeat(300))).unwrap();
+        assert_eq!(long.chars().count(), MAX_BRANCH);
+        for head in [
+            "",
+            "ref: refs/heads/",
+            "ref: refs/heads/.invalid",
+            "ref: refs/remotes/origin/main",
+            "ref: refs/heads/a\nb",
+            "ref: refs/heads/a\u{1b}[31m",
+            "ref: refs/heads/a\u{202e}b",
+            "ref: refs/heads/a\u{200b}",
+            "ref: refs/heads/a b",
+            "0123456",
+            "anything else",
+        ] {
+            assert_eq!(name(head), None, "{head:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_branch_shows_within_a_few_samples() {
+        let root = Folder::new("switch");
+        root.repository("shop");
+        let shop = worktree(&root.path("shop"));
+        let mut finder = Finder::new(None);
+        assert_eq!(finder.branch(&shop, 1).as_deref(), Some("main"));
+        root.file("shop/.git/HEAD", "ref: refs/heads/next\n");
+        let later = 1 + REUSE_BRANCH_SAMPLES;
+        assert_eq!(finder.branch(&shop, later - 1).as_deref(), Some("main"));
+        assert_eq!(finder.branch(&shop, later).as_deref(), Some("next"));
+        finder.forget_old(later + REUSE_BRANCH_SAMPLES);
+        assert!(finder.branches.is_empty());
     }
 }
