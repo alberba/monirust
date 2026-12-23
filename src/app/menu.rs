@@ -116,6 +116,13 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
         "",
         mtm,
     );
+    add(
+        &view,
+        texts::STOP_CONTAINERS_MENU,
+        sel!(stopContainers:),
+        "",
+        mtm,
+    );
     add(&view, texts::CLEAN_UP_MENU, sel!(cleanUp:), "", mtm);
 
     let window = submenu(&bar, texts::WINDOW, mtm);

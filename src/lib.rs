@@ -9,6 +9,7 @@ pub mod background;
 pub mod bundle;
 pub mod candidates;
 pub mod cleanup;
+pub mod containers;
 pub mod diff;
 pub mod format;
 pub mod group;

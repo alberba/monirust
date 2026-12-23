@@ -86,7 +86,7 @@ impl NamedApp {
         let group = match row {
             Row::Process(pid) | Row::Holder(pid) => state.monitor.process(pid)?.group,
             Row::Group(id) => id,
-            Row::Project(_) => return None,
+            _ => return None,
         };
         let group = state.monitor.group(group)?;
         let bundle = group.key.bundle()?;
@@ -143,6 +143,8 @@ fn user_can_quit(monitor: &Monitor, row: Row, uid: u32) -> bool {
         Row::Group(id) => monitor
             .group(id)
             .is_some_and(|group| group.kind() != Kind::System && group.members.iter().any(owned)),
+        // No process to quit: see `containers` for how they are stopped.
+        Row::Stack(_) | Row::Container(_) | Row::Machine(_) => false,
     }
 }
 
@@ -222,6 +224,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 members,
             }
         }
+        Row::Stack(_) | Row::Container(_) | Row::Machine(_) => return None,
     })
 }
 
@@ -486,6 +489,25 @@ mod tests {
             assert!(user_can_quit(&monitor, Row::Process(pid), uid) || pid <= 1);
             assert!(!user_can_quit(&monitor, Row::Project(id), uid));
             assert!(!user_can_quit(&monitor, Row::Group(macos), uid));
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_container_can_be_quit() {
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        // A process and a group of ours with the same numbers can.
+        let own = std::process::id() as pid_t;
+        let uid = sys::current_uid();
+        assert!(user_can_quit(&monitor, Row::Process(own), uid));
+        let group = monitor.process(own).unwrap().group;
+        for row in [
+            Row::Container(own as u64),
+            Row::Stack(own as u64),
+            Row::Machine(group),
+        ] {
+            assert_eq!(row.pid(), None);
+            assert!(!user_can_quit(&monitor, row, uid), "{row:?}");
         }
     }
 

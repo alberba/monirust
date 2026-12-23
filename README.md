@@ -67,6 +67,10 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   processes working in the same Git repository share a row of their own, with
   their total, each tool with the helpers it started folded into its row. [How
   projects are found](#projects-inside-an-app).
+- **See what your containers use.** Open OrbStack's row and its containers are
+  there, by project and branch, with their CPU and memory. Stop one, or a whole
+  project, without leaving the window. [How containers are
+  shown](#orbstacks-containers).
 - **Understand what macOS is doing.** The system's own processes are gathered by
   what they do, and more than 200 of them say it in one plain sentence. [How
   macOS processes are explained](#what-macos-processes-do).
@@ -207,7 +211,11 @@ included: `MTLCompilerService` (the Metal shader compiler), the Safari AutoFill 
 search fields, and `SetStoreUpdateService`.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
-  web view, no GUI toolkit, no threads of its own.
+  web view, no GUI toolkit, and no thread that stays. What can be slow waits
+  in a thread that ends with it, so the window never does: a page of the manual
+  for Get Info, what the clean-up sheet reads and does, each reading of OrbStack's
+  containers while its row is open, and stopping them, which takes one more for
+  each container, up to 16 at once.
 - **It nearly sleeps when you are not looking.** Full sampling runs every two
   seconds only while the window can be seen. When it is hidden, minimised or
   covered, a slow timer (every 10 seconds, or up to 15 when macOS batches
@@ -320,7 +328,9 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name (a process also answers to its executable's and to the branch it shows, and a project or an area of macOS to its own) or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
-| Get info on a process, project or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
+| See OrbStack's containers | Open OrbStack's row |
+| Stop a container or all those of a project | Select it, then View › Stop Container… or the right-click menu |
+| Get info on a process, project, container or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
 | Quit a process, project or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 | Quit an app and open it again | Select its row, then View › Quit and Reopen… or the right-click menu |
@@ -657,6 +667,57 @@ add up to the group.
 monirust does not say whether a process should be running or how much it should
 use.
 
+### OrbStack's containers
+
+[OrbStack](https://orbstack.dev) runs every container inside one virtual
+machine, which macOS sees as a single process, `OrbStack Helper`. Open
+OrbStack's row and that process gives way to what is inside it:
+
+- **Projects**, one row for each Docker Compose project, named after the Git
+  repository and branch it was started from (`storefront — fix/login`), or its
+  folder if no branch is checked out. If the folder is gone, is in no repository
+  or is one monirust [does not look into](#projects-inside-an-app), the row has
+  the project's name in Compose. Two projects never share a row.
+- **Containers**, by the name of their service, or their own if they belong to no
+  project. Only those running or paused.
+- **Linux virtual machine (the rest)**, always last: what the machine uses beyond
+  its containers, such as Linux itself, its cache and memory it has not returned
+  to macOS. It shows "—" when it cannot be worked out.
+
+Memory is counted as `docker stats` does, without the file cache that can be
+dropped, and 100 % CPU is one core. The CPU of a container appears with the
+second reading. A project says how many containers it has under Processes. The other
+figures show "—", since they are not asked for.
+OrbStack's own total is still the one macOS gives and does not change.
+
+**Stop Container…** and **Stop Containers…** ask first, naming each container.
+The question names the project too, and adds the engine's own name of a container
+when another one shown would read the same. monirust checks that each one is still
+there and has not started again since you were asked, asks for the same stop as
+`docker stop`, and says what became of each. If it cannot tell when one started, it
+leaves it running and says so. Until the stop ends, monirust does not update or
+change its language, and asks before it quits.
+Nothing is deleted: you can start them again from OrbStack or the terminal.
+Containers are not processes, so Quit and Force Quit do not apply to them.
+
+**What monirust asks OrbStack for.** Three things, through its local socket,
+`~/.orbstack/run/docker.sock`: the list of running containers, the usage of each,
+and the stop you confirm. It asks only while OrbStack's row is open and the window
+can be seen, every two seconds, and gives up after three. Each answer is
+shown with the window's next refresh. The environment,
+commands and mounts of a container are never shown or kept. If there is no answer,
+or one that makes no sense, the row looks as it does without this. The socket must
+be yours and not a link to somewhere else.
+
+**What it costs.** With 14 containers and the row open, monirust took about half a
+point more of one core, and OrbStack about six more: some 19 % instead of 13 %.
+OrbStack pays about the same whether it is asked every two seconds or every eight.
+Closed, nothing is asked.
+
+<sub>Release build, on a Mac in use with 577 processes and its display asleep, so what
+drawing the rows takes is not included. The figures of OrbStack vary by several points
+from one spell to the next, also when nothing is asked.</sub>
+
 ## How processes are named
 
 A process row shows the file name of its executable, except when that says
@@ -723,6 +784,16 @@ could be private; the menu says which name it will search for.
   or on an external disk is not looked for, because reading it would make macOS
   ask you for access. A process started by one that has since quit also loses the
   project it took from it, unless its own folder is in the repository.
+- **Containers are OrbStack's only.** Docker Desktop and other engines are not
+  read, nor are OrbStack's Linux machines, which count in the rest. Search finds
+  a container only while OrbStack's row is open. If a search leaves that row out,
+  nothing is read, and a container that starts meanwhile is not found until the
+  search changes.
+- **Up to 256 containers.** With more running, none is shown and OrbStack's row
+  looks as it does without this.
+- **A restart is told by the age of a container**, which the engine gives in
+  words such as "Up 3 hours". One that had only just started when you were asked,
+  and starts again within seconds, may be taken for the same.
 - Processes of other users cannot be quit.
 - A group that disappears from the table, because a search hides it or its
   last process exits, comes back collapsed.

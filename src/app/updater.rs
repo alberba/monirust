@@ -33,6 +33,7 @@ use monirust::release_notes;
 use monirust::texts;
 use monirust::update::{self, UpdateInfo};
 
+use super::containers;
 use super::controller::Controller;
 use super::lang::ns;
 use super::reopen;
@@ -747,15 +748,28 @@ pub fn present_alert(controller: &Controller, style: NSAlertStyle, title: &str, 
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
 }
 
+/// What an update has to wait for, if anything.
+fn why_wait(reopening: bool, stopping: bool) -> Option<Text> {
+    if reopening {
+        Some(texts::UPDATE_AFTER_REOPEN)
+    } else {
+        stopping.then_some(texts::UPDATE_AFTER_STOP)
+    }
+}
+
 fn start_update(controller: &Controller, info: &UpdateInfo) {
-    // Updating ends by quitting this copy, and the reopening with it. None can
-    // start later: the update's own sheet stays open to the end.
-    if reopen::is_pending(controller) {
+    // Updating ends by quitting this copy, and with it the reopening or what
+    // is being stopped. None can start later: the update's own sheet stays
+    // open to the end.
+    if let Some(why) = why_wait(
+        reopen::is_pending(controller),
+        containers::is_stopping(controller),
+    ) {
         present_alert(
             controller,
             NSAlertStyle::Informational,
             texts::NOT_UPDATED_YET.get(),
-            texts::UPDATE_AFTER_REOPEN.get(),
+            why.get(),
         );
         return;
     }
@@ -1222,6 +1236,14 @@ fn present_update_failure(controller: &Controller, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_update_waits_for_a_reopening_and_for_a_stop() {
+        let why = |reopening, stopping| why_wait(reopening, stopping).map(|text| text.en);
+        assert_eq!(why(false, false), None);
+        assert_eq!(why(true, false), Some(texts::UPDATE_AFTER_REOPEN.en));
+        assert_eq!(why(false, true), Some(texts::UPDATE_AFTER_STOP.en));
+    }
 
     #[test]
     fn curl_arguments_use_safe_arguments_and_keep_headers() {

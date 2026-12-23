@@ -329,6 +329,42 @@ texts! {
     APP_GONE = "The app has quit, but it is no longer in the folder it was opened from.",
         "La app se ha cerrado, pero ya no está en la carpeta desde la que se abrió.";
 
+    // --- OrbStack's containers ---
+    STOP_CONTAINER_MENU = "Stop Container…", "Detener contenedor…";
+    STOP_CONTAINERS_MENU = "Stop Containers…", "Detener contenedores…";
+    STOP = "Stop", "Detener";
+    VIRTUAL_MACHINE = "Linux virtual machine (the rest)", "Máquina virtual de Linux (el resto)";
+    VIRTUAL_MACHINE_IS = "What OrbStack's virtual machine uses beyond its containers: Linux itself, its cache and memory it has not returned to macOS yet.",
+        "Lo que usa la máquina virtual de OrbStack aparte de sus contenedores: el propio Linux, su caché y la memoria que aún no ha devuelto a macOS.";
+    NOTHING_DELETED = "Nothing is deleted: you can start them again from OrbStack or the terminal.",
+        "No se borra nada: podrás volver a iniciarlos desde OrbStack o la terminal.";
+    NOT_ALL_STOPPED = "Not every container was stopped", "No se han detenido todos los contenedores";
+    HAS_STOPPED = "stopped", "detenido";
+    WAS_GONE = "was no longer running", "ya no estaba en ejecución";
+    NOT_KNOWN_SINCE = "left running, as OrbStack does not say when it started and it may have started again",
+        "sigue en ejecución, ya que OrbStack no dice cuándo se inició y puede haberse vuelto a iniciar";
+    NOT_CHECKED = "not known, as OrbStack could not be asked; nothing was done to it",
+        "no se sabe, ya que no se ha podido preguntar a OrbStack; no se le ha hecho nada";
+    HAS_RESTARTED = "left running, as it has started again since you were asked",
+        "sigue en ejecución, ya que se ha vuelto a iniciar desde que se te preguntó";
+    WAS_REFUSED = "OrbStack refused to stop it", "OrbStack se ha negado a detenerlo";
+    STILL_STOPPING = "Containers are still being stopped", "Todavía se están deteniendo contenedores";
+    QUIT_WHILE_STOPPING = "If you quit monirust now, some may not be asked to stop, and you will not see what became of each.",
+        "Si sales de monirust ahora, puede que alguno no llegue a detenerse, y no verás qué ha pasado con cada uno.";
+    WAIT = "Wait", "Esperar";
+    QUIT_NOW = "Quit Now", "Salir ahora";
+    NO_ANSWER_YET = "OrbStack has not answered yet, it may still be stopping",
+        "OrbStack aún no ha respondido, puede que todavía se esté deteniendo";
+    CONTAINER = "Container", "Contenedor";
+    IMAGE = "Image", "Imagen";
+    STATE = "State", "Estado";
+    RUNNING = "Running", "En ejecución";
+    PAUSED = "Paused", "En pausa";
+    CONTAINER_GONE = "This container is no longer running. Showing the last known information.",
+        "Este contenedor ya no está en ejecución. Se muestra la última información conocida.";
+    CONTAINERS_GONE = "These containers are no longer running. Showing the last known information.",
+        "Estos contenedores ya no están en ejecución. Se muestra la última información conocida.";
+
     // --- Information sheet ---
     IDENTITY = "Identity and Origin", "Identidad y origen";
     PROVENANCE = "Signature and Provenance", "Firma y procedencia";
@@ -390,6 +426,8 @@ texts! {
     NOT_UPDATED_YET = "The update has not started", "La actualización no ha empezado";
     UPDATE_AFTER_REOPEN = "monirust is waiting for an app to quit so it can open it again, and updating would interrupt that. Try again in a moment.",
         "monirust está esperando a que se cierre una app para volver a abrirla, y la actualización lo interrumpiría. Inténtalo de nuevo en un momento.";
+    UPDATE_AFTER_STOP = "monirust is stopping containers, and updating would interrupt that. Try again in a moment.",
+        "monirust está deteniendo contenedores, y la actualización lo interrumpiría. Inténtalo de nuevo en un momento.";
     UPDATE_FAILED = "The update could not be installed", "No se ha podido instalar la actualización";
     NOT_FOUND = "GitHub has no published release at that address (HTTP 404).",
         "GitHub no tiene ninguna versión publicada en esa dirección (HTTP 404).";
@@ -427,6 +465,9 @@ messages! {
         "Started by {app}, which has quit; nothing is connected to its input or output; running for {age}",
         "Iniciado por {app}, que ya se ha cerrado; no hay nada conectado a su entrada ni a su salida; en ejecución desde hace {age}";
     quit_process_question(name, pid) = "Quit “{name}” (PID {pid})?", "¿Quieres salir de “{name}” (PID {pid})?";
+    stop_container_of_question(name, project) = "Stop “{name}” of “{project}”?", "¿Quieres detener “{name}” de “{project}”?";
+    of_project(project) = "Project: {project}", "Proyecto: {project}";
+    stop_container_question(name) = "Stop the container “{name}”?", "¿Quieres detener el contenedor “{name}”?";
     app_keeps_running(app) = "“{app}” itself keeps running.", "“{app}” sigue en ejecución.";
 
     still_as_it_was(names) = "macOS says that this is still as it was: {names}", "macOS indica que esto sigue como estaba: {names}";
@@ -510,6 +551,14 @@ plurals! {
     quit_group_question(count, name) {
         one: "Quit “{name}” and its {count} process?", "¿Quieres salir de “{name}” y de su único proceso?";
         other: "Quit “{name}” and its {count} processes?", "¿Quieres salir de “{name}” y de sus {count} procesos?";
+    }
+    stop_containers_question(count, name) {
+        one: "Stop the only container of “{name}”?", "¿Quieres detener el único contenedor de “{name}”?";
+        other: "Stop the {count} containers of “{name}”?", "¿Quieres detener los {count} contenedores de “{name}”?";
+    }
+    containers_stopped(count) {
+        one: "The container has stopped", "El contenedor se ha detenido";
+        other: "The {count} containers have stopped", "Los {count} contenedores se han detenido";
     }
     others_keep_running(count) {
         one: "{count} of them belongs to another user and will keep running.",

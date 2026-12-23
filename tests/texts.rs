@@ -14,6 +14,8 @@ const NOT_TRANSLATED: &[&str] = &[
     "{} (PID {})",
     "{name} — {memory}",
     "{line}. {force}",
+    "{name}: {what}",
+    "MONIRUST_TEST_ENGINE_HOME",
     // Only for the web search, which is in English.
     "\\\"{name}\\\" macOS process",
     // Sentences of `texts` put one after another.
@@ -50,6 +52,8 @@ const NOT_TRANSLATED: &[&str] = &[
 /// Single lowercase words that are identifiers, keys or tools. They are still
 /// found where a text is shown (see [`shows_text`]).
 const IDENTIFIERS: &[&str] = &[
+    // The thread that reads them.
+    "containers",
     // Columns, views and toolbar items.
     "name",
     "cpu",

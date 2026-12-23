@@ -18,6 +18,7 @@ use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use monirust::background::Sampler;
+use monirust::containers::{self as engine, Entry, Figures, Machine, Tracker};
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
@@ -33,14 +34,15 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationDelegate, NSBezelStyle, NSButton,
-    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFont, NSFontWeightRegular, NSImage, NSMenu, NSMenuItem,
-    NSMenuItemValidation, NSMenuToolbarItem, NSOutlineView, NSOutlineViewDataSource,
-    NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSTableCellView, NSTableColumn, NSTableRowView, NSToolbar,
-    NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
-    NSToolbarItemValidation, NSView, NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
+    NSAccessibility, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSFont, NSFontWeightRegular, NSImage,
+    NSMenu, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem, NSOutlineView,
+    NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn, NSTableRowView,
+    NSToolbar, NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemValidation, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
+    NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSInteger, NSLocale, NSNotification, NSNumber,
@@ -50,6 +52,7 @@ use objc2_foundation::{
 
 use super::cells::Col;
 use super::clean_up;
+use super::containers;
 use super::ignored;
 use super::info;
 use super::lang::{self, ns};
@@ -125,6 +128,10 @@ enum IconKey {
 
 pub struct State {
     pub monitor: Monitor,
+    /// OrbStack's containers, as last read.
+    pub containers: Tracker,
+    /// The process that runs them, if OrbStack is running.
+    machine: Option<Machine>,
     view_index: usize,
     sort: Sort,
     filter: Filter,
@@ -144,7 +151,22 @@ pub struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    /// Called when the window stops being sampled in full.
+    fn pause(&mut self) {
+        self.monitor.stop_network();
+        self.containers.pause();
+    }
+
+    /// Filters by `text`. Unless OrbStack's row is open, what was read of its
+    /// containers is old and not to be found.
+    fn search(&mut self, text: &str, containers_open: bool) {
+        if !containers_open {
+            self.containers.close();
+        }
+        self.filter = Filter::new(text);
+    }
+
+    pub(super) fn new() -> Self {
         let decimal = NSLocale::currentLocale()
             .decimalSeparator()
             .to_string()
@@ -160,6 +182,8 @@ impl State {
         monitor.set_ignored(ignored::load(&defaults));
         State {
             monitor,
+            containers: containers::tracker(),
+            machine: None,
             view_index: 0,
             sort: Sort::default(),
             filter: Filter::default(),
@@ -176,7 +200,76 @@ impl State {
     }
 
     pub fn exists(&self, row: Row) -> bool {
-        exists(&self.monitor, row)
+        exists(&self.monitor, &self.containers, self.machine, row)
+    }
+
+    /// OrbStack's virtual machine.
+    pub fn machine(&self) -> Option<Machine> {
+        self.machine
+    }
+
+    /// The same, if the rows of its containers take the place of its process.
+    fn open_machine(&self) -> Option<Machine> {
+        self.machine.filter(|_| self.containers.is_live())
+    }
+
+    /// Whether the search finds containers in group `id`.
+    fn finds_containers(&self, id: GroupId) -> bool {
+        self.open_machine()
+            .is_some_and(|machine| machine.group == id)
+            && self.containers.any_matches(&self.filter)
+    }
+
+    pub fn is_searching(&self) -> bool {
+        !self.filter.is_empty()
+    }
+
+    /// Fills `rows` with those under OrbStack's: its containers, its other
+    /// processes and, always last, what is left of its virtual machine.
+    fn machine_rows(&self, machine: Machine, rows: &mut Vec<Row>) {
+        let everything = Filter::default();
+        let own_name = self.monitor.group_name_matches(machine.group, &self.filter);
+        let filter = if own_name { &everything } else { &self.filter };
+        let entries = self.containers.entries(self.sort, filter);
+        rows.extend(entries.into_iter().map(|entry| match entry {
+            Entry::Stack(id) => Row::Stack(id),
+            Entry::Container(id) => Row::Container(id),
+        }));
+        let mut members = Vec::new();
+        self.monitor.visible_children(
+            machine.group,
+            self.sort,
+            &self.filter,
+            self.hidden,
+            &mut members,
+        );
+        let mut rest = filter.matches(texts::VIRTUAL_MACHINE.get());
+        for member in members {
+            match member {
+                Member::Project(id) => rows.push(Row::Project(id)),
+                Member::Process(pid) if pid == machine.pid => rest = true,
+                Member::Process(pid) => rows.push(Row::Process(pid)),
+            }
+        }
+        if rest {
+            rows.push(Row::Machine(machine.group));
+        }
+    }
+
+    /// Figures of a row about containers.
+    fn container_figures(&self, row: Row) -> Figures {
+        match row {
+            Row::Stack(id) => self.containers.stack_figures(id),
+            Row::Container(id) => self
+                .containers
+                .container(id)
+                .map_or_else(Figures::default, engine::container_figures),
+            _ => {
+                let machine = self.machine.and_then(|m| self.monitor.process(m.pid));
+                let (cpu, memory) = machine.map_or((None, None), |m| (m.cpu, m.memory));
+                self.containers.rest(cpu, memory)
+            }
+        }
     }
 
     /// Fills `rows` with what the outline should show under `parent`, or at
@@ -187,10 +280,18 @@ impl State {
         match parent {
             None => {
                 let mut groups = Vec::new();
-                monitor.visible_groups(sort, filter, hidden, &mut groups);
+                let also = self
+                    .machine
+                    .map(|machine| machine.group)
+                    .filter(|&id| self.finds_containers(id));
+                monitor.visible_groups_and(also, sort, filter, hidden, &mut groups);
                 rows.extend(groups.into_iter().map(Row::Group));
             }
             Some(Row::Group(id)) => {
+                if let Some(machine) = self.open_machine().filter(|m| m.group == id) {
+                    self.machine_rows(machine, rows);
+                    return;
+                }
                 let mut members = Vec::new();
                 monitor.visible_children(id, sort, filter, hidden, &mut members);
                 rows.extend(members.into_iter().map(|member| match member {
@@ -214,7 +315,16 @@ impl State {
                 monitor.visible_held(pid, sort, filter, hidden, &mut pids);
                 rows.extend(pids.into_iter().map(Row::Process));
             }
-            Some(Row::Process(_)) => {}
+            Some(Row::Stack(id)) => {
+                let everything = Filter::default();
+                let own_name = self
+                    .machine
+                    .is_some_and(|machine| monitor.group_name_matches(machine.group, filter));
+                let filter = if own_name { &everything } else { filter };
+                let entries = self.containers.stack_entries(id, sort, filter);
+                rows.extend(entries.into_iter().map(Row::Container));
+            }
+            Some(Row::Process(_) | Row::Container(_) | Row::Machine(_)) => {}
         }
     }
 
@@ -224,13 +334,23 @@ impl State {
             Row::Group(id) => self.monitor.group_name_matches(id, &self.filter),
             Row::Project(id) => self.monitor.project_name_matches(id, &self.filter),
             Row::Holder(pid) => self.monitor.process_name_matches(pid, &self.filter),
-            Row::Process(_) => true,
+            Row::Stack(id) => {
+                self.containers.stack_matches(id, &self.filter)
+                    || self.machine.is_some_and(|machine| {
+                        self.monitor.group_name_matches(machine.group, &self.filter)
+                    })
+            }
+            Row::Process(_) | Row::Container(_) | Row::Machine(_) => true,
         }
     }
 
     /// Figures of a row that sums others.
     fn figures(&self, row: Row) -> Option<GroupFigures> {
         match row {
+            Row::Group(id) if self.finds_containers(id) => {
+                self.monitor
+                    .visible_group_figures(id, &Filter::default(), self.hidden)
+            }
             Row::Group(id) => self
                 .monitor
                 .visible_group_figures(id, &self.filter, self.hidden),
@@ -238,7 +358,7 @@ impl State {
                 .monitor
                 .visible_project_figures(id, &self.filter, self.hidden),
             Row::Holder(pid) => self.monitor.visible_held_figures(pid, self.hidden),
-            Row::Process(_) => None,
+            Row::Process(_) | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => None,
         }
     }
 
@@ -255,9 +375,26 @@ impl State {
                 .project(id)?
                 .repository()
                 .map(|repository| repository.folder.clone()),
+            Row::Stack(id) => {
+                let compose = &self.containers.stack(id)?.compose;
+                let lines = [Some(&compose.project), compose.folder.as_ref()];
+                Some(
+                    lines
+                        .into_iter()
+                        .flatten()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                )
+            }
+            Row::Container(id) => {
+                let reading = &self.containers.container(id)?.reading;
+                Some(format!("{}\n{}", reading.name, reading.image))
+            }
+            Row::Machine(_) => Some(texts::VIRTUAL_MACHINE_IS.to_string()),
             Row::Group(_) => None,
         };
-        if matches!(row, Row::Process(_)) {
+        if !row.opens() || matches!(row, Row::Stack(_)) {
             return own;
         }
         let note = if self.view().needs().network && !self.monitor.network_available() {
@@ -301,6 +438,20 @@ impl State {
 
     fn shown_figures(&self, row: Row) -> Shown {
         match row {
+            Row::Stack(_) | Row::Container(_) | Row::Machine(_) => {
+                let figures = self.container_figures(row);
+                Shown {
+                    cpu: figures.cpu.map(Cpu::new),
+                    memory: figures.memory.map(Memory::new),
+                    count: figures.count,
+                    name: match row {
+                        Row::Stack(id) => hash(&self.containers.stack(id).map(|s| &s.name)),
+                        Row::Container(id) => hash(&self.containers.container(id).map(|c| &c.name)),
+                        _ => 0,
+                    },
+                    ..Shown::default()
+                }
+            }
             Row::Group(_) | Row::Project(_) | Row::Holder(_) => match self.figures(row) {
                 Some(figures) => Shown {
                     cpu: figures.readable_cpu().map(Cpu::new),
@@ -372,6 +523,17 @@ impl State {
                         out.push_str(&project.name);
                     }
                 }
+                Row::Stack(id) => {
+                    if let Some(stack) = self.containers.stack(id) {
+                        out.push_str(&stack.name);
+                    }
+                }
+                Row::Container(id) => {
+                    if let Some(container) = self.containers.container(id) {
+                        out.push_str(&container.name);
+                    }
+                }
+                Row::Machine(_) => out.push_str(texts::VIRTUAL_MACHINE.get()),
                 Row::Process(pid) | Row::Holder(pid) => {
                     if let Some(process) = self.monitor.process(pid) {
                         out.push_str(process.display_name());
@@ -493,7 +655,7 @@ impl State {
                 }
             },
             Col::Count => {
-                if !matches!(row, Row::Process(_)) {
+                if row.opens() {
                     let _ = write!(out, "{}", shown.count);
                 }
             }
@@ -519,8 +681,12 @@ impl State {
     fn icon(&mut self, row: Row) -> Option<Retained<NSImage>> {
         let id = match row {
             Row::Group(id) => id,
-            Row::Project(id) => {
-                let (key, symbol, description) = match self.monitor.project(id)?.area() {
+            Row::Project(_) | Row::Stack(_) => {
+                let area = match row {
+                    Row::Project(id) => self.monitor.project(id)?.area(),
+                    _ => None,
+                };
+                let (key, symbol, description) = match area {
                     Some(_) => (IconKey::Area, ns_string!("square.grid.2x2"), texts::AREA),
                     None => (IconKey::Project, ns_string!("folder"), texts::PROJECT),
                 };
@@ -534,7 +700,9 @@ impl State {
                 self.icons.insert(key, icon.clone());
                 return Some(icon);
             }
-            Row::Process(_) | Row::Holder(_) => return None,
+            Row::Process(_) | Row::Holder(_) | Row::Container(_) | Row::Machine(_) => {
+                return None;
+            }
         };
         let group = self.monitor.group(id)?;
         let key = match group.kind() {
@@ -561,8 +729,8 @@ impl State {
 
     /// Drops cached objects of rows that no longer exist.
     fn prune(&mut self) {
-        let monitor = &self.monitor;
-        let exists = |row: &Row| exists(monitor, *row);
+        let (monitor, containers, machine) = (&self.monitor, &self.containers, self.machine);
+        let exists = |row: &Row| exists(monitor, containers, machine, *row);
         self.shown.retain(|row, _| exists(row));
         self.icons.retain(|key, _| match *key {
             IconKey::Group(id) => monitor.group(id).is_some(),
@@ -572,11 +740,14 @@ impl State {
 }
 
 /// Whether `row` still stands for something.
-fn exists(monitor: &Monitor, row: Row) -> bool {
+fn exists(monitor: &Monitor, containers: &Tracker, machine: Option<Machine>, row: Row) -> bool {
     match row {
         Row::Group(id) => monitor.group(id).is_some(),
         Row::Project(id) => monitor.project(id).is_some(),
         Row::Process(pid) | Row::Holder(pid) => monitor.process(pid).is_some(),
+        Row::Stack(id) => machine.is_some() && containers.stack(id).is_some(),
+        Row::Container(id) => machine.is_some() && containers.container(id).is_some(),
+        Row::Machine(id) => machine.is_some_and(|machine| machine.group == id),
     }
 }
 
@@ -589,6 +760,7 @@ pub struct Ivars {
     filter_item: OnceCell<Retained<NSToolbarItem>>,
     views: OnceCell<Retained<NSSegmentedControl>>,
     updater: updater::Runtime,
+    containers: containers::Runtime,
     /// The only timer: every [`INTERVAL`] while the window can be seen, every
     /// [`HIDDEN_INTERVAL`] while [`Self::background`] is set.
     timer: RefCell<Option<Retained<NSTimer>>>,
@@ -661,7 +833,8 @@ define_class!(
                 return;
             };
             let text = field.stringValue().to_string();
-            self.ivars().state.borrow_mut().filter = Filter::new(&text);
+            let open = self.has_containers_open();
+            self.ivars().state.borrow_mut().search(&text, open);
             autoreleasepool(|_| {
                 self.sync_rows();
                 self.expand_search_matches();
@@ -684,6 +857,11 @@ define_class!(
         #[unsafe(method(quitAndReopen:))]
         fn quit_and_reopen(&self, _sender: Option<&AnyObject>) {
             reopen::confirm(self);
+        }
+
+        #[unsafe(method(stopContainers:))]
+        fn stop_containers(&self, _sender: Option<&AnyObject>) {
+            containers::confirm(self);
         }
 
         #[unsafe(method(checkReopen:))]
@@ -873,6 +1051,15 @@ define_class!(
             true
         }
 
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if containers::may_quit(self) {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
+
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             self.ivars().state.borrow_mut().monitor.stop_network();
@@ -892,6 +1079,12 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Controller {
+        // Closing the window quits, and by then there is none to ask in.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            containers::may_quit(self)
+        }
+
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _notification: &NSNotification) {
             if self.window_visible() {
@@ -994,6 +1187,7 @@ define_class!(
         fn item_did_expand(&self, notification: &NSNotification) {
             if let Some(row) = outline::row_of(notification) {
                 outline::did_expand(self, row);
+                containers::did_expand(self, row);
             }
         }
 
@@ -1213,6 +1407,7 @@ define_class!(
                 Some(action) if action == sel!(getInfoClicked:) => info::can_open_clicked(self),
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
                 Some(action) if action == sel!(quitAndReopen:) => reopen::can_reopen(self),
+                Some(action) if action == sel!(stopContainers:) => containers::validate(self, item),
                 Some(action) if action == sel!(searchWeb:) => {
                     let name = self.target_row().and_then(|row| web::row_name(self, row));
                     match name {
@@ -1278,6 +1473,7 @@ impl Controller {
             filter_item: OnceCell::new(),
             views: OnceCell::new(),
             updater: updater::Runtime::new(),
+            containers: containers::Runtime::default(),
             timer: RefCell::new(None),
             background: RefCell::new(None),
             timeline: Cell::new(Timeline::default()),
@@ -1305,6 +1501,51 @@ impl Controller {
 
     pub fn updater(&self) -> &updater::Runtime {
         &self.ivars().updater
+    }
+
+    pub(super) fn containers(&self) -> &containers::Runtime {
+        &self.ivars().containers
+    }
+
+    /// Whether containers are on show: their row is open in a window that can
+    /// be seen.
+    pub(super) fn shows_containers(&self) -> bool {
+        let machine = self.state().machine;
+        let open = machine.is_some_and(|machine| {
+            let row = Row::Group(machine.group);
+            self.ivars().tree.borrow().shows_open(row)
+        });
+        containers::on_show(self.sampling(), self.window_visible(), open)
+    }
+
+    /// Whether the user has their row open, also while a search hides it.
+    pub(super) fn has_containers_open(&self) -> bool {
+        let machine = self.state().machine;
+        machine.is_some_and(|machine| {
+            let row = Row::Group(machine.group);
+            self.ivars().tree.borrow().is_open(row)
+        })
+    }
+
+    /// Whether the current view shows a figure that containers have.
+    pub(super) fn shows_container_figures(&self) -> bool {
+        let needs = self.state().view().needs();
+        needs.cpu || needs.memory
+    }
+
+    pub(super) fn update_containers(&self, update: impl FnOnce(&mut Tracker)) {
+        update(&mut self.ivars().state.borrow_mut().containers);
+    }
+
+    /// Brings the table in line after a reading of the containers. `opened`
+    /// says whether their rows are new.
+    pub(super) fn show_containers(&self, opened: bool) {
+        self.sync_rows();
+        if opened && self.state().is_searching() {
+            self.expand_search_matches();
+        }
+        self.update_cells();
+        info::update(self);
     }
 
     /// Locale decimal separator used for figures.
@@ -1370,6 +1611,18 @@ impl Controller {
         // SAFETY: as above.
         unsafe { reopen.setTarget(Some(self)) };
         menu.addItem(&reopen);
+        // SAFETY: `stopContainers:` takes a sender, as actions do.
+        let stop = unsafe {
+            NSMenuItem::initWithTitle_action_keyEquivalent(
+                NSMenuItem::alloc(mtm),
+                &ns(texts::STOP_CONTAINERS_MENU),
+                Some(sel!(stopContainers:)),
+                ns_string!(""),
+            )
+        };
+        // SAFETY: as above.
+        unsafe { stop.setTarget(Some(self)) };
+        menu.addItem(&stop);
         let never = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
@@ -1460,13 +1713,16 @@ impl Controller {
                 } else {
                     state.monitor.refresh(needs);
                 }
+                state.machine = engine::machine(&state.monitor);
             }
             let sampled = started.elapsed();
+            self.update_containers(Tracker::show_kept);
             self.sync_rows();
             self.update_cells();
             self.update_summary(record_history);
             self.update_abandoned_toolbar();
             info::update(self);
+            containers::refresh(self);
             self.ivars().state.borrow_mut().prune();
             let state = self.state();
             self.ivars()
@@ -1698,7 +1954,7 @@ impl Controller {
             return;
         }
         self.stop_timer();
-        self.ivars().state.borrow_mut().monitor.stop_network();
+        self.ivars().state.borrow_mut().pause();
         self.start_hidden_sampling();
     }
 
@@ -2131,6 +2387,21 @@ impl outline::Host for Controller {
 
     fn holders(&self, row: Row) -> Vec<Row> {
         let state = self.state();
+        // The machine's process and the row that takes its place.
+        if let Some(machine) = state.machine {
+            match (row, state.containers.is_live()) {
+                (Row::Process(pid), true) if pid == machine.pid => {
+                    return vec![Row::Machine(machine.group)];
+                }
+                (Row::Machine(_), false) => return vec![Row::Process(machine.pid)],
+                (Row::Container(id), true) => {
+                    let container = state.containers.container(id);
+                    let stack = container.and_then(|container| container.stack);
+                    return stack.map(Row::Stack).into_iter().collect();
+                }
+                _ => {}
+            }
+        }
         let place = row
             .pid()
             .and_then(|pid| state.monitor.place(pid, &state.filter, state.hidden));
@@ -2249,7 +2520,57 @@ mod tests {
     use monirust::known;
     use monirust::lang::{self, Lang};
 
-    use super::{process_tooltip, shown_age};
+    use monirust::containers::{Reading, Usage};
+
+    use super::{State, process_tooltip, shown_age};
+
+    #[test]
+    fn a_search_finds_containers_only_while_their_row_is_open() {
+        let mut state = State::new();
+        state.containers.update(Some(vec![Reading {
+            id: format!("{:064x}", 1),
+            name: "db".to_owned(),
+            image: "img".to_owned(),
+            compose: None,
+            service: None,
+            paused: false,
+            started: None,
+            usage: None,
+        }]));
+        state.search("db", true);
+        assert!(state.containers.any_matches(&state.filter));
+        state.search("db", false);
+        assert!(!state.containers.any_matches(&state.filter));
+    }
+
+    #[test]
+    fn nothing_is_measured_over_the_time_a_window_is_hidden() {
+        let mut state = State::new();
+        let mut read = |seconds: u64, hide: bool| {
+            if hide {
+                state.pause();
+            }
+            state.containers.update(Some(vec![Reading {
+                id: format!("{:064x}", 1),
+                name: "db".to_owned(),
+                image: "img".to_owned(),
+                compose: None,
+                service: None,
+                paused: false,
+                started: None,
+                usage: Some(Usage {
+                    cpu_ns: seconds * 500_000_000,
+                    memory: 1,
+                    at_ns: seconds * 1_000_000_000,
+                }),
+            }]));
+            state.containers.rest(Some(100.0), None).cpu
+        };
+        assert_eq!(read(1, false), None);
+        assert_eq!(read(3, false), Some(50.0));
+        assert_eq!(read(60, true), None);
+        assert_eq!(read(62, false), Some(50.0));
+    }
 
     #[test]
     fn a_tooltip_explains_a_known_process_above_its_path() {

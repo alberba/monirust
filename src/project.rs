@@ -64,6 +64,11 @@ pub struct Worktree {
 }
 
 impl Worktree {
+    /// The name of its folder.
+    pub fn folder_name(&self) -> &str {
+        file_name(&self.folder)
+    }
+
     #[cfg(test)]
     pub fn new(folder: &str, git_dir: Option<String>) -> Self {
         Worktree {
@@ -120,8 +125,16 @@ pub struct Finder {
     /// Sample in which `mounts` was read.
     mounts_read: u64,
     cache: HashMap<String, (u64, Found)>,
-    /// Branches by the folder of their worktree.
-    branches: HashMap<String, (u64, Option<Rc<str>>)>,
+    /// What is checked out, by the folder of the worktree.
+    branches: HashMap<String, (u64, Option<Checkout>)>,
+}
+
+/// What `HEAD` points to.
+#[derive(Clone)]
+struct Checkout {
+    /// The branch or, if it is detached, the short commit.
+    name: Rc<str>,
+    detached: bool,
 }
 
 impl Finder {
@@ -149,10 +162,40 @@ impl Finder {
         found
     }
 
+    /// Like [`Self::find`] for a `folder` that someone wrote down, which can
+    /// go through symbolic links. They are followed only as far as we may
+    /// look.
+    pub fn find_written(&mut self, folder: &str, sample: u64) -> Found {
+        if let Some((read, found)) = self.cache.get(folder)
+            && sample.saturating_sub(*read) < REUSE_SAMPLES
+        {
+            return found.clone();
+        }
+        self.read_mounts(sample);
+        let real = without_links(folder, &self.homes, &self.mounts);
+        let found = find(&real, &self.homes, &self.mounts);
+        self.cache
+            .insert(folder.to_owned(), (sample, found.clone()));
+        found
+    }
+
     /// What is checked out in `worktree`: its branch or, without one, the
     /// short commit. `None` when that cannot be read, or not without looking
     /// into a folder we must not touch.
     pub fn branch(&mut self, worktree: &Worktree, sample: u64) -> Option<Rc<str>> {
+        self.checkout(worktree, sample)
+            .map(|checkout| checkout.name)
+    }
+
+    /// The name of the branch in `worktree` or, when it has none or it cannot
+    /// be read, that of its folder.
+    pub fn branch_or_folder(&mut self, worktree: &Worktree, sample: u64) -> Rc<str> {
+        self.checkout(worktree, sample)
+            .filter(|checkout| !checkout.detached)
+            .map_or_else(|| worktree.folder_name().into(), |checkout| checkout.name)
+    }
+
+    fn checkout(&mut self, worktree: &Worktree, sample: u64) -> Option<Checkout> {
         if let Some((read, branch)) = self.branches.get(&worktree.folder)
             && sample.saturating_sub(*read) < REUSE_BRANCH_SAMPLES
         {
@@ -160,10 +203,14 @@ impl Finder {
         }
         self.read_mounts(sample);
         let git_dir = worktree.git_dir.as_deref();
-        let branch: Option<Rc<str>> = git_dir
+        let branch = git_dir
             .and_then(|git_dir| read_head(git_dir, &self.homes, &self.mounts))
-            .and_then(|head| branch_name(&head))
-            .map(Rc::from);
+            .and_then(|head| {
+                Some(Checkout {
+                    name: branch_name(&head)?.into(),
+                    detached: !head.starts_with("ref: "),
+                })
+            });
         self.branches
             .insert(worktree.folder.clone(), (sample, branch.clone()));
         branch
@@ -628,6 +675,50 @@ mod tests {
         root.file("shop/.trees/b/.git", "gitdir: ../../.git/worktrees/b\n");
         assert_eq!(repository(&root.folder("trees/fix/src")), main);
         assert_eq!(repository(&root.path("shop/.trees/b")), main);
+    }
+
+    #[test]
+    fn a_written_folder_is_followed_only_where_we_may_look() {
+        let root = Folder::new("written");
+        root.repository("shop");
+        root.repository("home/Documents/secret");
+        root.folder("shop/deploy");
+        let link = |to: &str, from: &str| {
+            std::os::unix::fs::symlink(root.path(to), root.path(from)).unwrap();
+        };
+        link("shop", "link");
+        link("home/Documents/secret", "home/way-in");
+        let mut finder = Finder {
+            homes: vec![root.path("home")],
+            ..Finder::default()
+        };
+        let mut name = |folder: &str| match finder.find_written(&root.path(folder), 1) {
+            Found::Repository(repository, _) => Some(repository.name.clone()),
+            _ => None,
+        };
+        assert_eq!(name("link/deploy").as_deref(), Some("shop"));
+        assert_eq!(name("home/../shop/deploy").as_deref(), Some("shop"));
+        // The kernel's own reading of the link would lead there.
+        assert_eq!(name("home/way-in"), None);
+        assert_eq!(name("home/Documents/secret"), None);
+        assert_eq!(name("gone"), None);
+    }
+
+    #[test]
+    fn a_worktree_without_a_branch_goes_by_its_folder() {
+        let root = Folder::new("detached");
+        root.repository("shop");
+        root.file("old/.git/HEAD", &format!("{}\n", "a".repeat(40)));
+        root.file("odd/.git/HEAD", "what\n");
+        let name = |inside: &str| {
+            let Found::Repository(_, worktree) = look(&root.path(inside)) else {
+                panic!("{inside} has no repository");
+            };
+            Finder::new(None).branch_or_folder(&worktree, 1)
+        };
+        assert_eq!(&*name("shop"), "main");
+        assert_eq!(&*name("old"), "old");
+        assert_eq!(&*name("odd"), "odd");
     }
 
     #[test]

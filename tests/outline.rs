@@ -30,7 +30,13 @@ use objc2_foundation::{
 use outline::{Host, Tree};
 use rows::Row;
 
-/// A process of the model. Its place in the list is its place in the table.
+/// The group whose processes stand for containers, as OrbStack's do.
+const CONTAINERS: u64 = 3;
+/// The process that runs them, which is not in the model's list.
+const MACHINE: pid_t = 1;
+
+/// A process of the model, or a container in the group [`CONTAINERS`]. Its
+/// place in the list is its place in the table.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Process {
     pid: pid_t,
@@ -47,6 +53,11 @@ struct Model {
     hidden: Option<u64>,
     /// The only process a search finds.
     found: Option<pid_t>,
+    /// Whether there is a group [`CONTAINERS`] at all times.
+    machine: bool,
+    /// Whether the containers are known; if not, only the process that runs
+    /// them is shown.
+    live: bool,
 }
 
 impl Model {
@@ -59,7 +70,9 @@ impl Model {
     }
 
     fn row(&self, process: &Process) -> Row {
-        if self.holds(process.pid) {
+        if process.group == CONTAINERS {
+            Row::Container(process.pid as u64)
+        } else if self.holds(process.pid) {
             Row::Holder(process.pid)
         } else {
             Row::Process(process.pid)
@@ -70,10 +83,17 @@ impl Model {
         let mut rows: Vec<Row> = Vec::new();
         let found = self.found.and_then(|pid| self.process(pid));
         for process in &self.processes {
-            if found.is_some_and(|found| found != process && found.holder != Some(process.pid)) {
+            if process.group == CONTAINERS && !self.live {
                 continue;
             }
-            let project = process.project.map(Row::Project);
+            let holds = |found: &Process| {
+                // A container holds no other.
+                found.holder == Some(process.pid) && found.group != CONTAINERS
+            };
+            if found.is_some_and(|found| found != process && !holds(found)) {
+                continue;
+            }
+            let project = project_row(process);
             let row = match parent {
                 None if self.hidden != Some(process.group) => Row::Group(process.group),
                 Some(Row::Group(id)) if process.group == id => {
@@ -82,6 +102,7 @@ impl Model {
                 Some(Row::Project(_)) if project == parent && process.holder.is_none() => {
                     self.row(process)
                 }
+                Some(Row::Stack(_)) if project == parent => self.row(process),
                 Some(Row::Holder(pid)) if process.holder == Some(pid) => self.row(process),
                 _ => continue,
             };
@@ -90,7 +111,15 @@ impl Model {
             }
         }
         // Projects first, as in the table.
-        rows.sort_by_key(|row| matches!(row, Row::Holder(_) | Row::Process(_)));
+        rows.sort_by_key(|row| !matches!(row, Row::Project(_) | Row::Stack(_)));
+        let machine = match parent {
+            _ if !self.machine || found.is_some() || self.hidden == Some(CONTAINERS) => None,
+            None => Some(Row::Group(CONTAINERS)),
+            Some(Row::Group(CONTAINERS)) if self.live => Some(Row::Machine(CONTAINERS)),
+            Some(Row::Group(CONTAINERS)) => Some(Row::Process(MACHINE)),
+            _ => None,
+        };
+        rows.extend(machine.filter(|row| !rows.contains(row)));
         rows
     }
 
@@ -110,23 +139,47 @@ impl Model {
     }
 
     fn exists(&self, row: Row) -> bool {
-        self.processes.iter().any(|process| match row {
-            Row::Group(id) => process.group == id,
-            Row::Project(id) => process.project == Some(id),
-            Row::Holder(pid) | Row::Process(pid) => process.pid == pid,
-        })
+        let of_machine = [
+            Row::Group(CONTAINERS),
+            Row::Machine(CONTAINERS),
+            Row::Process(MACHINE),
+        ];
+        of_machine.contains(&row)
+            || self.processes.iter().any(|process| match row {
+                Row::Group(id) => process.group == id,
+                Row::Project(_) | Row::Stack(_) => project_row(process) == Some(row),
+                Row::Holder(pid) | Row::Process(pid) => process.pid == pid,
+                Row::Container(_) => self.row(process) == row,
+                Row::Machine(_) => false,
+            })
     }
 
     fn place(&self, row: Row) -> Vec<Row> {
-        let process = row.pid().and_then(|pid| self.process(pid));
+        match row {
+            Row::Process(MACHINE) if self.live => return vec![Row::Machine(CONTAINERS)],
+            Row::Machine(_) if !self.live => return vec![Row::Process(MACHINE)],
+            _ => {}
+        }
+        let process = match row {
+            Row::Container(id) if self.live => self.process(id as pid_t),
+            _ => row.pid().and_then(|pid| self.process(pid)),
+        };
         process
             .filter(|process| self.hidden != Some(process.group))
             .map_or_else(Vec::new, |process| {
                 let holder = process.holder.map(Row::Holder);
-                let project = process.project.map(Row::Project);
-                holder.into_iter().chain(project).collect()
+                let holder = holder.filter(|_| process.group != CONTAINERS);
+                holder.into_iter().chain(project_row(process)).collect()
             })
     }
+}
+
+fn project_row(process: &Process) -> Option<Row> {
+    process.project.map(if process.group == CONTAINERS {
+        Row::Stack
+    } else {
+        Row::Project
+    })
 }
 
 struct Ivars {
@@ -216,7 +269,7 @@ fn disturb(model: &mut Model, next_id: &mut pid_t, random: &mut Random) {
     for _ in 0..=random.below(3) {
         let count = model.processes.len();
         let at = random.below(count.max(1));
-        match if count > 60 { 2 } else { random.below(8) } {
+        match if count > 60 { 2 } else { random.below(9) } {
             // One starts, on its own or from another.
             0 | 1 => {
                 *next_id += 1;
@@ -293,6 +346,8 @@ fn disturb(model: &mut Model, next_id: &mut pid_t, random: &mut Random) {
                         .swap(random.below(count), random.below(count));
                 }
             }
+            // The engine answers, or stops answering.
+            8 => model.live = random.below(3) > 0,
             7 => model.hidden = (random.below(3) == 0).then(|| 1 + random.below(3) as u64),
             _ => {}
         }
@@ -327,6 +382,8 @@ const STEPS: usize = 500;
 fn walk(source: &Source, scroll: &NSScrollView, seed: u32, steps: usize) {
     let view = source.outline();
     let mut random = Random(seed);
+    source.ivars().model.borrow_mut().machine = true;
+    outline::sync(source);
     let mut next_id = 100;
     // What the user has open, whether or not it is in the table now.
     let mut open: HashSet<Row> = HashSet::new();
@@ -422,6 +479,9 @@ fn walk(source: &Source, scroll: &NSScrollView, seed: u32, steps: usize) {
 
         if step % 10 == 0 && !model.processes.is_empty() {
             let found = model.processes[random.below(model.processes.len())];
+            if found.group == CONTAINERS && !model.live {
+                continue;
+            }
             search(source, &found, &shown, &context);
         }
     }
@@ -438,11 +498,16 @@ fn search(source: &Source, found: &Process, before: &[Row], context: &str) {
     };
     let hidden = set(None, Some(found.pid));
     outline::sync(source);
-    let itself = |row: Row| row.pid() == Some(found.pid);
+    let itself = |row: Row| row.pid() == Some(found.pid) || row == Row::Container(found.pid as u64);
     outline::expand_matches(source, &|row| !itself(row));
     let mut wanted = vec![Row::Group(found.group)];
-    wanted.extend(found.project.map(Row::Project));
-    wanted.extend(found.holder.map(Row::Holder));
+    wanted.extend(project_row(found));
+    wanted.extend(
+        found
+            .holder
+            .filter(|_| found.group != CONTAINERS)
+            .map(Row::Holder),
+    );
     let rows = rows_of(view);
     assert_eq!(rows[..rows.len() - 1], wanted, "{context}: search");
     assert!(itself(rows[rows.len() - 1]), "{context}: search");
@@ -642,6 +707,38 @@ fn moves_between_projects(mtm: MainThreadMarker, other_open: bool) {
     }
 }
 
+/// A selected row that a search hides, inside one still shown, is no longer
+/// selected: it did not move into that one.
+fn a_search_drops_the_selection(mtm: MainThreadMarker) {
+    for group in [1, CONTAINERS] {
+        let (source, _scroll, _window) = new_table(mtm);
+        let at = |pid| Process {
+            group,
+            ..process(pid, 1, None)
+        };
+        {
+            let mut model = source.ivars().model.borrow_mut();
+            model.processes = vec![at(10), at(11)];
+            model.live = true;
+        }
+        outline::sync(&*source);
+        let project = project_row(&at(10)).unwrap();
+        for row in [Row::Group(group), project] {
+            set_open(&source, row, true);
+        }
+        let view = source.outline();
+        view.selectRowIndexes_byExtendingSelection(
+            &objc2_foundation::NSIndexSet::indexSetWithIndex(2),
+            false,
+        );
+        assert!(outline::selected_row(view).is_some());
+        source.ivars().model.borrow_mut().found = Some(11);
+        outline::sync(&*source);
+        assert_eq!(rows_of(view).len(), 3);
+        assert_eq!(outline::selected_row(view), None, "{project:?}");
+    }
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().expect("runs on the main thread");
     NSApplication::sharedApplication(mtm)
@@ -650,6 +747,7 @@ fn main() {
         moves_into_closed_rows(mtm);
         moves_between_projects(mtm, true);
         moves_between_projects(mtm, false);
+        a_search_drops_the_selection(mtm);
     });
     for seed in [0x2545_f491, 0x1234_5678, 0x0bad_cafe, 7] {
         objc2::rc::autoreleasepool(|_| {
