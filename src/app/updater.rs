@@ -9,6 +9,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -27,10 +28,13 @@ use objc2_foundation::{
     NSURL, NSUserDefaults, ns_string,
 };
 
+use monirust::lang::Text;
 use monirust::release_notes;
+use monirust::texts;
 use monirust::update::{self, UpdateInfo};
 
 use super::controller::Controller;
+use super::lang::ns;
 use super::whats_new;
 
 const AUTO_KEY: &str = "CheckForUpdatesAutomatically";
@@ -152,22 +156,19 @@ impl Tool {
 enum FetchError {
     Network(String),
     Http(isize),
-    Invalid(&'static str),
+    Invalid(Text),
 }
 
 impl FetchError {
     fn message(&self) -> String {
         match self {
-            FetchError::Network(message) => format!("The request to GitHub failed: {message}"),
+            FetchError::Network(message) => texts::request_failed(message),
             FetchError::Http(status) => match *status {
-                403 | 429 => format!(
-                    "GitHub refused the request (HTTP {status}), most likely because its limit on \
-                     requests without an account was reached. Try again later."
-                ),
-                404 => "GitHub has no published release at that address (HTTP 404).".to_string(),
-                _ => format!("GitHub answered with HTTP {status}."),
+                403 | 429 => texts::request_refused(status),
+                404 => texts::NOT_FOUND.to_string(),
+                _ => texts::http_status(status),
             },
-            FetchError::Invalid(message) => (*message).to_string(),
+            FetchError::Invalid(message) => message.to_string(),
         }
     }
 }
@@ -193,7 +194,7 @@ fn automatic_checks_enabled() -> bool {
     defaults.objectForKey(&key).is_none() || defaults.boolForKey(&key)
 }
 
-/// Checkmark state for "Check for Updates Automatically".
+/// Checkmark state for texts::CHECK_AUTOMATICALLY.
 pub fn automatic_menu_state() -> NSControlStateValue {
     if automatic_checks_enabled() {
         NSControlStateValueOn
@@ -202,7 +203,7 @@ pub fn automatic_menu_state() -> NSControlStateValue {
     }
 }
 
-/// Toggles "Check for Updates Automatically" and remembers the choice.
+/// Toggles texts::CHECK_AUTOMATICALLY and remembers the choice.
 pub fn toggle_automatic(sender: Option<&AnyObject>) {
     let defaults = NSUserDefaults::standardUserDefaults();
     let key = NSString::from_str(AUTO_KEY);
@@ -252,7 +253,7 @@ pub fn check_at_launch(controller: &Controller) {
     start_check(controller, false);
 }
 
-/// "Check for Updates…": ignores the daily limit and reports failures.
+/// texts::CHECK_FOR_UPDATES: ignores the daily limit and reports failures.
 pub fn check_manually(controller: &Controller) {
     start_check(controller, true);
 }
@@ -305,7 +306,7 @@ fn finish_check(controller: &Controller, manual: bool, result: Result<Vec<u8>, F
                 present_alert(
                     controller,
                     NSAlertStyle::Warning,
-                    "Could not check for updates",
+                    texts::CHECK_FAILED.get(),
                     &error.message(),
                 );
             }
@@ -391,7 +392,7 @@ fn parse_curl_status(text: &str) -> Option<isize> {
 fn curl_failure_detail(stderr: &str, exit_status: i32) -> String {
     let detail = stderr.trim();
     if detail.is_empty() {
-        format!("curl exited with status {exit_status}")
+        texts::tool_exited("curl", exit_status)
     } else {
         detail.to_string()
     }
@@ -410,7 +411,7 @@ fn interpret_curl(
                 exit_status,
             )));
         }
-        return Err(FetchError::Invalid("GitHub sent an unexpected response."));
+        return Err(FetchError::Invalid(texts::UNEXPECTED_RESPONSE));
     };
     if status == 0 {
         if exit_status != 0 {
@@ -419,7 +420,7 @@ fn interpret_curl(
                 exit_status,
             )));
         }
-        return Err(FetchError::Invalid("GitHub did not answer."));
+        return Err(FetchError::Invalid(texts::NO_ANSWER));
     }
     if status != 200 {
         return Err(FetchError::Http(status));
@@ -430,7 +431,7 @@ fn interpret_curl(
             exit_status,
         )));
     }
-    body.ok_or(FetchError::Invalid("GitHub sent no data."))
+    body.ok_or(FetchError::Invalid(texts::NO_DATA))
 }
 
 fn as_any<T>(value: &T) -> &AnyObject {
@@ -443,7 +444,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
         finish_request(
             controller,
             request,
-            Err(FetchError::Invalid("The request address is not valid.")),
+            Err(FetchError::Invalid(texts::INVALID_ADDRESS)),
         );
         return;
     }
@@ -454,9 +455,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
         finish_request(
             controller,
             request,
-            Err(FetchError::Network(format!(
-                "The request could not be prepared: {error}"
-            ))),
+            Err(FetchError::Network(texts::request_unprepared(error))),
         );
         return;
     }
@@ -479,9 +478,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
         finish_request(
             controller,
             request,
-            Err(FetchError::Network(
-                "curl output could not be opened.".to_string(),
-            )),
+            Err(FetchError::Network(texts::CURL_OUTPUT.to_string())),
         );
         return;
     };
@@ -528,7 +525,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
             }),
         Err(error) => {
             paths.cleanup();
-            let detail = format!("curl could not start: {}", error.localizedDescription());
+            let detail = texts::tool_not_started("curl", error.localizedDescription());
             finish_request(controller, request, Err(FetchError::Network(detail)));
         }
     }
@@ -549,9 +546,9 @@ fn parse_latest_release(bytes: &[u8]) -> Result<Option<UpdateInfo>, FetchError> 
         &data,
         NSJSONReadingOptions::FragmentsAllowed,
     )
-    .map_err(|_| FetchError::Invalid("GitHub sent a response monirust could not read."))?;
+    .map_err(|_| FetchError::Invalid(texts::UNREADABLE_RESPONSE))?;
     let Some(dict) = object.downcast_ref::<NSDictionary>() else {
-        return Err(FetchError::Invalid("GitHub sent an unexpected response."));
+        return Err(FetchError::Invalid(texts::UNEXPECTED_RESPONSE));
     };
     let field = |key: &str| -> Option<Retained<AnyObject>> {
         let key = NSString::from_str(key);
@@ -572,9 +569,7 @@ fn parse_latest_release(bytes: &[u8]) -> Result<Option<UpdateInfo>, FetchError> 
             .unwrap_or(false)
     };
     let Some(tag) = string("tag_name") else {
-        return Err(FetchError::Invalid(
-            "GitHub sent a release without a version.",
-        ));
+        return Err(FetchError::Invalid(texts::NO_VERSION));
     };
     let notes = string("body").unwrap_or_default();
     Ok(update::select_update(
@@ -586,7 +581,7 @@ fn parse_latest_release(bytes: &[u8]) -> Result<Option<UpdateInfo>, FetchError> 
     ))
 }
 
-/// Adds the "Update Available" item to the toolbar, left of the search field.
+/// Adds the texts::UPDATE_AVAILABLE item to the toolbar, left of the search field.
 fn show_update_item(controller: &Controller) {
     let Some(toolbar) = controller.ui().window.toolbar() else {
         return;
@@ -608,21 +603,21 @@ fn show_update_item(controller: &Controller) {
     toolbar.insertItemWithItemIdentifier_atIndex(&update, insert_at as isize);
 }
 
-/// Toolbar delegate factory for the "Update Available" item.
+/// Toolbar delegate factory for the texts::UPDATE_AVAILABLE item.
 pub fn toolbar_item(controller: &Controller, mtm: MainThreadMarker) -> Retained<NSToolbarItem> {
     let item =
         NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), ns_string!("update"));
-    item.setLabel(ns_string!("Update Available"));
-    item.setPaletteLabel(ns_string!("Update Available"));
+    item.setLabel(&ns(texts::UPDATE_AVAILABLE));
+    item.setPaletteLabel(&ns(texts::UPDATE_AVAILABLE));
     let tooltip = match controller.updater().available.borrow().as_ref() {
-        Some(info) => format!("Update Available: monirust {}", info.version),
-        None => "Update Available".to_string(),
+        Some(info) => texts::update_available(&info.version),
+        None => texts::UPDATE_AVAILABLE.to_string(),
     };
     item.setToolTip(Some(&NSString::from_str(&tooltip)));
     item.setImage(
         NSImage::imageWithSystemSymbolName_accessibilityDescription(
             ns_string!("arrow.down.circle"),
-            Some(ns_string!("Update Available")),
+            Some(&ns(texts::UPDATE_AVAILABLE)),
         )
         .as_deref(),
     );
@@ -647,13 +642,12 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
     let mtm = controller.mtm();
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(&format!(
-        "monirust {} is available",
-        info.version
+    alert.setMessageText(&NSString::from_str(&texts::version_available(
+        &info.version,
     )));
     alert.setInformativeText(ns_string!(""));
     let notes = if release_notes::blocks(&info.notes).is_empty() {
-        "A new version is ready to download."
+        texts::NO_NOTES.get()
     } else {
         info.notes.trim()
     };
@@ -662,10 +656,10 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
     if update::current_replaceable_bundle().is_some() {
         let view = whats_new::notes_view(mtm, notes, (window_height * 0.6).max(120.0));
         alert.setAccessoryView(Some(&view));
-        alert.addButtonWithTitle(ns_string!("Update"));
+        alert.addButtonWithTitle(&ns(texts::UPDATE));
         // NSAlert maps Escape only to buttons titled Cancel or Don't Save.
         alert
-            .addButtonWithTitle(ns_string!("Not Now"))
+            .addButtonWithTitle(&ns(texts::NOT_NOW))
             .setKeyEquivalent(ns_string!("\u{1b}"));
         let this = controller.retain();
         let info = info.clone();
@@ -694,7 +688,7 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
         container.addSubview(&notes_view);
         container.addSubview(&manual);
         alert.setAccessoryView(Some(&container));
-        alert.addButtonWithTitle(ns_string!("OK"));
+        alert.addButtonWithTitle(&ns(texts::OK));
         alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
         whats_new::scroll_to_top(&notes_view);
     }
@@ -707,10 +701,7 @@ fn manual_command_view(mtm: MainThreadMarker) -> Retained<NSView> {
         NSView::alloc(mtm),
         NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
     );
-    let hint = NSTextField::labelWithString(
-        ns_string!("To update by hand, run this command in Terminal:"),
-        mtm,
-    );
+    let hint = NSTextField::labelWithString(&ns(texts::UPDATE_BY_HAND), mtm);
     hint.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
@@ -741,22 +732,18 @@ fn present_up_to_date(controller: &Controller) {
     present_alert(
         controller,
         NSAlertStyle::Informational,
-        "monirust is up to date",
-        &format!("monirust {version} is the latest version."),
+        texts::UP_TO_DATE.get(),
+        &texts::latest_version(version),
     );
 }
 
-fn present_alert(controller: &Controller, style: NSAlertStyle, title: &str, info: &str) {
+pub fn present_alert(controller: &Controller, style: NSAlertStyle, title: &str, info: &str) {
     let alert = NSAlert::new(controller.mtm());
     alert.setAlertStyle(style);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(info));
-    alert.addButtonWithTitle(ns_string!("OK"));
+    alert.addButtonWithTitle(&ns(texts::OK));
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
-}
-
-fn untouched(message: String) -> String {
-    format!("{message}\n\nThe installed copy of monirust was left untouched.")
 }
 
 fn start_update(controller: &Controller, info: &UpdateInfo) {
@@ -801,10 +788,8 @@ fn present_progress(controller: &Controller, version: &str) {
     sheet.setTitle(ns_string!(""));
     sheet.setBackgroundColor(Some(&NSColor::windowBackgroundColor()));
     let content = NSView::initWithFrame(NSView::alloc(mtm), frame);
-    let title = NSTextField::labelWithString(
-        &NSString::from_str(&format!("Updating monirust to {version}")),
-        mtm,
-    );
+    let title =
+        NSTextField::labelWithString(&NSString::from_str(&texts::updating_to(version)), mtm);
     title.setFont(Some(&NSFont::boldSystemFontOfSize(13.0)));
     title.setFrame(NSRect::new(
         NSPoint::new(20.0, 72.0),
@@ -818,8 +803,7 @@ fn present_progress(controller: &Controller, version: &str) {
     spinner.setControlSize(NSControlSize::Small);
     // SAFETY: `spinner` is retained by the sheet's content view.
     unsafe { spinner.startAnimation(None) };
-    let body =
-        NSTextField::labelWithString(ns_string!("Downloading and verifying the update…"), mtm);
+    let body = NSTextField::labelWithString(&ns(texts::DOWNLOADING), mtm);
     body.setFont(Some(&NSFont::systemFontOfSize(
         NSFont::smallSystemFontSize(),
     )));
@@ -861,9 +845,7 @@ fn on_checksum(controller: &Controller, token: u64, result: Result<Vec<u8>, Fetc
                     fail_update(
                         controller,
                         token,
-                        untouched(
-                            "The release did not publish a valid SHA-256 checksum.".to_string(),
-                        ),
+                        texts::untouched(texts::NO_CHECKSUM.to_string()),
                     );
                     return;
                 }
@@ -879,10 +861,7 @@ fn on_checksum(controller: &Controller, token: u64, result: Result<Vec<u8>, Fetc
         Err(error) => fail_update(
             controller,
             token,
-            untouched(format!(
-                "The SHA-256 checksum could not be downloaded. {}",
-                error.message()
-            )),
+            texts::untouched(texts::checksum_not_downloaded(error.message())),
         ),
     }
 }
@@ -897,10 +876,7 @@ fn on_zip(controller: &Controller, token: u64, result: Result<Vec<u8>, FetchErro
             fail_update(
                 controller,
                 token,
-                untouched(format!(
-                    "The update could not be downloaded. {}",
-                    error.message()
-                )),
+                texts::untouched(texts::not_downloaded(error.message())),
             );
             return;
         }
@@ -914,13 +890,13 @@ fn on_zip(controller: &Controller, token: u64, result: Result<Vec<u8>, FetchErro
         )
     };
     if let Err(message) = update::verify_checksum(&bytes, &checksum) {
-        fail_update(controller, token, untouched(message));
+        fail_update(controller, token, texts::untouched(message));
         return;
     }
     let staging = match create_staging(&destination, token) {
         Ok(staging) => staging,
         Err(message) => {
-            fail_update(controller, token, untouched(message));
+            fail_update(controller, token, texts::untouched(message));
             return;
         }
     };
@@ -932,11 +908,7 @@ fn on_zip(controller: &Controller, token: u64, result: Result<Vec<u8>, FetchErro
     }
     let zip_path = staging.join("monirust.zip");
     if let Err(error) = std::fs::write(&zip_path, &bytes) {
-        fail_update(
-            controller,
-            token,
-            untouched(format!("The downloaded update could not be saved: {error}")),
-        );
+        fail_update(controller, token, texts::untouched(texts::not_saved(error)));
         return;
     }
     let extract_dir = staging.join("extract");
@@ -981,15 +953,14 @@ fn debug_auto_update() -> bool {
 fn create_staging(destination: &Path, token: u64) -> Result<PathBuf, String> {
     let parent = destination
         .parent()
-        .ok_or_else(|| "The app bundle has no parent folder.".to_string())?;
+        .ok_or_else(|| texts::NO_PARENT_FOLDER.to_string())?;
     let name = destination
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("monirust.app");
     let staging = parent.join(format!(".{name}.update-{}-{token}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(staging.join("extract"))
-        .map_err(|error| format!("Could not prepare a temporary folder for the update: {error}"))?;
+    std::fs::create_dir_all(staging.join("extract")).map_err(texts::no_staging)?;
     Ok(staging)
 }
 
@@ -1019,20 +990,20 @@ fn run_tool(controller: &Controller, program: &str, arguments: &[String], token:
     match task.launchAndReturnError() {
         Ok(()) => *controller.updater().tool_task.borrow_mut() = Some(task),
         Err(error) => {
-            let detail = format!(
-                "{} could not start: {}",
-                tool.name(),
-                error.localizedDescription()
+            let detail = texts::tool_not_started(tool.name(), error.localizedDescription());
+            fail_update(
+                controller,
+                token,
+                texts::untouched(tool_error(tool, &detail)),
             );
-            fail_update(controller, token, untouched(tool_error(tool, &detail)));
         }
     }
 }
 
 fn tool_error(tool: Tool, detail: &str) -> String {
     match tool {
-        Tool::Extract => format!("The download could not be unpacked: {detail}"),
-        Tool::Quarantine => format!("The update could not be prepared: {detail}"),
+        Tool::Extract => texts::not_unpacked(detail),
+        Tool::Quarantine => texts::not_prepared(detail),
     }
 }
 
@@ -1042,8 +1013,12 @@ fn finish_tool(controller: &Controller, token: u64, tool: Tool, status: i32) {
         return;
     }
     if status != 0 {
-        let detail = format!("{} exited with status {status}", tool.name());
-        fail_update(controller, token, untouched(tool_error(tool, &detail)));
+        let detail = texts::tool_exited(tool.name(), status);
+        fail_update(
+            controller,
+            token,
+            texts::untouched(tool_error(tool, &detail)),
+        );
         return;
     }
     match tool {
@@ -1056,9 +1031,7 @@ fn finish_tool(controller: &Controller, token: u64, tool: Tool, status: i32) {
                 fail_update(
                     controller,
                     token,
-                    untouched(
-                        "The update archive did not contain a monirust app bundle.".to_string(),
-                    ),
+                    texts::untouched(texts::NO_BUNDLE_IN_ARCHIVE.to_string()),
                 );
                 return;
             }
@@ -1102,23 +1075,33 @@ fn finish_install(controller: &Controller, token: u64) {
         )
     };
     if let Err(message) = update::swap_bundle(&new_app, &destination) {
-        fail_update(controller, token, untouched(message));
+        fail_update(controller, token, texts::untouched(message));
         return;
     }
-    relaunch(controller, token, &destination);
+    open_new_copy(controller, &destination, move |controller, error| {
+        finish_relaunch(controller, token, error);
+    });
 }
 
-fn relaunch(controller: &Controller, token: u64, destination: &Path) {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_argument(destination)));
+/// Opens another copy of the app at `bundle` and then calls `done`, on the
+/// main thread, with the reason if macOS could not.
+pub fn open_new_copy(
+    controller: &Controller,
+    bundle: &Path,
+    done: impl Fn(&Controller, Option<String>) + 'static,
+) {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_argument(bundle)));
     let configuration = NSWorkspaceOpenConfiguration::new();
     configuration.setCreatesNewApplicationInstance(true);
     let this = controller.retain();
+    let done = Rc::new(done);
     let handler = RcBlock::new(
         move |_app: *mut NSRunningApplication, error: *mut NSError| {
             let error =
                 unsafe { error.as_ref() }.map(|error| error.localizedDescription().to_string());
             let this = this.clone();
-            let on_main = RcBlock::new(move || finish_relaunch(&this, token, error.clone()));
+            let done = done.clone();
+            let on_main = RcBlock::new(move || done(&this, error.clone()));
             // SAFETY: the block is copied by the queue and runs on the main queue.
             unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&on_main) };
         },
@@ -1153,13 +1136,9 @@ fn finish_relaunch(controller: &Controller, token: u64, error: Option<String>) {
         };
         let restored = update::swap_bundle(&new_app, &destination).is_ok();
         let message = if restored {
-            format!(
-                "The updated app could not be reopened: {error}. The previous version was restored and is still running."
-            )
+            texts::reopen_restored(error)
         } else {
-            format!(
-                "The updated app could not be reopened: {error}. The new version is installed; quit and reopen monirust."
-            )
+            texts::reopen_installed(error)
         };
         fail_update(controller, token, message);
         return;
@@ -1201,7 +1180,7 @@ fn present_update_failure(controller: &Controller, message: &str) {
     present_alert(
         controller,
         NSAlertStyle::Warning,
-        "The update could not be installed",
+        texts::UPDATE_FAILED.get(),
         message,
     );
 }

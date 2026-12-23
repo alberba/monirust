@@ -24,8 +24,10 @@ use objc2_foundation::{
 };
 
 use monirust::release_notes::{self, Block, Span as NoteSpan};
+use monirust::texts;
 
 use super::controller::Controller;
+use super::lang::ns;
 
 /// Defaults key holding the last version that ran.
 const SEEN_KEY: &str = "LastSeenVersion";
@@ -95,14 +97,12 @@ pub fn show(controller: &Controller) {
 pub fn present(window: &NSWindow, mtm: MainThreadMarker, version: &str, notes: &str) {
     let alert = NSAlert::new(mtm);
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.setMessageText(&NSString::from_str(&format!(
-        "What's New in monirust {version}"
-    )));
+    alert.setMessageText(&NSString::from_str(&texts::whats_new_in(version)));
     alert.setInformativeText(ns_string!(""));
     let max_height = (window.frame().size.height * 0.6).max(120.0);
     let view = notes_view(mtm, notes, max_height);
     alert.setAccessoryView(Some(&view));
-    alert.addButtonWithTitle(ns_string!("OK"));
+    alert.addButtonWithTitle(&ns(texts::OK));
     // Hold the alert and its accessory view only until the sheet ends, then
     // drop our references in the completion handler so nothing outlives it.
     let held = Rc::new(RefCell::new(Some((alert, view))));

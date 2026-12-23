@@ -219,7 +219,13 @@ pub fn layout_columns(view: &View, saved: &[(Col, f64)]) -> Vec<(Col, f64)> {
             .iter()
             .any(|&view_column| Col::for_column(view_column) == column);
         if in_view && !columns.iter().any(|(seen, _)| *seen == column) {
-            columns.push((column, width.max(column.min_width())));
+            // A width nobody chose follows the title when the language changes.
+            let width = if column.is_default_width(width) {
+                column.width()
+            } else {
+                width.max(column.min_width())
+            };
+            columns.push((column, width));
         }
     }
     for &view_column in view.columns {
@@ -303,6 +309,20 @@ mod tests {
             columns.iter().map(|(col, _)| *col).collect::<Vec<_>>(),
             [Col::Name, Col::Cpu, Col::Memory, Col::Count, Col::Pid,]
         );
+    }
+
+    #[test]
+    fn default_widths_follow_the_language_and_chosen_ones_stay() {
+        use monirust::lang::{Lang, with};
+        let english = with(Lang::En, || layout_columns(&views::ENERGY, &[]));
+        let spanish = with(Lang::Es, || layout_columns(&views::ENERGY, &[]));
+        assert_ne!(english, spanish);
+        with(Lang::Es, || {
+            assert_eq!(layout_columns(&views::ENERGY, &english), spanish);
+            let chosen = [(Col::PreventingSleep, 90.0)];
+            assert_eq!(layout_columns(&views::ENERGY, &chosen)[0], chosen[0]);
+        });
+        assert_eq!(layout_columns(&views::ENERGY, &spanish), english);
     }
 
     #[test]

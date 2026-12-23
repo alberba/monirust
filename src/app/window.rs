@@ -4,6 +4,7 @@ use std::cell::RefCell;
 
 use monirust::format::MISSING;
 use monirust::monitor::Sort;
+use monirust::texts;
 use monirust::views::{GraphKind, View};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
@@ -24,8 +25,11 @@ use objc2_foundation::{
 use super::cells::{Col, ROW_HEIGHT};
 use super::controller::Controller;
 use super::graph::GraphView;
+use super::lang::ns;
 use super::prefs;
 
+/// Narrowest content of the window.
+const MIN_WIDTH: f64 = 480.0;
 /// Height of the summary bar below the table.
 const SUMMARY_HEIGHT: f64 = 84.0;
 const SUMMARY_INSET_X: f64 = 24.0;
@@ -156,8 +160,8 @@ pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMa
     // SAFETY: the controller keeps the window alive.
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(ns_string!("monirust"));
-    window.setSubtitle(ns_string!("All Processes by App"));
-    window.setContentMinSize(NSSize::new(480.0, 300.0));
+    window.setSubtitle(&ns(texts::SUBTITLE));
+    window.setContentMinSize(NSSize::new(MIN_WIDTH, 300.0));
     window.center();
     window.setFrameAutosaveName(ns_string!("MainWindow"));
     window.setDelegate(Some(ProtocolObject::from_ref(controller)));
@@ -312,11 +316,19 @@ pub fn build_summary(width: f64, view: &View, mtm: MainThreadMarker) -> SummaryB
     let mut labels_fields = Vec::with_capacity(view.panels.len());
     let mut panels = Vec::with_capacity(view.panels.len());
     for panel in view.panels {
-        let label = multiline(panel.labels(), mtm);
+        let label = multiline("", mtm);
         label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+        let mut width: f64 = 0.0;
+        for other in panel.other_labels() {
+            label.setStringValue(&ns(other));
+            label.sizeToFit();
+            width = width.max(label.frame().size.width);
+        }
+        label.setStringValue(&ns(panel.labels()));
         label.sizeToFit();
         labels_fields.push(label.clone());
-        let label_size = label.frame().size;
+        let mut label_size = label.frame().size;
+        label_size.width = label_size.width.max(width);
 
         let value = multiline("", mtm);
         value.setAlignment(NSTextAlignment::Right);
@@ -435,15 +447,19 @@ fn layout_bar(width: f64, panel_widths: &[f64], graph_count: usize) -> BarLayout
         }
     }
     let panels = if shown == 0 {
+        let mut end = left;
         panel_widths
             .iter()
             .enumerate()
             .map(|(index, panel_width)| {
-                if count == 1 {
+                let x = if count == 1 {
                     left + (inner - panel_width).max(0.0) / 2.0
                 } else {
-                    left + (inner - panel_width) * index as f64 / (count - 1) as f64
-                }
+                    // A wide panel in the middle must not cover the one before.
+                    end.max(left + (inner - panel_width) * index as f64 / (count - 1) as f64)
+                };
+                end = x + panel_width;
+                x
             })
             .collect()
     } else {
@@ -483,6 +499,10 @@ fn multiline(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
 
 #[cfg(test)]
 mod tests {
+    use monirust::lang::{self, Lang};
+    use monirust::views;
+
+    use super::super::lang::text_width;
     use super::*;
 
     #[test]
@@ -514,6 +534,43 @@ mod tests {
         assert!(tight.graphs.iter().all(|&(_, w)| w == 0.0));
         // No graph: the figure panels spread as before.
         assert_eq!(tight.panels[0], SUMMARY_INSET_X);
+    }
+
+    #[test]
+    fn panels_fit_at_the_minimum_width_in_every_language() {
+        // The text field adds 4 points to the text it shows.
+        let size = NSFont::smallSystemFontSize();
+        for lang in Lang::ALL {
+            for view in views::VIEWS {
+                let widths: Vec<f64> = view
+                    .panels
+                    .iter()
+                    .map(|panel| {
+                        let labels = lang::with(lang, || panel.labels());
+                        let others = lang::with(lang, || {
+                            panel
+                                .other_labels()
+                                .iter()
+                                .map(|label| text_width(label.get(), size))
+                                .fold(0.0, f64::max)
+                        });
+                        let label = text_width(&labels, size).max(others) + 4.0;
+                        label + SUMMARY_GAP + lang::with(lang, || panel.value_width())
+                    })
+                    .collect();
+                let total: f64 = widths.iter().sum();
+                assert!(
+                    total <= MIN_WIDTH - 2.0 * SUMMARY_INSET_X,
+                    "{lang:?} {}: {widths:?}",
+                    view.key
+                );
+                let layout = layout_bar(MIN_WIDTH, &widths, view.graphs.len());
+                for index in 1..widths.len() {
+                    let end = layout.panels[index - 1] + widths[index - 1];
+                    assert!(end <= layout.panels[index] + 1e-9, "{lang:?} {}", view.key);
+                }
+            }
+        }
     }
 
     #[test]

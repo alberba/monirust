@@ -215,8 +215,7 @@ pub fn rate(value: f32, decimal: char) -> String {
 pub fn readable_power(watts: f32, decimal: char) -> String {
     let mut out = String::new();
     Power::new(watts).write(&mut out, decimal);
-    out.push_str(", readable processes only");
-    out
+    crate::texts::readable_only(out)
 }
 
 /// A battery estimate as hours and minutes, e.g. `3:05`.

@@ -319,6 +319,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Quit a process, project or app | Select it, then the toolbar's Quit button, View › Quit Process… (⌥⌘Q) or the right-click menu |
 | Update monirust | Click **Update Available** in the toolbar, or monirust › Check for Updates… |
 | Turn automatic checks off | monirust › Check for Updates Automatically |
+| Change the language | monirust › Language › System Default / English / Español |
 | See what changed | Help › What's New |
 | Quit processes left behind by closed apps | The toolbar button showing how many, or View › Quit Abandoned Processes… |
 | Never mark a program as abandoned | Right-click the process row → Never Mark as Abandoned; click again to undo |
@@ -357,6 +358,16 @@ another user's arguments, shows "—". If the process or app exits while the
 sheet is open, it says so and keeps the last values readable. Only one sheet
 is open at a time: Get Info, the Quit commands and Help › What's New are
 disabled while any sheet is attached.
+
+### Language
+
+The window speaks English and Spanish. It follows the preferred languages of
+your Mac, with English for any other language. Choose one in monirust ›
+Language, or for monirust in System Settings › General › Language & Region ›
+Applications: both change the same setting. A change applies the next time
+monirust opens, and the menu offers to reopen it at once. Decimal separators
+follow your region, not the language. Release notes and `monirust-cli`, with
+its JSON, are always in English.
 
 ### Processes left behind by closed apps
 

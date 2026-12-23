@@ -1,6 +1,8 @@
 //! Table columns and the cell views that fill them.
 
+use monirust::lang::{self, Lang, Text};
 use monirust::monitor::Column;
+use monirust::texts;
 use objc2::MainThreadOnly;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -11,6 +13,8 @@ use objc2_app_kit::{
 use objc2_foundation::{
     MainThreadMarker, NSPoint, NSRect, NSSize, NSSortDescriptor, NSString, ns_string,
 };
+
+use super::lang::ns;
 
 /// Height of every row, in points (Activity Monitor's compact rows).
 pub const ROW_HEIGHT: f64 = 20.0;
@@ -139,31 +143,51 @@ impl Col {
         }
     }
 
-    fn title(self) -> &'static NSString {
+    fn title(self) -> Text {
         match self {
-            Col::Name => ns_string!("Name"),
-            Col::Cpu => ns_string!("% CPU"),
-            Col::CpuTime => ns_string!("CPU Time"),
-            Col::Threads => ns_string!("Threads"),
-            Col::Memory => ns_string!("Memory"),
-            Col::CompressedMemory => ns_string!("Compressed Memory"),
-            Col::BytesWritten => ns_string!("Bytes Written"),
-            Col::BytesRead => ns_string!("Bytes Read"),
-            Col::WriteRate => ns_string!("Write/s"),
-            Col::ReadRate => ns_string!("Read/s"),
-            Col::SentBytes => ns_string!("Sent Bytes"),
-            Col::ReceivedBytes => ns_string!("Received Bytes"),
-            Col::SentRate => ns_string!("Sent/s"),
-            Col::ReceivedRate => ns_string!("Received/s"),
-            Col::Power => ns_string!("Power"),
-            Col::PreventingSleep => ns_string!("Preventing Sleep"),
-            Col::Count => ns_string!("Processes"),
-            Col::Pid => ns_string!("PID"),
+            Col::Name => texts::NAME,
+            Col::Cpu => texts::CPU_PERCENT,
+            Col::CpuTime => texts::CPU_TIME,
+            Col::Threads => texts::THREADS,
+            Col::Memory => texts::MEMORY,
+            Col::CompressedMemory => texts::COMPRESSED_MEMORY,
+            Col::BytesWritten => texts::BYTES_WRITTEN,
+            Col::BytesRead => texts::BYTES_READ,
+            Col::WriteRate => texts::WRITE_RATE,
+            Col::ReadRate => texts::READ_RATE,
+            Col::SentBytes => texts::SENT_BYTES,
+            Col::ReceivedBytes => texts::RECEIVED_BYTES,
+            Col::SentRate => texts::SENT_RATE,
+            Col::ReceivedRate => texts::RECEIVED_RATE,
+            Col::Power => texts::POWER,
+            Col::PreventingSleep => texts::PREVENTING_SLEEP,
+            Col::Count => texts::PROCESSES,
+            Col::Pid => texts::PID,
         }
     }
 
-    /// Default width in points.
+    /// Default width in points, enough for the title and the sort arrow.
     pub fn width(self) -> f64 {
+        self.width_in(lang::current())
+    }
+
+    /// Whether `width` is the default in some language, so nobody chose it.
+    pub fn is_default_width(self, width: f64) -> bool {
+        Lang::ALL.iter().any(|&lang| self.width_in(lang) == width)
+    }
+
+    fn width_in(self, lang: Lang) -> f64 {
+        if lang == Lang::Es {
+            // Only where the Spanish title needs more.
+            match self {
+                Col::CpuTime => return 104.0,
+                Col::Threads => return 92.0,
+                Col::SentBytes => return 98.0,
+                Col::ReceivedRate => return 84.0,
+                Col::PreventingSleep => return 160.0,
+                _ => {}
+            }
+        }
         match self {
             Col::Name => 280.0,
             Col::Cpu => 64.0,
@@ -220,7 +244,7 @@ impl Col {
     pub fn make_column(self, mtm: MainThreadMarker) -> Retained<NSTableColumn> {
         let column =
             NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), self.identifier());
-        column.setTitle(self.title());
+        column.setTitle(&ns(self.title()));
         column.setWidth(self.width());
         column.setMinWidth(self.min_width());
         if self.is_numeric() {
@@ -297,37 +321,67 @@ impl Col {
 
 #[cfg(test)]
 mod tests {
+    use super::super::lang::text_width;
     use super::*;
+
+    const COLUMNS: [Col; 18] = [
+        Col::Name,
+        Col::Cpu,
+        Col::CpuTime,
+        Col::Threads,
+        Col::Memory,
+        Col::CompressedMemory,
+        Col::BytesWritten,
+        Col::BytesRead,
+        Col::WriteRate,
+        Col::ReadRate,
+        Col::SentBytes,
+        Col::ReceivedBytes,
+        Col::SentRate,
+        Col::ReceivedRate,
+        Col::Power,
+        Col::PreventingSleep,
+        Col::Count,
+        Col::Pid,
+    ];
+
+    #[test]
+    fn default_widths_fit_the_titles() {
+        // Header cell padding and the sort arrow.
+        const EXTRA: f64 = 18.0;
+        for lang in Lang::ALL {
+            for col in COLUMNS {
+                let title = lang::with(lang, || col.title().get());
+                let width = text_width(title, NSFont::smallSystemFontSize());
+                assert!(width + EXTRA <= col.width_in(lang), "{title}: {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn spanish_tables_fit_where_the_english_ones_do() {
+        // The default window.
+        const WINDOW: f64 = 900.0;
+        const SPACING: f64 = 17.0;
+        for view in monirust::views::VIEWS {
+            let total = |lang| -> f64 {
+                let cols = view.columns.iter().map(|&column| Col::for_column(column));
+                cols.map(|col| col.width_in(lang) + SPACING).sum()
+            };
+            let limit = total(Lang::En).max(WINDOW);
+            assert!(total(Lang::Es) <= limit, "{}", view.key);
+        }
+    }
 
     #[test]
     fn columns_round_trip_through_identifiers() {
-        let columns = [
-            Col::Name,
-            Col::Cpu,
-            Col::CpuTime,
-            Col::Threads,
-            Col::Memory,
-            Col::CompressedMemory,
-            Col::BytesWritten,
-            Col::BytesRead,
-            Col::WriteRate,
-            Col::ReadRate,
-            Col::SentBytes,
-            Col::ReceivedBytes,
-            Col::SentRate,
-            Col::ReceivedRate,
-            Col::Power,
-            Col::PreventingSleep,
-            Col::Count,
-            Col::Pid,
-        ];
-        for col in columns {
+        for col in COLUMNS {
             assert_eq!(Col::from_id(col.id()), Some(col));
             assert_eq!(Col::for_column(col.sort_column()), col);
         }
-        let mut ids: Vec<_> = columns.iter().map(|col| col.id()).collect();
+        let mut ids: Vec<_> = COLUMNS.iter().map(|col| col.id()).collect();
         ids.sort_unstable();
         ids.dedup();
-        assert_eq!(ids.len(), columns.len());
+        assert_eq!(ids.len(), COLUMNS.len());
     }
 }
