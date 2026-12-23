@@ -323,10 +323,28 @@ impl GraphView {
 
     /// Shows the panel of a point, and does nothing if it is the one shown.
     fn pick(&self, pick: Pick) {
-        self.ivars().picked.set(Some(pick));
+        if self.ivars().picked.replace(Some(pick)).is_none() {
+            self.close_others();
+        }
         if self.picked_age() != self.ivars().shown.get() {
             self.refresh_panel();
             self.request_display();
+        }
+    }
+
+    /// Leaves this as the only graph of its bar with a point picked: their
+    /// panels would lie over each other.
+    fn close_others(&self) {
+        // SAFETY: the superview is alive, as this view is in it.
+        let Some(bar) = (unsafe { self.superview() }) else {
+            return;
+        };
+        for view in &bar.subviews() {
+            if let Some(graph) = view.downcast_ref::<GraphView>()
+                && !std::ptr::eq(graph, self)
+            {
+                graph.close();
+            }
         }
     }
 

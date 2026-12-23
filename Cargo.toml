@@ -26,3 +26,7 @@ harness = false
 [[test]]
 name = "graph"
 harness = false
+
+[[test]]
+name = "window"
+harness = false

@@ -1014,16 +1014,7 @@ define_class!(
             let mtm = self.mtm();
             prefs::migrate_legacy_columns();
             let index = prefs::selected_view();
-            let view = &views::VIEWS[index];
-            let sort = prefs::load_sort(view);
-            {
-                let mut state = self.ivars().state.borrow_mut();
-                state.view_index = index;
-                state.sort = sort;
-                state.reset_summary();
-            }
-            let ui = window::build(self, view, sort, mtm);
-            let _ = self.ivars().ui.set(ui);
+            self.build_window(index, true);
             // Show the window before the first refresh, so any source that
             // exists only while the window is visible sees it as visible.
             let ui = self.ui();
@@ -1492,6 +1483,22 @@ impl Controller {
         unsafe { msg_send![super(this), init] }
     }
 
+    /// Builds the window on the view at `index`, without showing it.
+    /// `remember_frame` is for [`window::build`]; the tests leave nothing
+    /// behind.
+    pub fn build_window(&self, index: usize, remember_frame: bool) {
+        let view = &views::VIEWS[index];
+        let sort = prefs::load_sort(view);
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.view_index = index;
+            state.sort = sort;
+            state.reset_summary();
+        }
+        let ui = window::build(self, view, sort, remember_frame, self.mtm());
+        let _ = self.ivars().ui.set(ui);
+    }
+
     pub fn ui(&self) -> &Ui {
         self.ivars().ui.get().expect("window is built at launch")
     }
@@ -1659,7 +1666,7 @@ impl Controller {
     }
 
     /// Samples from the regular timer and appends one point to each graph.
-    fn refresh_from_timer(&self) {
+    pub fn refresh_from_timer(&self) {
         self.refresh_sample(true, false);
     }
 

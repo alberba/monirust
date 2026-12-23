@@ -174,6 +174,28 @@ fn main() {
     bench.graph.show_history();
     assert!(bench.panel().is_none(), "or at the next sample");
 
+    // Two graphs side by side, as in All: one panel, of the last one picked.
+    let frame = NSRect::new(NSPoint::new(280.0, 12.0), NSSize::new(100.0, 60.0));
+    let other = GraphView::new(frame, GraphKind::Memory, mtm);
+    bench.content.addSubview(&other);
+    bench.window.makeFirstResponder(Some(&other));
+    bench.graph.mouseMoved(&bench.pointer(98.1));
+    // Neither has shown the first sample of the other yet.
+    let one = Slots {
+        asleep: 0,
+        awake: 1,
+    };
+    other.record(one, Reading::new(&[1.0], 0), || Moment::Hidden);
+    other.show_history();
+    let panels = || bench.content.subviews().len() - 2;
+    assert_eq!(panels(), 1, "the pointer closes the one of the keyboard");
+    other.mouseMoved(&bench.pointer(98.1 - 120.0));
+    assert_eq!(panels(), 1, "and one pointer the other");
+    other.mouseExited(&bench.pointer(200.0));
+    assert_eq!(panels(), 0);
+    other.removeFromSuperview();
+    bench.window.makeFirstResponder(None);
+
     // The keyboard: the newest first, then back and forth, and no further.
     assert!(bench.window.makeFirstResponder(Some(&bench.graph)));
     assert!(bench.graph.has_focus());

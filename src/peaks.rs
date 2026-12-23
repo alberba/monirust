@@ -106,7 +106,8 @@ fn sum(a: Option<f32>, b: Option<f32>) -> Option<f32> {
 /// Where a point of a graph comes from.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub enum Moment {
-    /// No reading was taken for it: the graph fills it in.
+    /// No reading was taken for it with the window visible: the graph fills
+    /// it in.
     #[default]
     Between,
     /// A reading was taken, without a figure.
@@ -115,6 +116,8 @@ pub enum Moment {
     /// Read with the window out of sight, when only the machine's counters
     /// are.
     Hidden,
+    /// Filled in up to one of those, or read out of sight without a figure.
+    HiddenBetween,
     Seen(Top),
 }
 
@@ -132,7 +135,7 @@ impl Description {
             Moment::Between => texts::POINT_BETWEEN,
             Moment::Unmeasured => texts::POINT_UNMEASURED,
             Moment::Asleep => texts::POINT_ASLEEP,
-            Moment::Hidden => texts::POINT_HIDDEN,
+            Moment::Hidden | Moment::HiddenBetween => texts::POINT_HIDDEN,
             Moment::Seen(top) if !top.disclosed => texts::POINT_UNDISCLOSED,
             Moment::Seen(top) if top.names[0].is_none() => texts::POINT_IDLE,
             Moment::Seen(_) => match kind {
@@ -143,7 +146,9 @@ impl Description {
         };
         let value = match moment {
             Moment::Hidden | Moment::Seen(_) => value(kind, reading, decimal),
-            Moment::Between | Moment::Unmeasured | Moment::Asleep => MISSING.to_owned(),
+            Moment::Between | Moment::HiddenBetween | Moment::Unmeasured | Moment::Asleep => {
+                MISSING.to_owned()
+            }
         };
         let apps = match moment {
             Moment::Seen(top) => top
@@ -339,6 +344,7 @@ mod tests {
         let text = |moment| Description::new(GraphKind::Cpu, reading, &moment, '.');
         for (moment, note) in [
             (Moment::Between, texts::POINT_BETWEEN),
+            (Moment::HiddenBetween, texts::POINT_HIDDEN),
             (Moment::Unmeasured, texts::POINT_UNMEASURED),
             (Moment::Asleep, texts::POINT_ASLEEP),
         ] {

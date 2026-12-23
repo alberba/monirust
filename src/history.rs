@@ -330,7 +330,8 @@ impl History {
     /// gaps, which the graph bridges from the previous value. Sleep shown as
     /// [`Asleep::Zero`] is the zero baseline, like any time with no history,
     /// and the reading then holds since the wake: bridging from zero would
-    /// invent a ramp. `moment` goes with the reading alone.
+    /// invent a ramp. `moment` goes with the reading alone, but what leads to
+    /// one taken out of sight was out of sight too.
     pub fn record(&mut self, slots: Slots, reading: Reading, asleep: Asleep, moment: Moment) {
         // More than the buffer holds would only push itself out.
         let capacity = self.capacity();
@@ -339,17 +340,23 @@ impl History {
             Asleep::Zero if slots.asleep > 0 => (Reading::default(), reading),
             _ => (gap, gap),
         };
+        let hidden = moment == Moment::Hidden;
+        let filled = if hidden {
+            Moment::HiddenBetween
+        } else {
+            Moment::Between
+        };
         for _ in 0..slots.asleep.min(capacity) {
             self.push_from(sleep, Moment::Asleep);
         }
         for _ in 1..slots.awake.min(capacity) {
-            self.push_from(earlier, Moment::Between);
+            self.push_from(earlier, filled.clone());
         }
         if slots.awake > 0 {
-            let moment = if reading.gap {
-                Moment::Unmeasured
-            } else {
-                moment
+            let moment = match reading.gap {
+                true if hidden => Moment::HiddenBetween,
+                true => Moment::Unmeasured,
+                false => moment,
             };
             self.push_from(reading, moment);
         }
@@ -761,10 +768,27 @@ mod tests {
                 &Moment::Hidden,
                 &Moment::Asleep,
                 &Moment::Asleep,
-                &Moment::Between,
+                &Moment::HiddenBetween,
                 &Moment::Hidden,
                 &Moment::Unmeasured,
                 &seen,
+            ]
+        );
+        history.record(
+            slots(0, 1),
+            Reading::no_value(0),
+            Asleep::Zero,
+            Moment::Hidden,
+        );
+        history.record(slots(0, 3), sample(4.0), Asleep::Zero, seen.clone());
+        let moments: Vec<_> = (4..8).filter_map(|i| history.moment(i)).collect();
+        assert_eq!(
+            moments,
+            [
+                &Moment::HiddenBetween,
+                &Moment::Between,
+                &Moment::Between,
+                &seen
             ]
         );
     }

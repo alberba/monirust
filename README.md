@@ -195,7 +195,7 @@ left and right arrows move along it, Escape closes the panel, and VoiceOver
 reads the same. The search and the hide options do not change those apps: the
 graph is of the whole Mac. Memory pressure lists the largest apps, which are
 not necessarily its cause. Only what macOS discloses is counted. A point
-recorded with the window out of sight has a value and no apps, and one that was
+from while the window was out of sight has no apps and says why, and one that was
 asleep, not measured or filled in between two readings says so. The apps come
 from the list each refresh reads anyway, and are kept in memory only, for as
 long as the graph shows them.

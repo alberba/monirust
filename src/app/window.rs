@@ -142,7 +142,15 @@ fn center_toolbar_item(toolbar: &NSToolbar, identifier: &NSString) {
     }
 }
 
-pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMarker) -> Ui {
+/// Builds the window. Only one that will `remember_frame` reads and writes its
+/// size and position in the defaults.
+pub fn build(
+    controller: &Controller,
+    view: &View,
+    sort: Sort,
+    remember_frame: bool,
+    mtm: MainThreadMarker,
+) -> Ui {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 560.0));
     // SAFETY: released-when-closed is turned off right below.
     let window = unsafe {
@@ -163,7 +171,9 @@ pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMa
     window.setSubtitle(&ns(texts::SUBTITLE));
     window.setContentMinSize(NSSize::new(MIN_WIDTH, 300.0));
     window.center();
-    window.setFrameAutosaveName(ns_string!("MainWindow"));
+    if remember_frame {
+        window.setFrameAutosaveName(ns_string!("MainWindow"));
+    }
     window.setDelegate(Some(ProtocolObject::from_ref(controller)));
 
     let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("Main"));
