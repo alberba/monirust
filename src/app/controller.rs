@@ -85,6 +85,7 @@ struct Shown {
     sent_rate: Option<Rate>,
     received_rate: Option<Rate>,
     power: Option<Power>,
+    preventing_sleep: Option<bool>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -228,6 +229,7 @@ impl State {
                         sent_rate: figures.readable_network_sent_rate().map(Rate::new),
                         received_rate: figures.readable_network_received_rate().map(Rate::new),
                         power: figures.readable_power().map(Power::new),
+                        preventing_sleep: figures.preventing_sleep,
                         count: figures.members,
                         abandoned: false,
                         abandoned_age: None,
@@ -252,6 +254,7 @@ impl State {
                     sent_rate: process.network_sent_rate.map(Rate::new),
                     received_rate: process.network_received_rate.map(Rate::new),
                     power: process.power.map(Power::new),
+                    preventing_sleep: process.preventing_sleep,
                     count: 0,
                     abandoned: process.abandoned,
                     abandoned_age: process.abandoned.then(|| {
@@ -381,6 +384,13 @@ impl State {
             },
             Col::Power => match shown.power {
                 Some(power) => power.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::PreventingSleep => match shown.preventing_sleep {
+                Some(prevents) => out.push_str(if prevents { "Yes" } else { "No" }),
                 None => {
                     out.push_str(MISSING);
                     return true;
