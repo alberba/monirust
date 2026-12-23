@@ -786,7 +786,9 @@ could be private; the menu says which name it will search for.
   project it took from it, unless its own folder is in the repository.
 - **Containers are OrbStack's only.** Docker Desktop and other engines are not
   read, nor are OrbStack's Linux machines, which count in the rest. Search finds
-  a container only while OrbStack's row is open.
+  a container only while OrbStack's row is open. If a search leaves that row out,
+  nothing is read, and a container that starts meanwhile is not found until the
+  search changes.
 - **Up to 256 containers.** With more running, none is shown and OrbStack's row
   looks as it does without this.
 - **A restart is told by the age of a container**, which the engine gives in

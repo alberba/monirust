@@ -250,11 +250,13 @@ impl Tracker {
     }
 
     /// Whether another reading completes what is shown: the first one of a
-    /// container has no % CPU.
+    /// container has no % CPU, and one of the list alone has no figures.
     pub fn is_incomplete(&self) -> bool {
-        self.containers
-            .values()
-            .any(|container| container.cpu.is_none() && container.before.is_some())
+        let mut containers = self.containers.values();
+        containers
+            .clone()
+            .all(|container| container.memory.is_none())
+            || containers.any(|container| container.cpu.is_none() && container.before.is_some())
     }
 
     fn name_containers(&mut self) {

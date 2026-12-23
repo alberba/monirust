@@ -157,6 +157,15 @@ impl State {
         self.containers.pause();
     }
 
+    /// Filters by `text`. Unless OrbStack's row is open, what was read of its
+    /// containers is old and not to be found.
+    fn search(&mut self, text: &str, containers_open: bool) {
+        if !containers_open {
+            self.containers.close();
+        }
+        self.filter = Filter::new(text);
+    }
+
     pub(super) fn new() -> Self {
         let decimal = NSLocale::currentLocale()
             .decimalSeparator()
@@ -824,8 +833,8 @@ define_class!(
                 return;
             };
             let text = field.stringValue().to_string();
-            containers::forget_if_closed(self);
-            self.ivars().state.borrow_mut().filter = Filter::new(&text);
+            let open = self.has_containers_open();
+            self.ivars().state.borrow_mut().search(&text, open);
             autoreleasepool(|_| {
                 self.sync_rows();
                 self.expand_search_matches();
@@ -2514,6 +2523,25 @@ mod tests {
     use monirust::containers::{Reading, Usage};
 
     use super::{State, process_tooltip, shown_age};
+
+    #[test]
+    fn a_search_finds_containers_only_while_their_row_is_open() {
+        let mut state = State::new();
+        state.containers.update(Some(vec![Reading {
+            id: format!("{:064x}", 1),
+            name: "db".to_owned(),
+            image: "img".to_owned(),
+            compose: None,
+            service: None,
+            paused: false,
+            started: None,
+            usage: None,
+        }]));
+        state.search("db", true);
+        assert!(state.containers.any_matches(&state.filter));
+        state.search("db", false);
+        assert!(!state.containers.any_matches(&state.filter));
+    }
 
     #[test]
     fn nothing_is_measured_over_the_time_a_window_is_hidden() {

@@ -7,7 +7,7 @@
 //! with its id and start when the sheet opens, and [`Socket::stop`] checks
 //! both again.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::panic::catch_unwind;
 use std::time::Instant;
 
@@ -15,11 +15,11 @@ use block2::RcBlock;
 use monirust::containers::{Container, Outcome, Reading, Socket, Target, Tracker};
 use monirust::sys;
 use monirust::texts;
-use objc2::rc::autoreleasepool;
+use objc2::rc::{Retained, autoreleasepool};
 use objc2::{MainThreadOnly, Message};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
-    NSMenuItem, NSModalResponse,
+    NSMenuItem, NSModalResponse, NSWindow,
 };
 use objc2_foundation::{MainThreadMarker, NSOperationQueue, NSString};
 
@@ -37,9 +37,55 @@ type Answer = Option<Vec<Reading>>;
 #[derive(Default)]
 pub struct Runtime {
     reading: Turn,
-    stopping: Turn,
-    /// Whether the user chose to quit without waiting for the stop.
-    quit_anyway: Cell<bool>,
+    stops: Stops,
+    /// The sheet that asks whether to quit during a stop, while it is open.
+    question: RefCell<Option<Retained<NSWindow>>>,
+    /// The result of a stop that ended with that sheet open.
+    result: RefCell<Option<Report>>,
+}
+
+/// Which stop is under way: one at a time, each with a number of its own.
+#[derive(Default)]
+struct Stops {
+    last: Cell<u64>,
+    running: Cell<Option<u64>>,
+    /// The stop the user chose not to wait for. It says nothing of others.
+    abandoned: Cell<Option<u64>>,
+}
+
+impl Stops {
+    /// Starts one, unless another is under way.
+    fn begin(&self) -> bool {
+        if self.running.get().is_some() {
+            return false;
+        }
+        self.last.set(self.last.get() + 1);
+        self.running.set(Some(self.last.get()));
+        true
+    }
+
+    fn end(&self) {
+        self.running.set(None);
+    }
+
+    /// Lets monirust quit during `stop`.
+    fn abandon(&self, stop: u64) {
+        self.abandoned.set(Some(stop));
+    }
+
+    /// The stop to wait for before quitting, if any.
+    fn to_wait_for(&self) -> Option<u64> {
+        self.running
+            .get()
+            .filter(|&stop| self.abandoned.get() != Some(stop))
+    }
+}
+
+/// What became of the containers of a stop.
+struct Report {
+    project: Option<String>,
+    names: Vec<String>,
+    outcomes: Vec<Outcome>,
 }
 
 /// What to do with an answer that arrives.
@@ -71,10 +117,6 @@ impl Turn {
         !self.0.replace(true)
     }
 
-    fn is_taken(&self) -> bool {
-        self.0.get()
-    }
-
     fn give_back(&self) {
         self.0.set(false);
     }
@@ -98,7 +140,7 @@ pub fn on_show(sampling: bool, visible: bool, open: bool) -> bool {
 
 /// Whether containers are being stopped.
 pub fn is_stopping(controller: &Controller) -> bool {
-    controller.containers().stopping.is_taken()
+    controller.containers().stops.running.get().is_some()
 }
 
 /// Called after the table has been updated with a sample of the window.
@@ -111,9 +153,8 @@ pub fn refresh(controller: &Controller) {
     }
 }
 
-/// Drops what was read if OrbStack's row is closed, so that a search does not
-/// find old containers.
-pub fn forget_if_closed(controller: &Controller) {
+/// Drops what was read if OrbStack's row is closed, as it only gets older.
+fn forget_if_closed(controller: &Controller) {
     if !controller.has_containers_open() {
         controller.update_containers(Tracker::close);
     }
@@ -267,13 +308,15 @@ fn can_stop(controller: &Controller) -> bool {
     may_stop(
         controller.target_row(),
         controller.ui().window.attachedSheet().is_some(),
-        is_stopping(controller),
+        &controller.containers().stops,
     )
 }
 
 /// Only containers, and one stop at a time: its result is a sheet of its own.
-fn may_stop(row: Option<Row>, sheet: bool, stopping: bool) -> bool {
-    matches!(row, Some(Row::Container(_) | Row::Stack(_))) && !sheet && !stopping
+fn may_stop(row: Option<Row>, sheet: bool, stops: &Stops) -> bool {
+    matches!(row, Some(Row::Container(_) | Row::Stack(_)))
+        && !sheet
+        && stops.running.get().is_none()
 }
 
 /// Asks for confirmation for the current row in a sheet, then stops its
@@ -320,8 +363,7 @@ fn stop(
     let Some(socket) = socket() else {
         return;
     };
-    let turn = &controller.containers().stopping;
-    if !turn.take() {
+    if !controller.containers().stops.begin() {
         return;
     }
     let count = targets.len();
@@ -332,27 +374,56 @@ fn stop(
         },
         {
             let (project, names) = (project.clone(), names.clone());
-            move |controller, outcomes: Vec<Outcome>| {
-                controller.containers().stopping.give_back();
-                report(controller, project.as_deref(), &names, &outcomes);
+            move |controller, outcomes| {
+                let (project, names) = (project.clone(), names.clone());
+                ended(
+                    controller,
+                    Report {
+                        project,
+                        names,
+                        outcomes,
+                    },
+                );
             }
         },
     );
     if !started {
-        turn.give_back();
         let outcomes = vec![Outcome::Unchecked; count];
-        report(controller, project.as_deref(), &names, &outcomes);
+        ended(
+            controller,
+            Report {
+                project,
+                names,
+                outcomes,
+            },
+        );
+    }
+}
+
+/// Called once a stop has ended. If the user is being asked whether to quit
+/// during it, there is nothing left to ask: the question closes, and then the
+/// result is shown.
+fn ended(controller: &Controller, result: Report) {
+    let runtime = controller.containers();
+    runtime.stops.end();
+    let question = runtime.question.borrow().clone();
+    if let Some(question) = question {
+        *runtime.result.borrow_mut() = Some(result);
+        controller.ui().window.endSheet(&question);
+    } else {
+        report(controller, &result);
     }
 }
 
 /// Whether monirust can quit now. While containers are being stopped it asks
-/// first, in a sheet: the wait ends by itself, with the result.
+/// first, in a sheet that closes by itself when the stop ends.
 pub fn may_quit(controller: &Controller) -> bool {
-    if !waits_to_quit(
-        is_stopping(controller),
-        controller.containers().quit_anyway.get(),
-    ) {
+    let runtime = controller.containers();
+    let Some(stop) = runtime.stops.to_wait_for() else {
         return true;
+    };
+    if runtime.question.borrow().is_some() {
+        return false;
     }
     let alert = NSAlert::new(controller.mtm());
     alert.setAlertStyle(NSAlertStyle::Warning);
@@ -362,29 +433,32 @@ pub fn may_quit(controller: &Controller) -> bool {
     alert.addButtonWithTitle(&ns(texts::QUIT_NOW));
     let this = controller.retain();
     let handler = RcBlock::new(move |response: NSModalResponse| {
+        let runtime = this.containers();
+        runtime.question.take();
+        // There if the stop ended before this sheet closed.
+        let result = runtime.result.take();
         if response == NSAlertSecondButtonReturn {
-            this.containers().quit_anyway.set(true);
+            runtime.stops.abandon(stop);
             NSApplication::sharedApplication(this.mtm()).terminate(None);
+        } else if let Some(result) = result {
+            report(&this, &result);
         }
     });
+    *runtime.question.borrow_mut() = Some(alert.window());
     let window = &controller.ui().window;
     window.makeKeyAndOrderFront(None);
     alert.beginSheetModalForWindow_completionHandler(window, Some(&handler));
     false
 }
 
-fn waits_to_quit(stopping: bool, anyway: bool) -> bool {
-    stopping && !anyway
-}
-
 /// Says what became of each container.
-fn report(controller: &Controller, project: Option<&str>, names: &[String], outcomes: &[Outcome]) {
+fn report(controller: &Controller, result: &Report) {
     controller.refresh_soon();
-    let (title, lines) = describe(names, outcomes);
+    let (title, lines) = describe(&result.names, &result.outcomes);
     let alert = NSAlert::new(controller.mtm());
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.setMessageText(&NSString::from_str(&title));
-    if let Some(project) = project {
+    if let Some(project) = &result.project {
         alert.setInformativeText(&NSString::from_str(&texts::of_project(project)));
     }
     alert.setAccessoryView(Some(&line_list(controller, &lines, 420.0)));
@@ -489,22 +563,39 @@ mod tests {
 
     #[test]
     fn one_stop_at_a_time_and_only_of_containers() {
+        let stops = Stops::default();
         let row = Some(Row::Container(1));
-        assert!(may_stop(row, false, false));
-        assert!(may_stop(Some(Row::Stack(1)), false, false));
-        assert!(!may_stop(row, false, true), "another one is under way");
-        assert!(!may_stop(row, true, false), "a sheet is open");
+        assert!(may_stop(row, false, &stops));
+        assert!(may_stop(Some(Row::Stack(1)), false, &stops));
+        assert!(!may_stop(row, true, &stops), "a sheet is open");
         for row in [Row::Machine(1), Row::Group(1), Row::Process(1)] {
-            assert!(!may_stop(Some(row), false, false), "{row:?}");
+            assert!(!may_stop(Some(row), false, &stops), "{row:?}");
         }
-        assert!(!may_stop(None, false, false));
+        assert!(!may_stop(None, false, &stops));
+
+        assert!(stops.begin());
+        assert!(!may_stop(row, false, &stops), "another one is under way");
+        assert!(!stops.begin());
+        stops.end();
+        assert!(may_stop(row, false, &stops) && stops.begin());
     }
 
     #[test]
-    fn quitting_waits_for_a_stop_unless_told_otherwise() {
-        assert!(waits_to_quit(true, false));
-        assert!(!waits_to_quit(true, true));
-        assert!(!waits_to_quit(false, false));
+    fn leave_to_quit_during_a_stop_does_not_cover_the_next() {
+        let stops = Stops::default();
+        assert_eq!(stops.to_wait_for(), None);
+        stops.begin();
+        let first = stops.to_wait_for().expect("the first one");
+        stops.abandon(first);
+        assert_eq!(stops.to_wait_for(), None);
+        stops.end();
+        assert_eq!(stops.to_wait_for(), None);
+
+        stops.begin();
+        let second = stops.to_wait_for().expect("asked again");
+        // An answer about the first that comes late.
+        stops.abandon(first);
+        assert_eq!(stops.to_wait_for(), Some(second));
     }
 
     #[test]

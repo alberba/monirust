@@ -505,10 +505,15 @@ fn live_value(
                 LiveField::ContainerState => MISSING.to_owned(),
             }
         }
-        Target::Container { id } => state.containers.container(*id).map_or_else(
-            || MISSING.to_owned(),
-            |container| container_state(container.reading.paused).to_string(),
-        ),
+        // The last one known says nothing once the engine stops answering.
+        Target::Container { id } => state
+            .containers
+            .container(*id)
+            .filter(|_| state.containers.is_live())
+            .map_or_else(
+                || MISSING.to_owned(),
+                |container| container_state(container.reading.paused).to_string(),
+            ),
         Target::Stack { .. } => MISSING.to_owned(),
         Target::Group { .. } | Target::Project { .. } => {
             summed_value(state, target, field, decimal)
@@ -1498,7 +1503,39 @@ fn system_font(size: f64, weight: NSFontWeight) -> Retained<NSFont> {
 
 #[cfg(test)]
 mod tests {
+    use monirust::containers::{Entry, Reading};
+
     use super::*;
+
+    #[test]
+    fn the_state_of_a_container_is_not_claimed_once_unknown() {
+        let mut state = crate::app::controller::State::new();
+        let reading = Reading {
+            id: format!("{:064x}", 1),
+            name: "db".to_owned(),
+            image: "img".to_owned(),
+            compose: None,
+            service: None,
+            paused: false,
+            started: None,
+            usage: None,
+        };
+        state.containers.update(Some(vec![reading]));
+        let entries = state
+            .containers
+            .entries(Default::default(), &Default::default());
+        let [Entry::Container(id)] = entries[..] else {
+            panic!("{entries:?}");
+        };
+        let shown = |state: &crate::app::controller::State| {
+            let target = Target::Container { id };
+            live_value(state, &target, LiveField::ContainerState, '.')
+        };
+        assert_eq!(shown(&state), texts::RUNNING.en);
+        // The engine stops answering, and the sheet is still open.
+        state.containers.update(None);
+        assert_eq!(shown(&state), MISSING);
+    }
 
     #[test]
     fn the_manual_is_asked_for_only_without_an_explanation_of_ours() {

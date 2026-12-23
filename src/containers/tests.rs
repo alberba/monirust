@@ -437,6 +437,28 @@ fn nothing_old_is_shown_or_found_after_closing() {
     assert_eq!((only(&tracker).id, only(&tracker).cpu), (id, None));
 }
 
+/// As on going from the Disk view to Memory.
+#[test]
+fn a_list_without_figures_is_incomplete() {
+    let mut tracker = Tracker::new(None);
+    let bare = Reading {
+        usage: None,
+        ..reading(1, 0, 0, 0)
+    };
+    tracker.update(Some(vec![bare.clone()]));
+    assert!(tracker.is_incomplete());
+    tracker.update(Some(vec![reading(1, 0, 0, 100)]));
+    tracker.update(Some(vec![reading(1, 2_000, 100, 100)]));
+    assert!(!tracker.is_incomplete());
+    // One the engine does not measure is not waited for.
+    let bare = Reading {
+        id: format!("{:064x}", 2),
+        ..bare
+    };
+    tracker.update(Some(vec![reading(1, 4_000, 200, 100), bare]));
+    assert!(!tracker.is_incomplete());
+}
+
 #[test]
 fn a_kept_answer_is_shown_once_and_not_after_a_pause() {
     let mut tracker = Tracker::new(None);
