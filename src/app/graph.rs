@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 
 use monirust::history::{
-    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, capacity_for_width, scale_label, scale_max,
+    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, Slots, capacity_for_width, scale_label,
+    scale_max,
 };
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -69,26 +70,25 @@ impl GraphView {
         view
     }
 
-    /// Adds one sample and asks for one redraw, unless the graph is hidden.
-    pub fn push(&self, reading: Reading) {
+    /// Adds the sample of `slots` to the history and touches nothing on
+    /// screen, unless the graph is hidden for lack of width.
+    pub fn record(&self, slots: Slots, reading: Reading) {
         if self.isHidden() {
             return;
         }
         let capacity = capacity_for_width(self.bounds().size.width);
-        {
-            let mut history = self.ivars().history.borrow_mut();
-            if history.capacity() != capacity {
-                history.set_capacity(capacity);
-            }
-            history.push(reading);
+        let mut history = self.ivars().history.borrow_mut();
+        if history.capacity() != capacity {
+            history.set_capacity(capacity);
         }
-        self.update_peak_label();
-        self.request_display();
+        history.record(slots, reading);
     }
 
-    /// Empties the history; the graph starts blank until the next sample.
-    pub fn clear(&self) {
-        self.ivars().history.borrow_mut().clear();
+    /// Shows what was recorded, with one redraw.
+    pub fn show_history(&self) {
+        if self.isHidden() {
+            return;
+        }
         self.update_peak_label();
         self.request_display();
     }

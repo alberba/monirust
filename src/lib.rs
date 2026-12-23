@@ -5,6 +5,7 @@
 //! build on it.
 
 pub mod abandoned;
+pub mod background;
 pub mod bundle;
 pub mod candidates;
 pub mod diff;

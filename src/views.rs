@@ -462,9 +462,15 @@ impl View {
             .panels
             .iter()
             .fold(columns, |needs, &panel| needs.union(panel.needs()));
+        panels.union(self.graph_needs())
+    }
+
+    /// Figures the history graphs alone show: all that is read while the
+    /// window cannot be seen.
+    pub fn graph_needs(&self) -> Needs {
         self.graphs
             .iter()
-            .fold(panels, |needs, &graph| needs.union(graph.needs()))
+            .fold(Needs::NONE, |needs, &graph| needs.union(graph.needs()))
     }
 }
 

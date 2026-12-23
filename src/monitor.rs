@@ -1439,15 +1439,10 @@ impl Monitor {
                         // Since boot on the first sample, since the previous
                         // one after.
                         let before = self.cpu_ticks.unwrap_or_default();
-                        let user = ticks.user.wrapping_sub(before.user)
-                            + ticks.nice.wrapping_sub(before.nice);
-                        let system = ticks.system.wrapping_sub(before.system);
-                        let idle = ticks.idle.wrapping_sub(before.idle);
-                        if user + system + idle > 0 {
-                            let total = (user + system + idle) as f32;
-                            self.summary.cpu_user = user as f32 / total * 100.0;
-                            self.summary.cpu_system = system as f32 / total * 100.0;
-                            self.summary.cpu_idle = idle as f32 / total * 100.0;
+                        if let Some((user, system, idle)) = cpu_shares(before, ticks) {
+                            self.summary.cpu_user = user;
+                            self.summary.cpu_system = system;
+                            self.summary.cpu_idle = idle;
                             self.summary.fresh.system_cpu = true;
                         }
                         self.cpu_ticks = Some(ticks);
@@ -2137,8 +2132,21 @@ fn rate(spent_ns: u64, elapsed_ns: u64) -> f32 {
     (spent_ns as f64 / elapsed_ns as f64 * 100.0) as f32
 }
 
+/// User, system and idle shares of all CPU time between two readings, in
+/// percent; `None` when no tick has passed.
+pub(crate) fn cpu_shares(before: CpuTicks, now: CpuTicks) -> Option<(f32, f32, f32)> {
+    // Each counter may wrap; their sum must not.
+    let spent = |now: u32, before: u32| u64::from(now.wrapping_sub(before));
+    let user = spent(now.user, before.user) + spent(now.nice, before.nice);
+    let system = spent(now.system, before.system);
+    let idle = spent(now.idle, before.idle);
+    let total = user + system + idle;
+    let share = |ticks: u64| ticks as f32 / total as f32 * 100.0;
+    (total > 0).then(|| (share(user), share(system), share(idle)))
+}
+
 /// Bytes transferred over wall time elapsed, in bytes per second.
-fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> f32 {
+pub(crate) fn bytes_per_second(bytes: u64, elapsed_ns: u64) -> f32 {
     if elapsed_ns == 0 {
         return 0.0;
     }

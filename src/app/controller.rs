@@ -16,11 +16,13 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 use libc::pid_t;
+use monirust::background::Sampler;
 use monirust::diff::{Differ, Op};
 use monirust::expansion::Expansion;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
-use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort};
+use monirust::history::Timeline;
+use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort, Summary};
 use monirust::sys::{self, Identity};
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
@@ -56,6 +58,12 @@ use super::window::{self, Ui};
 
 /// Seconds between samples while the window is visible.
 const INTERVAL: f64 = 2.0;
+/// Seconds between samples of the graphs' counters while the window cannot
+/// be seen.
+const HIDDEN_INTERVAL: f64 = 10.0;
+/// How late macOS may fire them, to batch the wake-ups with others. The
+/// graphs count real elapsed time, so a late sample loses nothing.
+const HIDDEN_TOLERANCE: f64 = 5.0;
 /// Time between the baseline sample on becoming visible and the next one.
 const RESUME_DELAY: f64 = 0.2;
 /// `NSUserDefaults` keys of the two remembered visibility options.
@@ -471,7 +479,13 @@ pub struct Ivars {
     filter_item: OnceCell<Retained<NSToolbarItem>>,
     views: OnceCell<Retained<NSSegmentedControl>>,
     updater: updater::Runtime,
+    /// The only timer: every [`INTERVAL`] while the window can be seen, every
+    /// [`HIDDEN_INTERVAL`] while [`Self::background`] is set.
     timer: RefCell<Option<Retained<NSTimer>>>,
+    /// Samples the graphs' counters; set only while the window cannot be seen.
+    background: RefCell<Option<Sampler>>,
+    /// Time the history graphs have recorded so far.
+    timeline: Cell<Timeline>,
     pending_abandoned: RefCell<Option<quit::PendingAbandoned>>,
     abandoned_item: RefCell<Option<Retained<NSToolbarItem>>>,
     abandoned_button: RefCell<Option<Retained<NSButton>>>,
@@ -501,9 +515,14 @@ define_class!(
         fn tick(&self, _sender: Option<&AnyObject>) {
             // The regular timer: this is the only refresh that adds a point
             // to the history graphs.
-            if self.ivars().timer.borrow().is_some() {
+            if self.sampling() {
                 self.refresh_from_timer();
             }
+        }
+
+        #[unsafe(method(hiddenTick:))]
+        fn hidden_tick(&self, _sender: Option<&AnyObject>) {
+            self.record_hidden();
         }
 
         #[unsafe(method(refreshDelayed:))]
@@ -511,7 +530,7 @@ define_class!(
             // Out-of-cadence refresh (after resume, a view switch or quitting
             // a process): updates figures without adding graph history, and
             // does nothing if the window was hidden in the meantime.
-            if self.ivars().timer.borrow().is_some() {
+            if self.sampling() {
                 self.refresh();
             }
         }
@@ -1150,6 +1169,8 @@ impl Controller {
             views: OnceCell::new(),
             updater: updater::Runtime::new(),
             timer: RefCell::new(None),
+            background: RefCell::new(None),
+            timeline: Cell::new(Timeline::default()),
             pending_abandoned: RefCell::new(None),
             abandoned_item: RefCell::new(None),
             abandoned_button: RefCell::new(None),
@@ -1278,6 +1299,10 @@ impl Controller {
     /// instead of what is left of it. It only samples and refreshes the UI;
     /// it does not append history.
     pub(super) fn refresh_for_display_change(&self) {
+        if !self.sampling() {
+            // Becoming visible refreshes everything.
+            return;
+        }
         let keep_rates = self
             .state()
             .monitor
@@ -1432,22 +1457,30 @@ impl Controller {
     }
 
     fn start_timer(&self) {
+        // Lets macOS batch our wake-ups with others to save energy.
+        self.schedule(INTERVAL, INTERVAL / 10.0, sel!(tick:));
+    }
+
+    /// Whether the window is being sampled in full, as opposed to only its
+    /// graphs' counters while it cannot be seen.
+    fn sampling(&self) -> bool {
+        self.ivars().timer.borrow().is_some() && self.ivars().background.borrow().is_none()
+    }
+
+    /// Starts the timer, unless one is already running.
+    fn schedule(&self, interval: f64, tolerance: f64, action: Sel) {
         let mut timer = self.ivars().timer.borrow_mut();
         if timer.is_some() {
             return;
         }
-        // SAFETY: `tick:` takes the timer as its only argument.
+        // SAFETY: `tick:` and `hiddenTick:` take the timer as their only
+        // argument.
         let new = unsafe {
             NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
-                INTERVAL,
-                self,
-                sel!(tick:),
-                None,
-                true,
+                interval, self, action, None, true,
             )
         };
-        // Lets macOS batch our wake-ups with others to save energy.
-        new.setTolerance(INTERVAL / 10.0);
+        new.setTolerance(tolerance);
         // SAFETY: the common modes keep refreshing during scrolls and menus.
         unsafe { NSRunLoop::mainRunLoop().addTimer_forMode(&new, NSRunLoopCommonModes) };
         *timer = Some(new);
@@ -1532,17 +1565,61 @@ impl Controller {
         item.setToolTip(Some(&NSString::from_str(tip)));
     }
 
+    /// Stops sampling the window and leaves only its graphs' counters being
+    /// read, on a slow timer. Hiding, minimising and covering can each report
+    /// the same pause; only the first one counts.
     fn pause_sampling(&self) {
+        if self.ivars().background.borrow().is_some() || self.ivars().ui.get().is_none() {
+            return;
+        }
         self.stop_timer();
         self.ivars().state.borrow_mut().monitor.stop_network();
+        self.start_hidden_sampling();
+    }
+
+    /// Reads the current view's graph counters from now on.
+    fn start_hidden_sampling(&self) {
+        let needs = self.state().view().graph_needs();
+        *self.ivars().background.borrow_mut() = Some(Sampler::new(needs));
+        self.schedule(HIDDEN_INTERVAL, HIDDEN_TOLERANCE, sel!(hiddenTick:));
+    }
+
+    /// Records one hidden sample in the graphs' histories, without drawing.
+    fn record_hidden(&self) {
+        let started = std::time::Instant::now();
+        let Some(summary) = self
+            .ivars()
+            .background
+            .borrow_mut()
+            .as_mut()
+            .map(Sampler::sample)
+        else {
+            return;
+        };
+        self.record_history(&summary);
+        if std::env::var_os("MONIRUST_DEBUG").is_some() {
+            eprintln!("hidden sample in {:?}", started.elapsed());
+        }
+    }
+
+    /// Adds `summary` to every graph of the view, over the time since the
+    /// last recorded sample. A graph whose source is stale records a gap, so
+    /// the graphs stay column-aligned.
+    fn record_history(&self, summary: &Summary) {
+        let mut timeline = self.ivars().timeline.get();
+        let slots = timeline.advance(sys::clock());
+        self.ivars().timeline.set(timeline);
+        for (kind, graph) in &self.ui().summary.borrow().graphs {
+            graph.record(slots, kind.reading(summary));
+        }
     }
 
     /// Starts sampling again after the window becomes visible (from being
-    /// occluded, hidden or minimised). History starts empty whenever the
-    /// window becomes visible again. Memory is current at once; CPU figures
+    /// occluded, hidden or minimised). The graphs keep what they recorded
+    /// meanwhile, brought up to now by one last hidden sample. Memory is current at once; CPU figures
     /// need two samples a short time apart, so the first is only a baseline.
     fn resume_sampling(&self) {
-        if self.ivars().timer.borrow().is_some() {
+        if self.sampling() {
             return;
         }
         let Some(ui) = self.ivars().ui.get() else {
@@ -1552,7 +1629,10 @@ impl Controller {
             return;
         }
         self.update_filter_item();
-        window::clear_graph_history(&ui.summary.borrow());
+        self.record_hidden();
+        *self.ivars().background.borrow_mut() = None;
+        self.stop_timer();
+        window::show_graph_history(&ui.summary.borrow());
         self.ivars().state.borrow_mut().monitor.resume();
         self.refresh();
         let pending = self.ivars().state.borrow_mut().pending_outline.take();
@@ -1793,13 +1873,10 @@ impl Controller {
             state.summary_text[index].clone_from(text);
             state.summary_labels[index].clone_from(labels);
         }
-        // One point per timer sample for each graph of the current view.
-        // Each graph decides whether its own source is fresh; a stale source
-        // is pushed as a gap so the graphs stay column-aligned.
+        // Only the regular timer adds to the history of the graphs.
         if record_history {
-            for (kind, graph) in &bar.graphs {
-                graph.push(kind.reading(&summary));
-            }
+            self.record_history(&summary);
+            window::show_graph_history(&bar);
         }
     }
 
@@ -1881,9 +1958,8 @@ impl Controller {
         let old_needs = views::VIEWS[current].needs();
         let view = &views::VIEWS[index];
         let new_needs = view.needs();
-        // Same check as `tick:`: sampling runs only while the timer is on, so
-        // a switch while the window is occluded waits until it is shown.
-        let sampling = self.ivars().timer.borrow().is_some();
+        // A switch while the window is occluded waits until it is shown.
+        let sampling = self.sampling();
         self.persist_columns();
         let columns = prefs::load_columns(view);
         let sort = prefs::load_sort(view);
@@ -1905,7 +1981,12 @@ impl Controller {
         self.sync_view_controls();
         self.apply_view_columns(&columns, sort);
         window::replace_summary(self.ui(), view, self.mtm());
+        self.ivars().timeline.set(Timeline::default());
         if !sampling {
+            // The new view's graphs start here, from their own baseline.
+            if self.ivars().background.borrow().is_some() {
+                self.start_hidden_sampling();
+            }
             return;
         }
         self.refresh_for_display_change();
