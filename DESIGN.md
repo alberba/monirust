@@ -7,7 +7,7 @@ How monirust looks and behaves, what it reads from the Mac, and why.
 Read this page, then only the topics of the files you change. A change to what a
 topic says changes the topic in the same pull request.
 
-**Theme:** follows the system appearance, light or dark, and switches live. There is no default of our own and no in-app theme setting.
+The theme follows the system appearance and switches live: there is no setting of our own.
 
 monirust should look like it shipped with macOS. Every colour, font and control comes from AppKit's semantic APIs, so the app inherits the system accent colour, light and dark mode, Increase Contrast and Reduce Transparency without code of its own. The table carries the interface: compact rows, alternating backgrounds, figures in monospaced digits aligned right, the app's own icon at the start of each group. There is no brand colour inside the window; the orange of the app icon stays in the Dock. Nothing moves unless the data does, and rows change in place rather than animating.
 
@@ -15,20 +15,17 @@ The second rule is cost. monirust exists to show what other apps spend, so it mu
 
 ## Do
 
-- Use semantic system colours and system fonts only; let AppKit handle appearance, contrast and selection.
-- Put figures in monospaced digits, aligned right, rounded to what is shown.
+- Round figures to what is shown.
 - Show "—" when macOS does not disclose a figure; never show 0 for unknown.
 - Keep the user's place: selection, expanded groups and scroll position survive refreshes and view switches.
-- Name things as Activity Monitor does (% CPU, CPU Time, Memory, Compressed Memory, Threads, Preventing Sleep, Processes, PID, Quit, Force Quit) so nothing needs learning.
+- Name things as Activity Monitor does so nothing needs learning.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
-- Stop full sampling whenever the window cannot be seen, and read only the counters behind the current view's graphs, on the slow timer.
 - Read only the figures the visible view or an open information sheet shows.
 
 ## Don't
 
 - Add a brand colour, gradient, custom background or custom-drawn control beyond the history graphs.
-- Animate row changes, redraw a graph while the window cannot be seen, or do anything on the hidden timer beyond recording the graphs' counters.
-- Sample figures no view or open information sheet shows, or read counters for one resource while another view is open; keep the private network manager alive outside the visible Network view.
+- Read counters for one resource while another view is open.
 - Bold or colour rows to signal state; the table stays uniform.
 - Show a raw argument outside Get Info, or send the name of a script, project or branch to the web.
 - Offer to quit the whole macOS group or an area of it, or anything that needs root: monirust has no privileged helper.
