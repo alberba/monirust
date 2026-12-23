@@ -124,11 +124,13 @@ fn own_domain() -> Retained<NSString> {
         .unwrap_or_else(|| NSProcessInfo::processInfo().processName())
 }
 
-/// The language the next launch will be in.
-fn next_language(defaults: &NSUserDefaults) -> Lang {
-    stored(defaults, &own_domain())
-        .or_else(|| stored(defaults, ns_string!("NSGlobalDomain")))
-        .map_or(Lang::En, |languages| best_match(&languages))
+/// The language the next launch will be in with `choice`.
+fn next_language(defaults: &NSUserDefaults, choice: Choice) -> Lang {
+    match choice {
+        Choice::Use(lang) => lang,
+        Choice::System => stored(defaults, ns_string!("NSGlobalDomain"))
+            .map_or(Lang::En, |languages| best_match(&languages)),
+    }
 }
 
 /// Checkmark of the Language menu's item `tag`.
@@ -161,7 +163,7 @@ pub fn choose(controller: &Controller, tag: NSInteger) {
     };
     let defaults = NSUserDefaults::standardUserDefaults();
     write(&defaults, &own_domain(), choice);
-    let next = next_language(&defaults);
+    let next = next_language(&defaults, choice);
     if next == lang::current() {
         return;
     }
