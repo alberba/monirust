@@ -1903,7 +1903,7 @@ impl Controller {
         unsafe { self.performSelector_withObject_afterDelay(sel!(refreshDelayed:), None, seconds) };
     }
 
-    fn start_timer(&self) {
+    pub fn start_timer(&self) {
         // Lets macOS batch our wake-ups with others to save energy.
         self.schedule(INTERVAL, INTERVAL / 10.0, sel!(tick:));
     }
@@ -2015,7 +2015,7 @@ impl Controller {
     /// Stops sampling the window and leaves only its graphs' counters being
     /// read, on a slow timer. Hiding, minimising and covering can each report
     /// the same pause; only the first one counts.
-    fn pause_sampling(&self) {
+    pub fn pause_sampling(&self) {
         if self.ivars().background.borrow().is_some() || self.ivars().ui.get().is_none() {
             return;
         }

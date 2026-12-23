@@ -37,16 +37,16 @@ type Answer = Option<Vec<Reading>>;
 #[derive(Default)]
 pub struct Runtime {
     reading: Turn,
-    stops: Stops,
+    pub(super) stops: Stops,
     /// The sheet that asks whether to quit during a stop, while it is open.
-    question: RefCell<Option<Retained<NSWindow>>>,
+    pub(super) question: RefCell<Option<Retained<NSWindow>>>,
     /// The result of a stop that ended with that sheet open.
     result: RefCell<Option<Report>>,
 }
 
 /// Which stop is under way: one at a time, each with a number of its own.
 #[derive(Default)]
-struct Stops {
+pub(super) struct Stops {
     last: Cell<u64>,
     running: Cell<Option<u64>>,
     /// The stop the user chose not to wait for. It says nothing of others.
@@ -55,7 +55,7 @@ struct Stops {
 
 impl Stops {
     /// Starts one, unless another is under way.
-    fn begin(&self) -> bool {
+    pub(super) fn begin(&self) -> bool {
         if self.running.get().is_some() {
             return false;
         }
@@ -64,7 +64,7 @@ impl Stops {
         true
     }
 
-    fn end(&self) {
+    pub(super) fn end(&self) {
         self.running.set(None);
     }
 
@@ -451,6 +451,8 @@ pub fn may_quit(controller: &Controller) -> bool {
     }
     let window = &controller.ui().window;
     window.makeKeyAndOrderFront(None);
+    // Opaque, as the window is, except in the tests, which show neither.
+    alert.window().setAlphaValue(window.alphaValue());
     alert.beginSheetModalForWindow_completionHandler(window, Some(&handler));
     false
 }
