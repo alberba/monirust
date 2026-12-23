@@ -528,8 +528,10 @@ little about what is running:
 | Started with a Chromium `--type=` | the executable and its role | `chrome-headless-shell (GPU)` |
 
 **Arguments are never shown as they are**, because they can hold passwords and
-tokens. Inline code (`-e`, `-c`), an option monirust does not know before the
-script, an address or anything else in doubt leaves the executable's name. Only
+tokens. For each interpreter monirust has a list of the options it knows and how
+they are written. Any other one before the script leaves the executable's name,
+and so do inline code (`-e`, `-c`), an address or anything else in doubt.
+`bunx` shows as `bunx`, without the package it runs. Only
 **Get Info** and `monirust-cli inspect` show a process's arguments, for the one
 you ask about.
 

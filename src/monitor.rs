@@ -131,11 +131,25 @@ pub struct TrackedProcess {
     descriptors_ruled_out: bool,
 }
 
+/// Whether to read the arguments and environment of a process of our user:
+/// it may need attribution (not in an app bundle), may be abandoned (its
+/// parent is launchd) or may run a script that names it (Python lives in a
+/// bundle of its own).
+fn needs_strings(name: &str, path: Option<&str>, ppid: pid_t) -> bool {
+    ppid == 1 || naming::is_interpreter(name) || path.and_then(group::user_facing_bundle).is_none()
+}
+
 impl TrackedProcess {
     /// Name shown for the process: what it runs, or else its executable.
     /// Private script names can appear here, so it never leaves the Mac.
     pub fn display_name(&self) -> &str {
         self.running.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The name to send when searching the web: always the executable's, as a
+    /// script's can be private.
+    pub fn web_search_name(&self) -> &str {
+        &self.name
     }
 
     /// Tooltip and sheet reason when this process is abandoned.
@@ -1033,17 +1047,7 @@ impl Monitor {
         let write_rate = disk
             .filter(|_| !disk_baseline)
             .map(|disk| bytes_per_second(disk.bytes_written, now.saturating_sub(started_ns)));
-        // Only read the argument/environment block for processes that may
-        // need attribution (not already in an app bundle), may be abandoned
-        // (already parented by launchd) or run a script that names them
-        // (Python lives in a bundle of its own), and only for our user.
-        let read_strings = info.uid == self.uid
-            && (info.ppid == 1
-                || naming::is_interpreter(&name)
-                || path
-                    .as_deref()
-                    .and_then(group::user_facing_bundle)
-                    .is_none());
+        let read_strings = info.uid == self.uid && needs_strings(&name, path.as_deref(), info.ppid);
         let strings = read_strings.then(|| sys::process_strings(pid));
         let mut running = None;
         let (args, bundle_id, starter_app, strings_read) = match strings.flatten() {
@@ -4136,6 +4140,26 @@ mod tests {
         assert_eq!(monitor.process(7).unwrap().name, "cargo");
         assert_eq!(monitor.process(7).unwrap().display_name(), "a-server.mjs");
         assert_eq!(monitor.process(6).unwrap().display_name(), "tool");
+    }
+
+    #[test]
+    fn a_web_search_never_sends_the_script() {
+        let mut monitor = fake_monitor();
+        let process = monitor.processes.get_mut(&7).unwrap();
+        process.running = Some("hunter2.mjs".to_owned());
+        assert_eq!(process.display_name(), "hunter2.mjs");
+        assert_eq!(process.web_search_name(), "cargo");
+    }
+
+    #[test]
+    fn arguments_are_read_for_interpreters_inside_bundles() {
+        let python = "/opt/python/Resources/Python.app/Contents/MacOS/Python";
+        assert!(needs_strings("Python", Some(python), 40));
+        let helper = "/Applications/Acme.app/Contents/MacOS/Acme Helper";
+        assert!(!needs_strings("Acme Helper", Some(helper), 40));
+        assert!(needs_strings("Acme Helper", Some(helper), 1));
+        assert!(needs_strings("tool", Some("/opt/bin/tool"), 40));
+        assert!(needs_strings("tool", None, 40));
     }
 
     #[test]
