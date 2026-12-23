@@ -10,6 +10,7 @@ mod menu;
 mod outline;
 mod prefs;
 mod quit;
+mod reopen;
 mod rows;
 mod updater;
 mod web;

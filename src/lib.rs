@@ -20,6 +20,7 @@ pub mod nstat;
 pub mod plist;
 pub mod project;
 pub mod release_notes;
+pub mod reopen;
 pub mod signature;
 pub mod sys;
 pub mod terminate;

@@ -22,6 +22,7 @@ use objc2_foundation::{NSObjectNSDelayedPerforming, NSPoint, NSRect, NSSize, NSS
 
 use super::controller::Controller;
 use super::lang::ns;
+use super::reopen;
 use super::rows::Row;
 
 pub enum Target {
@@ -52,6 +53,23 @@ pub enum Target {
         /// them; they are quit with the app all the same.
         hidden: usize,
     },
+}
+
+impl Target {
+    /// Whether the process is one of those to quit.
+    fn includes(&self, pid: pid_t, identity: Identity) -> bool {
+        match self {
+            Target::Process {
+                pid: own,
+                identity: known,
+                ..
+            } => (*own, *known) == (pid, identity),
+            Target::Project { members, .. } => members
+                .iter()
+                .any(|(member, known, _)| (*member, *known) == (pid, identity)),
+            Target::Group { members, .. } => members.contains(&(pid, identity)),
+        }
+    }
 }
 
 /// Whether the quit command applies to the current row and can open its
@@ -211,6 +229,8 @@ pub fn confirm_row(controller: &Controller, row: Row) {
         } else {
             return;
         };
+        // The latest order wins: this app is to stay closed.
+        reopen::drop_if(&this, |pid, identity| target.includes(pid, identity));
         let denied = perform(&target, force);
         this.refresh_soon();
         if denied > 0 {
@@ -594,6 +614,33 @@ pub fn finish_abandoned(controller: &Controller) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quitting_an_app_covers_its_main_process() {
+        let identity = |unique_id| Identity {
+            unique_id,
+            version: 1,
+        };
+        let app = Target::Group {
+            name: "Acme".to_owned(),
+            kind: Kind::App,
+            members: vec![(42, identity(1)), (43, identity(2))],
+            others: 0,
+            hidden: 0,
+        };
+        assert!(app.includes(42, identity(1)));
+        // Another process with a pid used before, or another app's.
+        assert!(!app.includes(42, identity(9)));
+        assert!(!app.includes(44, identity(3)));
+        let helper = Target::Process {
+            pid: 43,
+            identity: identity(2),
+            name: "helper".to_owned(),
+            held: 0,
+        };
+        assert!(helper.includes(43, identity(2)));
+        assert!(!helper.includes(42, identity(1)));
+    }
 
     #[test]
     fn quitting_a_process_that_holds_others_says_it_goes_alone() {

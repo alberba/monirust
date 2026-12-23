@@ -6,7 +6,7 @@
 
 use libc::pid_t;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 
 use crate::sys::{self, Identity};
 
@@ -26,9 +26,23 @@ pub fn is_regular_app(pid: pid_t, identity: Identity) -> bool {
 /// Whether `pid` is the main process of the app in `bundle`, as macOS sees it.
 pub fn is_main_process(pid: pid_t, bundle: &str) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
-        .and_then(|app| app.bundleURL())
+        .is_some_and(|app| is_from(&app, bundle))
+}
+
+fn is_from(app: &NSRunningApplication, bundle: &str) -> bool {
+    app.bundleURL()
         .and_then(|url| url.path())
         .is_some_and(|path| path.to_string() == bundle)
+}
+
+/// Whether the app in `bundle` is open in a process other than `old`.
+pub fn is_open_again(bundle: &str, old: Identity) -> bool {
+    NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .filter(|app| is_from(app, bundle))
+        .filter_map(|app| sys::identity(app.processIdentifier()))
+        .any(|identity| identity.unique_id != old.unique_id)
 }
 
 /// Sends a regular app the same quit request as its Quit menu item, so it

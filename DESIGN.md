@@ -188,6 +188,16 @@ Both sit in the View menu with a checkmark and in the toolbar's filter control (
 
 SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group or project with at least one such process. The **macOS** group can never be quit as a whole: it contains `loginwindow`, and quitting it would log the user out.
 
+### Quit and Reopen
+
+View › Quit and Reopen…, below Quit Process…, and the same place in the row's context menu; no shortcut and no toolbar button. Like the Quit command it keeps its title and is disabled where it does not apply. Enabled only on an app row whose bundle exists and which has exactly one main process, of the current user, that is a regular app (one with a Dock icon). Any other app could only be stopped with a signal, which would not let it ask about unsaved changes. Never on a process, a project, the **macOS** group, monirust itself, Finder or anything else under `/System/Library/`, an app that launchd runs as one of its own jobs (it may start it again), an app running from an App Translocation path, or an app open several times, as the row does not say which copy is meant.
+
+- **Confirmation:** `NSAlert` sheet, warning style: `Quit “Safari” and open it again?`. Buttons: **Quit and Reopen** (default, Return), **Cancel** (Escape). There is no Force Quit here, nor in anything that follows. The body says that the app can ask about unsaved changes and what happens if it stays open.
+- **Wait:** only the main process is asked to quit, after its identity is checked again. monirust looks four times a second whether that same process is still there, and for at most 30 seconds, counting time asleep: enough to shut down a large app or answer a question, and short enough that the app coming back is no surprise. The window stays usable. Meanwhile Quit and Reopen and Language are disabled.
+- **Opening:** through Launch Services, at the bundle path the app was running from, checked again at that moment. If the app is already open again, nothing is opened.
+- **Not reopened:** a sheet titled `“Safari” was not reopened` says why: it did not quit in time, it could not be asked, it quit too late, its bundle is gone, or macOS could not open it (with its reason). If another sheet is open, this one follows it. In every case the reopen is dropped for good.
+- **Cancelling:** quitting the app with the Quit command during the wait drops the reopen, as the latest order wins; so does quitting monirust, since nothing of it stays running.
+
 ### Search the Web command
 
 View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, even when the row shows the script it runs or a branch, whose names can be private, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group or a project, whose name can be private.
@@ -274,9 +284,9 @@ In every view that shows a process count (All's Counts panel and CPU's Processes
 
 ### Menu bar
 
-monirust (About, Check for Updates…, Check for Updates Automatically, Language (System Default, English, Español), Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory, Disk, Network, Energy with ⌘1 to ⌘6; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
+monirust (About, Check for Updates…, Check for Updates Automatically, Language (System Default, English, Español), Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory, Disk, Network, Energy with ⌘1 to ⌘6; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit and Reopen…; Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
 
-**Language** checks what is in force: System Default, or the language monirust would use for whatever `AppleLanguages` holds in its own defaults, which is also where System Settings writes its per-app choice (`es-ES` checks Español; a language we do not have checks the one shown instead, English). Choosing a language writes that key and System Default removes it. AppKit reads the key only at launch, so a change applies when monirust opens again: if the language would differ from the one on screen, a sheet offers **Reopen Now** (default) and **Later**. Reopening starts the new copy the way an update does, and the old one quits when the new one has started; the view, its sort and its columns are saved first. Outside an app bundle the sheet only says when the change applies. The submenu is disabled while a sheet is attached or abandoned processes are being quit.
+**Language** checks what is in force: System Default, or the language monirust would use for whatever `AppleLanguages` holds in its own defaults, which is also where System Settings writes its per-app choice (`es-ES` checks Español; a language we do not have checks the one shown instead, English). Choosing a language writes that key and System Default removes it. AppKit reads the key only at launch, so a change applies when monirust opens again: if the language would differ from the one on screen, a sheet offers **Reopen Now** (default) and **Later**. Reopening starts the new copy the way an update does, and the old one quits when the new one has started; the view, its sort and its columns are saved first. Outside an app bundle the sheet only says when the change applies. The submenu is disabled while a sheet is attached, abandoned processes are being quit or an app is quitting to be opened again.
 
 ## Do and don't
 
@@ -348,7 +358,7 @@ The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives
 
 | English | Spanish | | English | Spanish |
 | --- | --- | --- | --- | --- |
-| Memory / Disk / Network / Energy | Memoria / Disco / Red / Energía | | Quit / Force Quit | Salir / Forzar salida |
+| Memory / Disk / Network / Energy | Memoria / Disco / Red / Energía | | Quit / Force Quit / Reopen | Salir / Forzar salida / Volver a abrir |
 | Threads | Subprocesos | | CPU Time | Tiempo de CPU |
 | Compressed Memory | Memoria comprimida | | Preventing Sleep | Impedir entrada en reposo |
 | Get Info | Obtener información | | Show in Finder | Mostrar en el Finder |
@@ -406,6 +416,7 @@ Where each part of this reference lives in the code:
 | Remembered view, sort and column widths | `src/app/prefs.rs` |
 | Information sheet | `src/app/info.rs` |
 | Confirmation sheets and quitting | `src/app/quit.rs` |
+| Quit and Reopen | Rules in `src/reopen.rs`, sheets and wait in `src/app/reopen.rs` |
 | Search the Web | `src/app/web.rs` |
 | What's New sheet and launch record | `src/app/whats_new.rs` |
 | Release notes parsing and launch rule | `src/release_notes.rs`, `release-notes/README.md` |

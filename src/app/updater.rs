@@ -1090,9 +1090,30 @@ pub fn open_new_copy(
     bundle: &Path,
     done: impl Fn(&Controller, Option<String>) + 'static,
 ) {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_argument(bundle)));
     let configuration = NSWorkspaceOpenConfiguration::new();
     configuration.setCreatesNewApplicationInstance(true);
+    open_with(controller, bundle, &configuration, done);
+}
+
+/// Opens the app at `bundle`, that one and no other with its identifier, or
+/// brings it to the front if it is open. Calls `done` as [`open_new_copy`].
+pub fn open_app(
+    controller: &Controller,
+    bundle: &Path,
+    done: impl Fn(&Controller, Option<String>) + 'static,
+) {
+    let configuration = NSWorkspaceOpenConfiguration::new();
+    configuration.setAllowsRunningApplicationSubstitution(false);
+    open_with(controller, bundle, &configuration, done);
+}
+
+fn open_with(
+    controller: &Controller,
+    bundle: &Path,
+    configuration: &NSWorkspaceOpenConfiguration,
+    done: impl Fn(&Controller, Option<String>) + 'static,
+) {
+    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_argument(bundle)));
     let this = controller.retain();
     let done = Rc::new(done);
     let handler = RcBlock::new(
@@ -1109,7 +1130,7 @@ pub fn open_new_copy(
     // SAFETY: the completion handler runs after Launch Services handles the request.
     NSWorkspace::sharedWorkspace().openApplicationAtURL_configuration_completionHandler(
         &url,
-        &configuration,
+        configuration,
         Some(&handler),
     );
 }
