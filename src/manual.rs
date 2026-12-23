@@ -82,6 +82,10 @@ fn page_in(folder: &Path, name: &str) -> Option<(PathBuf, &'static str)> {
 
 /// What `command` writes, up to a limit, or `None` if it takes longer than
 /// `limit`. Everything it started is stopped before this returns.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "only `man`, with a time limit; tests hold the lock"
+)]
 fn run(command: &mut Command, limit: Duration) -> Option<Vec<u8>> {
     let mut child = command
         .stdin(Stdio::null())

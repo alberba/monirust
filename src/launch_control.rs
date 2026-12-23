@@ -93,6 +93,10 @@ fn load_state(uid: u32) -> LaunchctlState {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "what launchd has loaded can only be asked for this way"
+)]
 pub fn launchctl_output(args: &[&str]) -> Option<String> {
     let output = Command::new("/bin/launchctl").args(args).output().ok()?;
     if !output.status.success() {
@@ -275,6 +279,10 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the documented way to change a launch item"
+)]
 fn run_command(spec: &CommandSpec) -> Result<(), String> {
     let output = Command::new("/bin/launchctl")
         .args(&spec.argv)

@@ -1878,14 +1878,12 @@ mod tests {
         for length in 1..=8 {
             let link = folder.join("x".repeat(length));
             std::os::unix::fs::symlink("/bin/cat", &link).unwrap();
-            let guard = crate::test_support::spawn_lock();
-            let mut child = std::process::Command::new(&link)
-                .arg0("")
-                .args(["-u", "-"])
-                .stdin(std::process::Stdio::piped())
-                .spawn()
-                .unwrap();
-            drop(guard);
+            let mut child = crate::test_support::spawn(
+                std::process::Command::new(&link)
+                    .arg0("")
+                    .args(["-u", "-"])
+                    .stdin(std::process::Stdio::piped()),
+            );
             let pid = child.id() as pid_t;
             let strings = process_strings(pid);
             let all = arguments(pid);
@@ -1901,6 +1899,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "takes the lock")]
     fn a_real_process_without_arguments_has_none() {
         let _guard = crate::test_support::spawn_lock();
         let mut pid: pid_t = 0;
@@ -2178,14 +2177,9 @@ mod tests {
         // `caffeinate -i` takes an idle sleep assertion and `-d` a display
         // one; both end with the process, at the latest after five seconds.
         for flag in ["-i", "-d"] {
-            let mut child = {
-                // Keep parallel orphan tests from inheriting a pipe end.
-                let _guard = crate::test_support::spawn_lock();
-                std::process::Command::new("/usr/bin/caffeinate")
-                    .args([flag, "-t", "5"])
-                    .spawn()
-                    .expect("spawn caffeinate")
-            };
+            let mut child = crate::test_support::spawn(
+                std::process::Command::new("/usr/bin/caffeinate").args([flag, "-t", "5"]),
+            );
             let pid = child.id() as pid_t;
             let mut pids = HashSet::new();
             let mut listed = |expected: bool| {
@@ -2204,14 +2198,8 @@ mod tests {
 
     #[test]
     fn signal_checks_identity_first() {
-        let mut child = {
-            // Keep parallel orphan tests from inheriting a pipe end.
-            let _guard = crate::test_support::spawn_lock();
-            std::process::Command::new("/bin/sleep")
-                .arg("600")
-                .spawn()
-                .expect("spawn sleep")
-        };
+        let mut child =
+            crate::test_support::spawn(std::process::Command::new("/bin/sleep").arg("600"));
         let pid = child.id() as pid_t;
         let identity = identity(pid).expect("child identity");
         let stale = Identity {
