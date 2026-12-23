@@ -191,7 +191,8 @@ impl TrackedProcess {
     /// Whether it is a shell with no script of its own: it holds nothing, or
     /// the shell of a terminal tab would hide the tool started from it.
     fn is_bare_shell(&self) -> bool {
-        self.running.is_none() && naming::is_shell(&self.name)
+        // By the name shown: xonsh is itself a script that Python runs.
+        naming::is_shell(self.display_name())
     }
 
     /// Tooltip and sheet reason when this process is abandoned.
@@ -5185,6 +5186,13 @@ mod tests {
         let folded = vec![(6, vec![7, 12, 13]), (5, vec![])];
         assert_eq!(rows_of(&monitor, "", none), folded);
         assert!(monitor.holds_others(6, none) && !monitor.holds_others(5, none));
+        // So does any other shell, also one that is itself a script.
+        for (name, running) in [("nu", None), ("python3.12", Some("xonsh"))] {
+            let shell = monitor.processes.get_mut(&5).unwrap();
+            (shell.name, shell.running) = (name.to_owned(), running.map(str::to_owned));
+            monitor.assign_projects();
+            assert_eq!(rows_of(&monitor, "", none), folded, "{name}");
+        }
         // A shell that runs a script is a tool like any other.
         monitor.processes.get_mut(&5).unwrap().running = Some("dev.sh".to_owned());
         monitor.assign_projects();

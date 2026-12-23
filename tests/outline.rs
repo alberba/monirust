@@ -416,6 +416,7 @@ fn walk(source: &Source, scroll: &NSScrollView, seed: u32, steps: usize) {
             wanted,
             "{context}: {selected:?} was selected, {model:?}"
         );
+        check_loaded(source, &context);
         let scrolled = scrolled.min(bottom());
         assert_eq!(clip.bounds().origin.y, scrolled, "{context}: scroll");
 
@@ -457,50 +458,202 @@ fn rows_of(view: &NSOutlineView) -> Vec<Row> {
         .collect()
 }
 
+/// An empty table in a window that never appears.
+fn new_table(
+    mtm: MainThreadMarker,
+) -> (Retained<Source>, Retained<NSScrollView>, Retained<NSWindow>) {
+    let source = Source::alloc(mtm).set_ivars(Ivars {
+        model: RefCell::default(),
+        tree: RefCell::default(),
+        outline: OnceCell::new(),
+    });
+    // SAFETY: NSObject's `init` has this signature.
+    let source: Retained<Source> = unsafe { msg_send![super(source), init] };
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 130.0));
+    // SAFETY: it is not released when closed, as it is never closed.
+    let window = unsafe {
+        NSWindow::initWithContentRect_styleMask_backing_defer(
+            NSWindow::alloc(mtm),
+            frame,
+            NSWindowStyleMask::Borderless,
+            NSBackingStoreType::Buffered,
+            true,
+        )
+    };
+    // SAFETY: `window` keeps it alive.
+    unsafe { window.setReleasedWhenClosed(false) };
+    let view = NSOutlineView::initWithFrame(NSOutlineView::alloc(mtm), frame);
+    let column = NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("name"));
+    view.addTableColumn(&column);
+    view.setHeaderView(None);
+    view.setRowHeight(ROW_HEIGHT);
+    view.setIntercellSpacing(NSSize::new(0.0, 0.0));
+    // SAFETY: the column belongs to this outline, and `source`
+    // outlives its use.
+    unsafe {
+        view.setOutlineTableColumn(Some(&column));
+        view.setDataSource(Some(ProtocolObject::from_ref(&*source)));
+        view.setDelegate(Some(ProtocolObject::from_ref(&*source)));
+    }
+    let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
+    scroll.setDocumentView(Some(&view));
+    window.setContentView(Some(&scroll));
+    source.ivars().outline.set(view).unwrap();
+    (source, scroll, window)
+}
+
+/// Selects `row`, applies `change` as a refresh would and checks what is in
+/// sight, open and selected.
+fn refresh(source: &Source, row: Row, change: impl Fn(&mut Model), wanted: &[Row], selected: Row) {
+    let view = source.outline();
+    let index = rows_of(view)
+        .iter()
+        .position(|&shown| shown == row)
+        .unwrap();
+    let index = objc2_foundation::NSIndexSet::indexSetWithIndex(index);
+    view.selectRowIndexes_byExtendingSelection(&index, false);
+    change(&mut source.ivars().model.borrow_mut());
+    outline::sync(source);
+    assert_eq!(rows_of(view), wanted);
+    assert_eq!(outline::selected_row(view), Some(selected));
+    check_loaded(source, "a move");
+}
+
+fn set_open(source: &Source, row: Row, open: bool) {
+    let view = source.outline();
+    let index = rows_of(view)
+        .iter()
+        .position(|&shown| shown == row)
+        .unwrap();
+    let item = view.itemAtRow(index as NSInteger);
+    // SAFETY: the item is a row of this outline.
+    unsafe {
+        if open {
+            view.expandItem(item.as_deref());
+        } else {
+            view.collapseItem(item.as_deref());
+        }
+    }
+}
+
+/// Nothing is kept of the rows inside one that is gone.
+fn check_loaded(source: &Source, context: &str) {
+    let tree = source.tree().borrow();
+    for row in tree.children.keys() {
+        let mut shown = tree.root.iter().chain(tree.children.values().flatten());
+        assert!(
+            shown.any(|other| other == row),
+            "{context}: {row:?} is gone"
+        );
+    }
+}
+
+fn process(pid: pid_t, project: u64, holder: Option<pid_t>) -> Process {
+    Process {
+        pid,
+        group: 1,
+        project: Some(project),
+        holder,
+    }
+}
+
+/// A selected process that moves into a closed row leaves that one selected,
+/// still closed.
+fn moves_into_closed_rows(mtm: MainThreadMarker) {
+    let (source, _scroll, _window) = new_table(mtm);
+    source.ivars().model.borrow_mut().processes = vec![
+        process(11, 1, None),
+        process(12, 1, Some(11)),
+        process(20, 2, None),
+        process(10, 1, None),
+    ];
+    outline::sync(&*source);
+    let (group, one, two) = (Row::Group(1), Row::Project(1), Row::Project(2));
+    set_open(&source, group, true);
+    set_open(&source, one, true);
+    let holder = Row::Holder(11);
+    let fold = |model: &mut Model| model.processes[3].holder = Some(11);
+    refresh(
+        &source,
+        Row::Process(10),
+        fold,
+        &[group, one, holder, two],
+        holder,
+    );
+    let leave = |model: &mut Model| model.processes[3] = process(10, 1, None);
+    let shown = [group, one, holder, Row::Process(10), two];
+    refresh(&source, holder, leave, &shown, holder);
+    let change = |model: &mut Model| model.processes[3] = process(10, 2, None);
+    refresh(
+        &source,
+        Row::Process(10),
+        change,
+        &[group, one, holder, two],
+        two,
+    );
+}
+
+/// An open and selected holder goes back and forth between two projects, the
+/// other open or closed.
+fn moves_between_projects(mtm: MainThreadMarker, other_open: bool) {
+    let (source, _scroll, _window) = new_table(mtm);
+    let at = |project| {
+        vec![
+            process(10, 1, None),
+            process(20, 2, None),
+            process(30, project, None),
+            process(31, project, Some(30)),
+        ]
+    };
+    source.ivars().model.borrow_mut().processes = at(1);
+    outline::sync(&*source);
+    let (group, one, two) = (Row::Group(1), Row::Project(1), Row::Project(2));
+    let (a, b) = (Row::Process(10), Row::Process(20));
+    let (holder, held) = (Row::Holder(30), Row::Process(31));
+    for row in [group, one, holder] {
+        set_open(&source, row, true);
+    }
+    // Closed again, its rows stay loaded, so they are kept up to date.
+    set_open(&source, two, true);
+    set_open(&source, two, other_open);
+    // Projects are visited in no fixed order.
+    for _ in 0..8 {
+        let there = |model: &mut Model| model.processes = at(2);
+        let back = |model: &mut Model| model.processes = at(1);
+        let there_open: &[Row] = &[group, one, a, two, b, holder, held];
+        let home: &[Row] = &[group, one, a, holder, held, two, b];
+        if other_open {
+            refresh(
+                &source,
+                holder,
+                there,
+                &[group, one, a, two, b, holder, held],
+                holder,
+            );
+            refresh(&source, holder, back, home, holder);
+        } else {
+            refresh(&source, holder, there, &[group, one, a, two], two);
+            // It is still open inside.
+            set_open(&source, two, true);
+            assert_eq!(rows_of(source.outline()), there_open);
+            set_open(&source, two, false);
+            refresh(&source, two, back, &home[..6], two);
+        }
+    }
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().expect("runs on the main thread");
     NSApplication::sharedApplication(mtm)
         .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
+    objc2::rc::autoreleasepool(|_| {
+        moves_into_closed_rows(mtm);
+        moves_between_projects(mtm, true);
+        moves_between_projects(mtm, false);
+    });
     for seed in [0x2545_f491, 0x1234_5678, 0x0bad_cafe, 7] {
         objc2::rc::autoreleasepool(|_| {
-            let source = Source::alloc(mtm).set_ivars(Ivars {
-                model: RefCell::default(),
-                tree: RefCell::default(),
-                outline: OnceCell::new(),
-            });
-            // SAFETY: NSObject's `init` has this signature.
-            let source: Retained<Source> = unsafe { msg_send![super(source), init] };
-            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(300.0, 130.0));
-            // SAFETY: it is not released when closed, as it is never closed.
-            let window = unsafe {
-                NSWindow::initWithContentRect_styleMask_backing_defer(
-                    NSWindow::alloc(mtm),
-                    frame,
-                    NSWindowStyleMask::Borderless,
-                    NSBackingStoreType::Buffered,
-                    true,
-                )
-            };
-            // SAFETY: `window` keeps it alive.
-            unsafe { window.setReleasedWhenClosed(false) };
-            let view = NSOutlineView::initWithFrame(NSOutlineView::alloc(mtm), frame);
-            let column =
-                NSTableColumn::initWithIdentifier(NSTableColumn::alloc(mtm), ns_string!("name"));
-            view.addTableColumn(&column);
-            view.setHeaderView(None);
-            view.setRowHeight(ROW_HEIGHT);
-            view.setIntercellSpacing(NSSize::new(0.0, 0.0));
-            // SAFETY: the column belongs to this outline, and `source`
-            // outlives its use.
-            unsafe {
-                view.setOutlineTableColumn(Some(&column));
-                view.setDataSource(Some(ProtocolObject::from_ref(&*source)));
-                view.setDelegate(Some(ProtocolObject::from_ref(&*source)));
-            }
-            let scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), frame);
-            scroll.setDocumentView(Some(&view));
-            window.setContentView(Some(&scroll));
-            source.ivars().outline.set(view).unwrap();
+            let (source, scroll, _window) = new_table(mtm);
             walk(&source, &scroll, seed, STEPS);
         });
     }

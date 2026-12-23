@@ -316,13 +316,16 @@ fn branch_name(head: &str) -> Option<String> {
 }
 
 /// Whether `c` is a space, a control character or an invisible one, as those
-/// that change the direction of the text.
+/// that change the direction of the text. The last ones count as letters,
+/// marks or symbols but are drawn blank or not at all.
 fn is_unseen(c: char) -> bool {
     c.is_control()
         || c.is_whitespace()
-        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
             | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e0fff}'
+            | '\u{34f}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}' | '\u{180b}'..='\u{180f}'
+            | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{ffa0}')
 }
 
 /// The repository of a `.git` file in `folder` that points to `git_dir`.
@@ -980,6 +983,12 @@ mod tests {
             "ref: refs/heads/a\u{202e}b",
             "ref: refs/heads/a\u{200b}",
             "ref: refs/heads/a b",
+            "ref: refs/heads/\u{3164}",
+            "ref: refs/heads/\u{ffa0}",
+            "ref: refs/heads/\u{2800}",
+            "ref: refs/heads/a\u{34f}",
+            "ref: refs/heads/a\u{fe0f}",
+            "ref: refs/heads/a\u{e0100}",
             "0123456",
             "anything else",
         ] {
