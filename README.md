@@ -74,7 +74,8 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
   Memory; data read and written per second and since boot in Disk;
-  whole-machine network rates and totals in Network. Beside the figures, a
+  whole-machine network rates and totals in Network; processes and apps in
+  Energy. Beside the figures of every view but Energy, a
   history graph scrolls one point per sample: CPU load with system and user
   stacked, memory pressure (the share the system reports as under pressure)
   coloured green, orange or red by the system's pressure level, disk
