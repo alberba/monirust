@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 
 const INDEX: &str = "DESIGN.md";
 const TOPICS: &str = "docs/design";
-/// Longest index and longest topic file, in characters.
-const INDEX_LIMIT: usize = 5_000;
+/// Longest text of the index and longest topic file, in characters. The table
+/// of the index does not count: it grows with every source file.
+const INDEX_LIMIT: usize = 3_000;
 const TOPIC_LIMIT: usize = 8_000;
 
 fn root() -> &'static Path {
@@ -61,11 +62,15 @@ fn design_documents_are_short_and_the_index_is_complete() {
     let links = in_table(&index, "](", ')');
     let mut problems = Vec::new();
 
-    let length = index.chars().count();
+    let length: usize = index
+        .lines()
+        .filter(|line| !line.starts_with('|'))
+        .map(|line| line.chars().count() + 1)
+        .sum();
     if length > INDEX_LIMIT {
         problems.push(format!(
-            "{INDEX} has {length} characters, over {INDEX_LIMIT}: move what is not a rule for \
-             any change to a topic file"
+            "{INDEX} has {length} characters outside its table, over {INDEX_LIMIT}: move what only \
+             some changes need to a topic file; do not drop a rule or a reason"
         ));
     }
     for topic in &topics {
