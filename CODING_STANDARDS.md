@@ -1,7 +1,8 @@
 # Coding standards
 
 What a reviewer checks here beyond the compiler, clippy and the design rules in
-[DESIGN.md](DESIGN.md). Each one comes from a fault that reached a review.
+[DESIGN.md](DESIGN.md) and its topic files. Each one comes from a fault that
+reached a review.
 
 ## Safeguards
 
