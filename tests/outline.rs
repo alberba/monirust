@@ -707,6 +707,38 @@ fn moves_between_projects(mtm: MainThreadMarker, other_open: bool) {
     }
 }
 
+/// A selected row that a search hides, inside one still shown, is no longer
+/// selected: it did not move into that one.
+fn a_search_drops_the_selection(mtm: MainThreadMarker) {
+    for group in [1, CONTAINERS] {
+        let (source, _scroll, _window) = new_table(mtm);
+        let at = |pid| Process {
+            group,
+            ..process(pid, 1, None)
+        };
+        {
+            let mut model = source.ivars().model.borrow_mut();
+            model.processes = vec![at(10), at(11)];
+            model.live = true;
+        }
+        outline::sync(&*source);
+        let project = project_row(&at(10)).unwrap();
+        for row in [Row::Group(group), project] {
+            set_open(&source, row, true);
+        }
+        let view = source.outline();
+        view.selectRowIndexes_byExtendingSelection(
+            &objc2_foundation::NSIndexSet::indexSetWithIndex(2),
+            false,
+        );
+        assert!(outline::selected_row(view).is_some());
+        source.ivars().model.borrow_mut().found = Some(11);
+        outline::sync(&*source);
+        assert_eq!(rows_of(view).len(), 3);
+        assert_eq!(outline::selected_row(view), None, "{project:?}");
+    }
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().expect("runs on the main thread");
     NSApplication::sharedApplication(mtm)
@@ -715,6 +747,7 @@ fn main() {
         moves_into_closed_rows(mtm);
         moves_between_projects(mtm, true);
         moves_between_projects(mtm, false);
+        a_search_drops_the_selection(mtm);
     });
     for seed in [0x2545_f491, 0x1234_5678, 0x0bad_cafe, 7] {
         objc2::rc::autoreleasepool(|_| {

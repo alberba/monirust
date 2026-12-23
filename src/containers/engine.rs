@@ -47,8 +47,10 @@ const START_SLACK: i64 = 2;
 #[derive(Debug, Clone)]
 pub struct Socket {
     home: PathBuf,
-    /// Whose it must be: the current user's.
-    uid: u32,
+    /// Whose the file must be: the current user's.
+    owner: u32,
+    /// Who must be at the other end: the current user too.
+    server: u32,
 }
 
 /// When a container started, as far as the list tells: it gives its age in
@@ -159,6 +161,12 @@ pub enum Outcome {
     Gone,
     /// It has started again since the user was asked, so it was left alone.
     Restarted,
+    /// It is running, but not known since when, so it was left alone: it may
+    /// have started again.
+    UnknownStart,
+    /// The engine could not be asked, so nothing is known of it.
+    Unchecked,
+    /// The engine answered, but would not stop it.
     Refused,
     /// It was asked to stop, and there was no answer in time.
     NoAnswer,
@@ -167,9 +175,11 @@ pub enum Outcome {
 impl Socket {
     /// OrbStack's, in the home folder `home`.
     pub fn new(home: impl Into<PathBuf>) -> Self {
+        let uid = sys::current_uid();
         Socket {
             home: home.into(),
-            uid: sys::current_uid(),
+            owner: uid,
+            server: uid,
         }
     }
 
@@ -186,10 +196,10 @@ impl Socket {
             } else {
                 kind.is_dir()
             };
-            (right && entry.uid() == self.uid).then_some(())?;
+            (right && entry.uid() == self.owner).then_some(())?;
         }
         let stream = UnixStream::connect(&path).ok()?;
-        serves(&stream, self.uid).then_some(stream)
+        serves(&stream, self.server).then_some(stream)
     }
 
     /// The running containers, with their usage if `usage`. `None` when the
@@ -226,7 +236,7 @@ impl Socket {
         let mut outcomes = Vec::with_capacity(targets.len());
         for targets in targets.chunks(STOPS_AT_ONCE) {
             let Some(running) = Client::new(self, read).list() else {
-                outcomes.extend(targets.iter().map(|_| Outcome::Refused));
+                outcomes.extend(targets.iter().map(|_| Outcome::Unchecked));
                 continue;
             };
             let stop_one = |target: &Target| match may_stop(target, &running) {
@@ -243,7 +253,7 @@ impl Socket {
                 outcomes.extend(asked.into_iter().map(|thread| {
                     // Without a thread nothing was asked.
                     let answer = thread.map(|thread| thread.join());
-                    answer.map_or(Outcome::Refused, |answer| {
+                    answer.map_or(Outcome::Unchecked, |answer| {
                         answer.unwrap_or(Outcome::NoAnswer)
                     })
                 }));
@@ -261,18 +271,18 @@ fn serves(stream: &UnixStream, uid: u32) -> bool {
     known == 0 && peer == uid
 }
 
-/// Whether `target` is one of the containers `running` now, and has not
-/// started again.
+/// Whether `target` is one of the containers `running` now, and is known not
+/// to have started again.
 fn may_stop(target: &Target, running: &[Reading]) -> Result<(), Outcome> {
     let now = running
         .iter()
         .find(|reading| reading.id == target.id)
         .ok_or(Outcome::Gone)?;
-    let same = match (target.started, now.started) {
-        (Some(before), Some(now)) => before.agrees(now),
-        (before, now) => before == now,
-    };
-    same.then_some(()).ok_or(Outcome::Restarted)
+    match (target.started, now.started) {
+        (Some(before), Some(now)) if before.agrees(now) => Ok(()),
+        (Some(_), Some(_)) => Err(Outcome::Restarted),
+        _ => Err(Outcome::UnknownStart),
+    }
 }
 
 enum Answer<T> {
@@ -343,7 +353,7 @@ impl<'s> Client<'s> {
             Some((304 | 404, _)) => Outcome::Gone,
             Some(_) => Outcome::Refused,
             None if self.sent => Outcome::NoAnswer,
-            None => Outcome::Refused,
+            None => Outcome::Unchecked,
         }
     }
 

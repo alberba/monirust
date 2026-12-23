@@ -34,14 +34,15 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSApplication, NSApplicationDelegate, NSBezelStyle, NSButton,
-    NSCellImagePosition, NSColor, NSControlStateValueOff, NSControlStateValueOn,
-    NSControlTextEditingDelegate, NSFont, NSFontWeightRegular, NSImage, NSMenu, NSMenuItem,
-    NSMenuItemValidation, NSMenuToolbarItem, NSOutlineView, NSOutlineViewDataSource,
-    NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem, NSSegmentSwitchTracking,
-    NSSegmentedControl, NSTableCellView, NSTableColumn, NSTableRowView, NSToolbar,
-    NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
-    NSToolbarItemValidation, NSView, NSWindowDelegate, NSWindowOcclusionState, NSWorkspace,
+    NSAccessibility, NSApplication, NSApplicationDelegate, NSApplicationTerminateReply,
+    NSBezelStyle, NSButton, NSCellImagePosition, NSColor, NSControlStateValueOff,
+    NSControlStateValueOn, NSControlTextEditingDelegate, NSFont, NSFontWeightRegular, NSImage,
+    NSMenu, NSMenuItem, NSMenuItemValidation, NSMenuToolbarItem, NSOutlineView,
+    NSOutlineViewDataSource, NSOutlineViewDelegate, NSSearchField, NSSearchToolbarItem,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSTableColumn, NSTableRowView,
+    NSToolbar, NSToolbarDelegate, NSToolbarFlexibleSpaceItemIdentifier, NSToolbarItem,
+    NSToolbarItemValidation, NSView, NSWindow, NSWindowDelegate, NSWindowOcclusionState,
+    NSWorkspace,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSInteger, NSLocale, NSNotification, NSNumber,
@@ -150,7 +151,13 @@ pub struct State {
 }
 
 impl State {
-    fn new() -> Self {
+    /// Called when the window stops being sampled in full.
+    fn pause(&mut self) {
+        self.monitor.stop_network();
+        self.containers.pause();
+    }
+
+    pub(super) fn new() -> Self {
         let decimal = NSLocale::currentLocale()
             .decimalSeparator()
             .to_string()
@@ -817,6 +824,7 @@ define_class!(
                 return;
             };
             let text = field.stringValue().to_string();
+            containers::forget_if_closed(self);
             self.ivars().state.borrow_mut().filter = Filter::new(&text);
             autoreleasepool(|_| {
                 self.sync_rows();
@@ -1034,6 +1042,15 @@ define_class!(
             true
         }
 
+        #[unsafe(method(applicationShouldTerminate:))]
+        fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+            if containers::may_quit(self) {
+                NSApplicationTerminateReply::TerminateNow
+            } else {
+                NSApplicationTerminateReply::TerminateCancel
+            }
+        }
+
         #[unsafe(method(applicationWillTerminate:))]
         fn will_terminate(&self, _notification: &NSNotification) {
             self.ivars().state.borrow_mut().monitor.stop_network();
@@ -1053,6 +1070,12 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Controller {
+        // Closing the window quits, and by then there is none to ask in.
+        #[unsafe(method(windowShouldClose:))]
+        fn window_should_close(&self, _sender: &NSWindow) -> bool {
+            containers::may_quit(self)
+        }
+
         #[unsafe(method(windowDidChangeOcclusionState:))]
         fn occlusion_changed(&self, _notification: &NSNotification) {
             if self.window_visible() {
@@ -1486,6 +1509,15 @@ impl Controller {
         containers::on_show(self.sampling(), self.window_visible(), open)
     }
 
+    /// Whether the user has their row open, also while a search hides it.
+    pub(super) fn has_containers_open(&self) -> bool {
+        let machine = self.state().machine;
+        machine.is_some_and(|machine| {
+            let row = Row::Group(machine.group);
+            self.ivars().tree.borrow().is_open(row)
+        })
+    }
+
     /// Whether the current view shows a figure that containers have.
     pub(super) fn shows_container_figures(&self) -> bool {
         let needs = self.state().view().needs();
@@ -1675,6 +1707,7 @@ impl Controller {
                 state.machine = engine::machine(&state.monitor);
             }
             let sampled = started.elapsed();
+            self.update_containers(Tracker::show_kept);
             self.sync_rows();
             self.update_cells();
             self.update_summary(record_history);
@@ -1912,8 +1945,7 @@ impl Controller {
             return;
         }
         self.stop_timer();
-        self.ivars().state.borrow_mut().monitor.stop_network();
-        self.update_containers(Tracker::pause);
+        self.ivars().state.borrow_mut().pause();
         self.start_hidden_sampling();
     }
 
@@ -2479,7 +2511,38 @@ mod tests {
     use monirust::known;
     use monirust::lang::{self, Lang};
 
-    use super::{process_tooltip, shown_age};
+    use monirust::containers::{Reading, Usage};
+
+    use super::{State, process_tooltip, shown_age};
+
+    #[test]
+    fn nothing_is_measured_over_the_time_a_window_is_hidden() {
+        let mut state = State::new();
+        let mut read = |seconds: u64, hide: bool| {
+            if hide {
+                state.pause();
+            }
+            state.containers.update(Some(vec![Reading {
+                id: format!("{:064x}", 1),
+                name: "db".to_owned(),
+                image: "img".to_owned(),
+                compose: None,
+                service: None,
+                paused: false,
+                started: None,
+                usage: Some(Usage {
+                    cpu_ns: seconds * 500_000_000,
+                    memory: 1,
+                    at_ns: seconds * 1_000_000_000,
+                }),
+            }]));
+            state.containers.rest(Some(100.0), None).cpu
+        };
+        assert_eq!(read(1, false), None);
+        assert_eq!(read(3, false), Some(50.0));
+        assert_eq!(read(60, true), None);
+        assert_eq!(read(62, false), Some(50.0));
+    }
 
     #[test]
     fn a_tooltip_explains_a_known_process_above_its_path() {

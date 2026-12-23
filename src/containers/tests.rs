@@ -395,3 +395,120 @@ fn only_orbstacks_own_program_is_its_machine() {
     }
     assert!(!is_helper(None, app));
 }
+
+#[test]
+fn the_machine_is_the_users_oldest_and_in_no_project() {
+    let app = "/Applications/OrbStack.app";
+    let path = format!("{app}{HELPER}");
+    let process = |pid, uid, order, in_project| Candidate {
+        pid,
+        path: Some(&path),
+        uid,
+        order,
+        in_project,
+    };
+    let choose = |all: &[Candidate]| choose(all.iter().copied(), app, 501);
+    let (new, old) = (process(1, 501, 20, false), process(2, 501, 10, false));
+    assert_eq!(choose(&[new, old]), Some(2));
+    assert_eq!(choose(&[process(3, 0, 5, false), new]), Some(1));
+    assert_eq!(choose(&[process(3, 0, 5, false)]), None);
+    // It is still the machine, but its row is somewhere else.
+    assert_eq!(choose(&[process(4, 501, 5, true), new]), None);
+}
+
+#[test]
+fn nothing_old_is_shown_or_found_after_closing() {
+    let mut tracker = Tracker::new(None);
+    let db = |at, cpu| in_project(reading(1, at, cpu, 100), "shop", None, "db");
+    tracker.update(Some(vec![db(0, 0)]));
+    assert!(tracker.is_incomplete());
+    tracker.update(Some(vec![db(2_000, 100)]));
+    assert!(!tracker.is_incomplete());
+    assert!(tracker.any_matches(&Filter::new("db")));
+    let id = only(&tracker).id;
+
+    tracker.close();
+    assert!(!tracker.is_live());
+    assert!(!tracker.any_matches(&Filter::new("db")));
+    assert_eq!((only(&tracker).cpu, only(&tracker).memory), (None, None));
+
+    tracker.update(Some(vec![db(4_000, 200)]));
+    assert!(tracker.any_matches(&Filter::new("db")));
+    assert_eq!((only(&tracker).id, only(&tracker).cpu), (id, None));
+}
+
+#[test]
+fn a_kept_answer_is_shown_once_and_not_after_a_pause() {
+    let mut tracker = Tracker::new(None);
+    tracker.update(Some(vec![reading(1, 0, 0, 100)]));
+    tracker.keep(Some(vec![reading(1, 2_000, 1_000, 200)]));
+    assert_eq!(only(&tracker).memory, Some(100));
+    tracker.show_kept();
+    assert_eq!(only(&tracker).memory, Some(200));
+    assert_eq!(only(&tracker).cpu, Some(50.0));
+
+    tracker.keep(Some(vec![reading(1, 4_000, 2_000, 300)]));
+    tracker.pause();
+    tracker.show_kept();
+    assert_eq!(only(&tracker).memory, None);
+}
+
+#[test]
+fn projects_of_one_name_are_told_apart() {
+    let mut tracker = Tracker::new(None);
+    let web = |number, project, folder| {
+        in_project(reading(number, 0, 0, number), project, Some(folder), "web")
+    };
+    tracker.update(Some(vec![
+        web(1, "app", "/gone/one"),
+        web(2, "app", "/gone/two"),
+        web(3, "api", "/gone/a/src"),
+        web(4, "api", "/gone/b/src"),
+    ]));
+    let rows = [
+        "[api (/gone/b/src)]",
+        "web",
+        "[api (/gone/a/src)]",
+        "web",
+        "[app (two)]",
+        "web",
+        "[app (one)]",
+        "web",
+    ];
+    assert_eq!(names(&tracker, MEMORY, ""), rows);
+
+    let compose = |project: &str, folder: &str| Compose {
+        project: project.to_owned(),
+        folder: Some(folder.to_owned()),
+    };
+    // Neither the project nor the folder is enough on its own.
+    let all = [compose("a", "/x"), compose("a", "/y"), compose("b", "/x")];
+    let twins: Vec<&Compose> = all.iter().collect();
+    assert_eq!(tell_apart(&all[0], &twins).as_deref(), Some("a, /x"));
+    assert_eq!(tell_apart(&all[0], &twins[..1]), None);
+}
+
+#[test]
+fn containers_that_read_the_same_go_by_the_engines_name() {
+    let mut tracker = Tracker::new(None);
+    let named = |number, name: &str| Reading {
+        name: name.to_owned(),
+        ..reading(number, 0, 0, 0)
+    };
+    // As when a service has the name another container goes by.
+    let copies = in_project(named(1, "db"), "shop", None, "x");
+    let other = in_project(named(2, "shop-db-1"), "shop", None, "db");
+    let copy = in_project(named(3, "shop-x-2"), "shop", None, "x");
+    tracker.update(Some(vec![copies, other, copy, named(4, "db")]));
+    let exact = |number: u64| {
+        let id = format!("{number:064x}");
+        let container = tracker.containers.values().find(|c| c.reading.id == id);
+        tracker.exact_name(container.unwrap())
+    };
+    // Copies of a service already go by their own names.
+    assert_eq!(exact(1), "db (000000000000)");
+    assert_eq!(exact(2), "db (shop-db-1)");
+    assert_eq!(exact(3), "shop-x-2");
+    // Outside any project, so it is not taken for those.
+    assert_eq!(exact(4), "db");
+}

@@ -54,6 +54,11 @@ impl Tree {
         self.root.contains(&row) && self.open.contains(&row)
     }
 
+    /// Whether the user has `row` open, also while a search hides it.
+    pub fn is_open(&self, row: Row) -> bool {
+        self.open.contains(&row)
+    }
+
     /// Forgets the rows that no longer stand for anything.
     pub fn prune(&mut self, exists: impl Fn(Row) -> bool) {
         self.open.retain(|&row| exists(row));

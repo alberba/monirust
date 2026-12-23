@@ -54,19 +54,45 @@ pub fn machine(monitor: &Monitor) -> Option<Machine> {
         let bundle = group.key.bundle()?;
         bundle.ends_with(APP).then_some((group, bundle))
     })?;
-    group
-        .members
-        .iter()
-        .filter_map(|&pid| monitor.process(pid))
-        .filter(|process| is_helper(process.path.as_deref(), bundle) && process.uid == uid)
-        // Any other was started later, for something brief.
-        .min_by_key(|process| process.identity.unique_id)
-        // In a project, its row is not one of those directly in the app.
-        .filter(|process| process.project.is_none())
-        .map(|process| Machine {
-            group: group.id,
-            pid: process.pid,
+    let members = group.members.iter().filter_map(|&pid| {
+        let process = monitor.process(pid)?;
+        Some(Candidate {
+            pid,
+            path: process.path.as_deref(),
+            uid: process.uid,
+            order: process.identity.unique_id,
+            in_project: process.project.is_some(),
         })
+    });
+    choose(members, bundle, uid).map(|pid| Machine {
+        group: group.id,
+        pid,
+    })
+}
+
+/// What tells the virtual machine's process from the others of its app.
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    pid: pid_t,
+    path: Option<&'a str>,
+    uid: u32,
+    /// Grows with each process that starts.
+    order: u64,
+    in_project: bool,
+}
+
+fn choose<'a>(
+    candidates: impl Iterator<Item = Candidate<'a>>,
+    bundle: &str,
+    uid: u32,
+) -> Option<pid_t> {
+    candidates
+        .filter(|process| is_helper(process.path, bundle) && process.uid == uid)
+        // Any other was started later, for something brief.
+        .min_by_key(|process| process.order)
+        // In a project, its row is not one of those directly in the app.
+        .filter(|process| !process.in_project)
+        .map(|process| process.pid)
 }
 
 fn is_helper(path: Option<&str>, bundle: &str) -> bool {
@@ -118,6 +144,8 @@ pub struct Tracker {
     last_id: u64,
     /// Whether the last reading worked and found any.
     live: bool,
+    /// An answer to show later.
+    kept: Option<Option<Vec<Reading>>>,
     finder: Finder,
     readings: u64,
 }
@@ -136,14 +164,26 @@ impl Tracker {
         self.live
     }
 
+    /// Leaves what [`Self::update`] takes for [`Self::show_kept`], unless
+    /// there is a pause before.
+    pub fn keep(&mut self, readings: Option<Vec<Reading>>) {
+        self.kept = Some(readings);
+    }
+
+    pub fn show_kept(&mut self) {
+        if let Some(readings) = self.kept.take() {
+            self.update(readings);
+        }
+    }
+
     /// Takes in what the engine says, or `None` if it did not answer well:
     /// then there is nothing to show until it does.
     pub fn update(&mut self, readings: Option<Vec<Reading>>) {
         let Some(readings) = readings else {
-            self.live = false;
-            self.pause();
+            self.close();
             return;
         };
+        self.kept = None;
         self.readings += 1;
         let mut before: HashMap<String, Container> = std::mem::take(&mut self.containers)
             .into_values()
@@ -191,13 +231,30 @@ impl Tracker {
         self.finder.forget_old(self.readings);
     }
 
-    /// Declares that reading stops for a while, so the next % CPU is not
-    /// measured over it.
+    /// Declares that reading stops for a while: what was read gets old, and
+    /// the next % CPU is not to be measured over the pause.
     pub fn pause(&mut self) {
+        self.kept = None;
         for container in self.containers.values_mut() {
             container.cpu = None;
+            container.memory = None;
             container.before = None;
         }
+    }
+
+    /// Declares that nothing is shown any more: no container is found until
+    /// the next reading. They keep their ids for then.
+    pub fn close(&mut self) {
+        self.live = false;
+        self.pause();
+    }
+
+    /// Whether another reading completes what is shown: the first one of a
+    /// container has no % CPU.
+    pub fn is_incomplete(&self) -> bool {
+        self.containers
+            .values()
+            .any(|container| container.cpu.is_none() && container.before.is_some())
     }
 
     fn name_containers(&mut self) {
@@ -263,15 +320,44 @@ impl Tracker {
             .map(|stack| (stack.id, name(stack)))
             .collect();
         for (id, name) in &names {
-            let twins = names.iter().filter(|(_, other)| other == name).count() > 1;
+            let twins: Vec<&Compose> = names
+                .iter()
+                .filter(|(_, other)| other == name)
+                .map(|(id, _)| &self.stacks[id].compose)
+                .collect();
+            let mark = tell_apart(&self.stacks[id].compose, &twins);
             if let Some(stack) = self.stacks.get_mut(id) {
-                stack.name = if twins && *name != stack.compose.project {
-                    // Two of them in the same worktree.
-                    format!("{name} ({})", stack.compose.project)
-                } else {
-                    name.clone()
+                stack.name = match mark {
+                    Some(mark) => format!("{name} ({mark})"),
+                    None => name.clone(),
                 };
             }
+        }
+    }
+
+    /// The name of a container to act on: with the engine's own, which no
+    /// other has, if another one shown would read the same.
+    pub fn exact_name(&self, container: &Container) -> String {
+        let project = |container: &Container| {
+            let stack = container.stack.and_then(|id| self.stacks.get(&id));
+            stack.map(|stack| stack.name.as_str())
+        };
+        let mut others = self
+            .containers
+            .values()
+            .filter(|other| other.id != container.id);
+        let reads_the_same = |other: &Container| {
+            other.name == container.name && project(other) == project(container)
+        };
+        if !others.clone().any(reads_the_same) {
+            return container.name.clone();
+        }
+        let own = &container.reading.name;
+        // Cleaned and cut, two of them can end up alike.
+        if others.any(|other| other.reading.name == *own) {
+            format!("{} ({})", container.name, &container.reading.id[..12])
+        } else {
+            format!("{} ({own})", container.name)
         }
     }
 
@@ -401,6 +487,36 @@ impl Tracker {
         }
         rest.cpu = rest.cpu.filter(|&cpu| cpu >= 0.0);
         rest
+    }
+}
+
+/// What to add to the name of `compose` when `twins`, itself among them, have
+/// the same one: the shortest thing in which they all differ.
+fn tell_apart(compose: &Compose, twins: &[&Compose]) -> Option<String> {
+    type Mark<'a> = &'a dyn Fn(&Compose) -> Option<String>;
+    if twins.len() < 2 {
+        return None;
+    }
+    let project = |compose: &Compose| Some(compose.project.clone());
+    let last = |compose: &Compose| {
+        let last = compose.folder.as_deref()?.trim_end_matches('/');
+        last.rsplit('/').next().map(str::to_owned)
+    };
+    let folder = |compose: &Compose| compose.folder.clone();
+    let differ = |mark: Mark| {
+        let mut marks: Vec<_> = twins.iter().map(|twin| mark(twin)).collect();
+        marks.sort();
+        marks.dedup();
+        marks.len() == twins.len()
+    };
+    let marks = [&project as Mark, &last, &folder];
+    match marks.into_iter().find(|mark| differ(mark)) {
+        Some(mark) => mark(compose),
+        // No two have both the same.
+        None => Some(match &compose.folder {
+            Some(folder) => format!("{}, {folder}", compose.project),
+            None => compose.project.clone(),
+        }),
     }
 }
 

@@ -22,6 +22,7 @@ use objc2_foundation::{
     NSArray, NSBundle, NSInteger, NSLocale, NSProcessInfo, NSString, NSUserDefaults, ns_string,
 };
 
+use super::containers;
 use super::controller::Controller;
 use super::reopen;
 use super::updater;
@@ -148,12 +149,20 @@ pub fn menu_state(tag: NSInteger) -> NSControlStateValue {
 }
 
 /// Whether the language can be changed now: reopening would cut short an open
-/// sheet, a clean-up that is still quitting processes, or the wait
-/// for an app that is to be opened again.
+/// sheet, a clean-up that is still quitting processes, containers
+/// being stopped, or the wait for an app that is to be opened again.
 pub fn can_choose(controller: &Controller) -> bool {
-    controller.ui().window.attachedSheet().is_none()
-        && !controller.is_cleaning_up()
-        && !reopen::is_pending(controller)
+    nothing_under_way([
+        controller.ui().window.attachedSheet().is_some(),
+        controller.is_cleaning_up(),
+        containers::is_stopping(controller),
+        reopen::is_pending(controller),
+    ])
+}
+
+/// Of a sheet, a clean-up, a stop of containers and a reopening.
+fn nothing_under_way(under_way: [bool; 4]) -> bool {
+    under_way == [false; 4]
 }
 
 /// Stores the choice of the Language menu's item `tag` and, if it changes the
@@ -255,6 +264,14 @@ mod tests {
     fn languages(codes: &[&str]) -> Retained<NSArray<NSString>> {
         let codes: Vec<_> = codes.iter().map(|code| NSString::from_str(code)).collect();
         NSArray::from_retained_slice(&codes)
+    }
+
+    #[test]
+    fn the_language_waits_for_whatever_is_under_way() {
+        assert!(nothing_under_way([false; 4]));
+        for one in 0..4 {
+            assert!(!nothing_under_way(std::array::from_fn(|at| at == one)));
+        }
     }
 
     #[test]

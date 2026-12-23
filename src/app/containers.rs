@@ -18,7 +18,8 @@ use monirust::texts;
 use objc2::rc::autoreleasepool;
 use objc2::{MainThreadOnly, Message};
 use objc2_app_kit::{
-    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSMenuItem, NSModalResponse,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSApplication,
+    NSMenuItem, NSModalResponse,
 };
 use objc2_foundation::{MainThreadMarker, NSOperationQueue, NSString};
 
@@ -31,21 +32,47 @@ use super::rows::Row;
 /// when compiling. Such a build never falls back to the real one.
 const TEST_HOME: Option<&str> = option_env!("MONIRUST_TEST_ENGINE_HOME");
 
+type Answer = Option<Vec<Reading>>;
+
 #[derive(Default)]
 pub struct Runtime {
     reading: Turn,
-    /// Whether containers are being stopped.
-    stopping: Cell<bool>,
+    stopping: Turn,
+    /// Whether the user chose to quit without waiting for the stop.
+    quit_anyway: Cell<bool>,
 }
 
-/// Lets one reading in at a time.
+/// What to do with an answer that arrives.
+#[derive(Debug, PartialEq)]
+enum Arrival {
+    /// Nobody is looking at the containers any more.
+    Drop,
+    /// Shown at once: there was nothing before, or not all of it.
+    Show,
+    /// Shown with the next refresh, so the table is drawn once for both.
+    Keep,
+}
+
+fn arrival(on_show: bool, complete: bool) -> Arrival {
+    match (on_show, complete) {
+        (false, _) => Arrival::Drop,
+        (true, false) => Arrival::Show,
+        (true, true) => Arrival::Keep,
+    }
+}
+
+/// Lets one in at a time.
 #[derive(Default)]
 struct Turn(Cell<bool>);
 
 impl Turn {
-    /// Takes the turn, unless a reading has it.
+    /// Takes the turn, unless it is taken.
     fn take(&self) -> bool {
         !self.0.replace(true)
+    }
+
+    fn is_taken(&self) -> bool {
+        self.0.get()
     }
 
     fn give_back(&self) {
@@ -69,13 +96,33 @@ pub fn on_show(sampling: bool, visible: bool, open: bool) -> bool {
     sampling && visible && open
 }
 
-/// Called after each sample of the window.
+/// Whether containers are being stopped.
+pub fn is_stopping(controller: &Controller) -> bool {
+    controller.containers().stopping.is_taken()
+}
+
+/// Called after the table has been updated with a sample of the window.
 pub fn refresh(controller: &Controller) {
     if controller.shows_containers() {
         read(controller);
     } else {
         controller.update_containers(Tracker::pause);
+        forget_if_closed(controller);
     }
+}
+
+/// Drops what was read if OrbStack's row is closed, so that a search does not
+/// find old containers.
+pub fn forget_if_closed(controller: &Controller) {
+    if !controller.has_containers_open() {
+        controller.update_containers(Tracker::close);
+    }
+}
+
+fn is_complete(controller: &Controller) -> bool {
+    let state = controller.state();
+    state.containers.is_live()
+        && !(controller.shows_container_figures() && state.containers.is_incomplete())
 }
 
 /// Called once the outline has opened `row`.
@@ -114,20 +161,23 @@ fn read(controller: &Controller) {
     }
 }
 
-fn arrived(controller: &Controller, usage: bool, readings: Option<Vec<Reading>>) {
-    controller.containers().reading.give_back();
-    if !controller.shows_containers() {
-        controller.update_containers(Tracker::pause);
-        return;
+fn arrived(controller: &Controller, usage: bool, answer: Answer) {
+    let runtime = controller.containers();
+    runtime.reading.give_back();
+    match arrival(controller.shows_containers(), is_complete(controller)) {
+        Arrival::Drop => return,
+        Arrival::Keep => controller.update_containers(|containers| containers.keep(answer)),
+        Arrival::Show => {
+            let was_live = controller.state().containers.is_live();
+            controller.update_containers(|containers| containers.update(answer));
+            let opened = !was_live && controller.state().containers.is_live();
+            autoreleasepool(|_| controller.show_containers(opened));
+        }
     }
     if !usage && controller.shows_container_figures() {
         // The view changed meanwhile.
         read(controller);
     }
-    let was_live = controller.state().containers.is_live();
-    controller.update_containers(|containers| containers.update(readings));
-    let opened = !was_live && controller.state().containers.is_live();
-    autoreleasepool(|_| controller.show_containers(opened));
 }
 
 /// Runs `work` in a thread of its own and hands its answer to `done` on the
@@ -157,32 +207,37 @@ fn in_background<T: Send + Clone + 'static>(
     started.is_ok()
 }
 
-/// What the sheet asks about: the question, and each container by the name
-/// shown.
+/// What the sheet asks about: the question, and each container by a name no
+/// other has in its project.
 struct Asked {
     question: String,
+    /// The project they are in, as its row says.
+    project: Option<String>,
     names: Vec<String>,
     targets: Vec<Target>,
 }
 
-fn asked(controller: &Controller, row: Row) -> Option<Asked> {
-    let state = controller.state();
-    let containers = &state.containers;
-    let (question, members): (String, Vec<&Container>) = match row {
+fn asked(containers: &Tracker, row: Row) -> Option<Asked> {
+    let (stack, members): (_, Vec<&Container>) = match row {
         Row::Container(id) => {
             let container = containers.container(id)?;
-            let question = texts::stop_container_question(&container.name);
-            (question, vec![container])
+            (container.stack, vec![container])
         }
-        Row::Stack(id) => {
-            let members = containers.members(id);
-            let name = &containers.stack(id)?.name;
-            (
-                texts::stop_containers_question(members.len(), name),
-                members,
-            )
-        }
+        Row::Stack(id) => (Some(id), containers.members(id)),
         _ => return None,
+    };
+    let project = match stack {
+        Some(id) => Some(containers.stack(id)?.name.clone()),
+        None => None,
+    };
+    let names: Vec<String> = members
+        .iter()
+        .map(|container| containers.exact_name(container))
+        .collect();
+    let question = match (row, &project) {
+        (Row::Stack(_), Some(project)) => texts::stop_containers_question(members.len(), project),
+        (_, Some(project)) => texts::stop_container_of_question(names.first()?, project),
+        (_, None) => texts::stop_container_question(names.first()?),
     };
     let target = |container: &&Container| Target {
         id: container.reading.id.clone(),
@@ -190,10 +245,8 @@ fn asked(controller: &Controller, row: Row) -> Option<Asked> {
     };
     Some(Asked {
         question,
-        names: members
-            .iter()
-            .map(|container| container.name.clone())
-            .collect(),
+        project,
+        names,
         targets: members.iter().map(target).collect(),
     })
 }
@@ -211,11 +264,16 @@ pub fn validate(controller: &Controller, item: &NSMenuItem) -> bool {
 }
 
 fn can_stop(controller: &Controller) -> bool {
-    matches!(
+    may_stop(
         controller.target_row(),
-        Some(Row::Container(_) | Row::Stack(_))
-    ) && controller.ui().window.attachedSheet().is_none()
-        && !controller.containers().stopping.get()
+        controller.ui().window.attachedSheet().is_some(),
+        is_stopping(controller),
+    )
+}
+
+/// Only containers, and one stop at a time: its result is a sheet of its own.
+fn may_stop(row: Option<Row>, sheet: bool, stopping: bool) -> bool {
+    matches!(row, Some(Row::Container(_) | Row::Stack(_))) && !sheet && !stopping
 }
 
 /// Asks for confirmation for the current row in a sheet, then stops its
@@ -226,9 +284,10 @@ pub fn confirm(controller: &Controller) {
     }
     let asked = controller
         .target_row()
-        .and_then(|row| asked(controller, row));
+        .and_then(|row| asked(&controller.state().containers, row));
     let Some(Asked {
         question,
+        project,
         names,
         targets,
     }) = asked
@@ -246,16 +305,25 @@ pub fn confirm(controller: &Controller) {
     let this = controller.retain();
     let handler = RcBlock::new(move |response: NSModalResponse| {
         if response == NSAlertFirstButtonReturn {
-            stop(&this, names.clone(), targets.clone());
+            stop(&this, project.clone(), names.clone(), targets.clone());
         }
     });
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
 }
 
-fn stop(controller: &Controller, names: Vec<String>, targets: Vec<Target>) {
+fn stop(
+    controller: &Controller,
+    project: Option<String>,
+    names: Vec<String>,
+    targets: Vec<Target>,
+) {
     let Some(socket) = socket() else {
         return;
     };
+    let turn = &controller.containers().stopping;
+    if !turn.take() {
+        return;
+    }
     let count = targets.len();
     let started = in_background(
         move || {
@@ -263,26 +331,62 @@ fn stop(controller: &Controller, names: Vec<String>, targets: Vec<Target>) {
                 .unwrap_or_else(|_| vec![Outcome::NoAnswer; targets.len()])
         },
         {
-            let names = names.clone();
+            let (project, names) = (project.clone(), names.clone());
             move |controller, outcomes: Vec<Outcome>| {
-                controller.containers().stopping.set(false);
-                report(controller, &names, &outcomes);
+                controller.containers().stopping.give_back();
+                report(controller, project.as_deref(), &names, &outcomes);
             }
         },
     );
-    controller.containers().stopping.set(started);
     if !started {
-        report(controller, &names, &vec![Outcome::Refused; count]);
+        turn.give_back();
+        let outcomes = vec![Outcome::Unchecked; count];
+        report(controller, project.as_deref(), &names, &outcomes);
     }
 }
 
+/// Whether monirust can quit now. While containers are being stopped it asks
+/// first, in a sheet: the wait ends by itself, with the result.
+pub fn may_quit(controller: &Controller) -> bool {
+    if !waits_to_quit(
+        is_stopping(controller),
+        controller.containers().quit_anyway.get(),
+    ) {
+        return true;
+    }
+    let alert = NSAlert::new(controller.mtm());
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&ns(texts::STILL_STOPPING));
+    alert.setInformativeText(&ns(texts::QUIT_WHILE_STOPPING));
+    alert.addButtonWithTitle(&ns(texts::WAIT));
+    alert.addButtonWithTitle(&ns(texts::QUIT_NOW));
+    let this = controller.retain();
+    let handler = RcBlock::new(move |response: NSModalResponse| {
+        if response == NSAlertSecondButtonReturn {
+            this.containers().quit_anyway.set(true);
+            NSApplication::sharedApplication(this.mtm()).terminate(None);
+        }
+    });
+    let window = &controller.ui().window;
+    window.makeKeyAndOrderFront(None);
+    alert.beginSheetModalForWindow_completionHandler(window, Some(&handler));
+    false
+}
+
+fn waits_to_quit(stopping: bool, anyway: bool) -> bool {
+    stopping && !anyway
+}
+
 /// Says what became of each container.
-fn report(controller: &Controller, names: &[String], outcomes: &[Outcome]) {
+fn report(controller: &Controller, project: Option<&str>, names: &[String], outcomes: &[Outcome]) {
     controller.refresh_soon();
     let (title, lines) = describe(names, outcomes);
     let alert = NSAlert::new(controller.mtm());
     alert.setAlertStyle(NSAlertStyle::Informational);
     alert.setMessageText(&NSString::from_str(&title));
+    if let Some(project) = project {
+        alert.setInformativeText(&NSString::from_str(&texts::of_project(project)));
+    }
     alert.setAccessoryView(Some(&line_list(controller, &lines, 420.0)));
     alert.addButtonWithTitle(&ns(texts::OK));
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
@@ -300,6 +404,8 @@ fn describe(names: &[String], outcomes: &[Outcome]) -> (String, Vec<String>) {
             Outcome::Stopped => texts::HAS_STOPPED,
             Outcome::Gone => texts::WAS_GONE,
             Outcome::Restarted => texts::HAS_RESTARTED,
+            Outcome::UnknownStart => texts::NOT_KNOWN_SINCE,
+            Outcome::Unchecked => texts::NOT_CHECKED,
             Outcome::Refused => texts::WAS_REFUSED,
             Outcome::NoAnswer => texts::NO_ANSWER_YET,
         };
@@ -310,7 +416,104 @@ fn describe(names: &[String], outcomes: &[Outcome]) -> (String, Vec<String>) {
 
 #[cfg(test)]
 mod tests {
+    use monirust::containers::{Compose, Entry, Usage};
+
     use super::*;
+
+    /// A running container, number `number`, of `project`.
+    fn reading(number: usize, name: &str, project: Option<(&str, &str)>) -> Reading {
+        Reading {
+            id: format!("{number:064x}"),
+            name: format!("{name}-{number}"),
+            image: "img".to_owned(),
+            compose: project.map(|(project, folder)| Compose {
+                project: project.to_owned(),
+                folder: Some(folder.to_owned()),
+            }),
+            service: project.map(|_| name.to_owned()),
+            paused: false,
+            started: None,
+            usage: Some(Usage {
+                cpu_ns: 1,
+                memory: 1,
+                at_ns: 1,
+            }),
+        }
+    }
+
+    fn rows(tracker: &Tracker) -> Vec<Row> {
+        let entries = tracker.entries(Default::default(), &Default::default());
+        let row = |entry| match entry {
+            Entry::Stack(id) => Row::Stack(id),
+            Entry::Container(id) => Row::Container(id),
+        };
+        entries.into_iter().map(row).collect()
+    }
+
+    #[test]
+    fn the_sheet_says_which_container_it_is() {
+        let mut tracker = Tracker::new(None);
+        // Two projects of one name, a copied service and one on its own.
+        tracker.update(Some(vec![
+            reading(1, "db", Some(("shop", "/gone/one"))),
+            reading(2, "db", Some(("shop", "/gone/two"))),
+            reading(3, "db", None),
+        ]));
+        let questions: Vec<String> = rows(&tracker)
+            .into_iter()
+            .flat_map(|row| {
+                let inside = match row {
+                    Row::Stack(id) => tracker.members(id)[0].id,
+                    Row::Container(id) => id,
+                    _ => unreachable!(),
+                };
+                [row, Row::Container(inside)]
+            })
+            .map(|row| asked(&tracker, row).unwrap().question)
+            .collect();
+        assert_eq!(
+            questions[..4],
+            [
+                "Stop the only container of “shop (one)”?",
+                "Stop “db” of “shop (one)”?",
+                "Stop the only container of “shop (two)”?",
+                "Stop “db” of “shop (two)”?",
+            ]
+        );
+        assert_eq!(questions[4], "Stop the container “db-3”?");
+        let asked = asked(&tracker, rows(&tracker)[0]).unwrap();
+        assert_eq!(asked.project.as_deref(), Some("shop (one)"));
+        assert_eq!(asked.names, ["db"]);
+        assert_eq!(asked.targets[0].id, format!("{:064x}", 1));
+    }
+
+    #[test]
+    fn one_stop_at_a_time_and_only_of_containers() {
+        let row = Some(Row::Container(1));
+        assert!(may_stop(row, false, false));
+        assert!(may_stop(Some(Row::Stack(1)), false, false));
+        assert!(!may_stop(row, false, true), "another one is under way");
+        assert!(!may_stop(row, true, false), "a sheet is open");
+        for row in [Row::Machine(1), Row::Group(1), Row::Process(1)] {
+            assert!(!may_stop(Some(row), false, false), "{row:?}");
+        }
+        assert!(!may_stop(None, false, false));
+    }
+
+    #[test]
+    fn quitting_waits_for_a_stop_unless_told_otherwise() {
+        assert!(waits_to_quit(true, false));
+        assert!(!waits_to_quit(true, true));
+        assert!(!waits_to_quit(false, false));
+    }
+
+    #[test]
+    fn an_answer_nobody_looks_at_is_dropped() {
+        assert_eq!(arrival(false, true), Arrival::Drop);
+        assert_eq!(arrival(false, false), Arrival::Drop);
+        assert_eq!(arrival(true, false), Arrival::Show);
+        assert_eq!(arrival(true, true), Arrival::Keep);
+    }
 
     #[test]
     fn the_engine_is_asked_only_for_rows_in_sight() {
@@ -335,7 +538,13 @@ mod tests {
         let (title, lines) = describe(&names, &[Outcome::Stopped, Outcome::Gone]);
         assert_eq!(title, "The 2 containers have stopped");
         assert_eq!(lines, ["db: stopped", "web: was no longer running"]);
-        for left in [Outcome::Restarted, Outcome::Refused, Outcome::NoAnswer] {
+        for left in [
+            Outcome::Restarted,
+            Outcome::UnknownStart,
+            Outcome::Unchecked,
+            Outcome::Refused,
+            Outcome::NoAnswer,
+        ] {
             let (title, lines) = describe(&names, &[Outcome::Stopped, left]);
             assert_eq!(title, "Not every container was stopped");
             assert_eq!(lines[0], "db: stopped");

@@ -10,6 +10,7 @@ use super::*;
 /// An engine of our own on a socket in a temporary home folder.
 struct Fake {
     socket: Socket,
+    _home: Home,
     asked: Arc<Mutex<Vec<String>>>,
     connections: Arc<AtomicUsize>,
     over: Arc<AtomicBool>,
@@ -44,7 +45,8 @@ impl Fake {
             }
         });
         Fake {
-            socket: Socket::new(home),
+            socket: Socket::new(&*home),
+            _home: home,
             asked,
             connections,
             over,
@@ -77,7 +79,6 @@ impl Drop for Fake {
         self.over.store(true, Ordering::Relaxed);
         let _ = UnixStream::connect(self.socket.home.join(SOCKET.join("/")));
         let _ = self.server.take().unwrap().join();
-        let _ = std::fs::remove_dir_all(&self.socket.home);
     }
 }
 
@@ -130,7 +131,24 @@ const STATS: &str = r#"{"cpu_stats":{"cpu_usage":{"total_usage":7000}},
 /// Long enough for any answer that comes, and short for those that do not.
 const SHORT: Duration = Duration::from_millis(150);
 
-fn temporary_home() -> PathBuf {
+/// A home folder that goes when the test ends, also when it fails.
+struct Home(PathBuf);
+
+impl std::ops::Deref for Home {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temporary_home() -> Home {
     static NEXT: AtomicUsize = AtomicUsize::new(0);
     // Short: a socket's path has at most 103 bytes.
     let name = format!(
@@ -141,7 +159,7 @@ fn temporary_home() -> PathBuf {
     let home = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&home);
     std::fs::create_dir_all(&home).unwrap();
-    home
+    Home(home)
 }
 
 fn ok(body: &str) -> Pieces {
@@ -259,6 +277,8 @@ fn a_broken_or_huge_reply_gives_nothing() {
         "SSH-2.0-x\r\n\r\n".to_owned(),
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_owned(),
         "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[".to_owned(),
+        // Something after the list.
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n[]{}".to_owned(),
         "HTTP/1.1 200 OK\r\nContent-Length: -2\r\n\r\n[]".to_owned(),
         "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n[]".to_owned(),
         "HTTP/1.1 500 X\r\nContent-Length: 2\r\n\r\n[]".to_owned(),
@@ -283,6 +303,24 @@ fn a_broken_or_huge_reply_gives_nothing() {
     // The same way, a good one is taken.
     let fake = Fake::new(|_| vec![b"HTTP/1.1 200 OK\r\n\r\n[]".to_vec(), Vec::new()]);
     assert_eq!(fake.socket.read(true), Some(Vec::new()));
+}
+
+/// Small enough to arrive long before the time limit, which would end them too.
+#[test]
+fn a_head_or_a_chunk_size_that_does_not_end_is_refused() {
+    let ok = "HTTP/1.1 200 OK\r\n";
+    for (long, taken) in [(10, true), (3 * MAX_HEAD, false)] {
+        let long = "x".repeat(long);
+        for case in [
+            format!("{ok}X: {long}\r\nContent-Length: 2\r\n\r\n[]"),
+            format!("{ok}Transfer-Encoding: chunked\r\n\r\n2;{long}\r\n[]\r\n0\r\n\r\n"),
+        ] {
+            let fake = Fake::new(move |_| vec![case.clone().into_bytes()]);
+            let started = Instant::now();
+            assert_eq!(fake.socket.read(false).is_some(), taken);
+            assert!(started.elapsed() < READ_LIMIT / 2);
+        }
+    }
 }
 
 #[test]
@@ -311,7 +349,7 @@ fn only_a_socket_of_the_user_is_connected_to() {
 
     // Another user's.
     let other = Socket {
-        uid: fake.socket.uid + 1,
+        owner: fake.socket.owner + 1,
         ..fake.socket.clone()
     };
     assert!(!reads(&other));
@@ -319,7 +357,7 @@ fn only_a_socket_of_the_user_is_connected_to() {
     let link = |to: &Path, from: &Path| std::os::unix::fs::symlink(to, from).unwrap();
     let real = fake.socket.home.join(".orbstack");
     let home = temporary_home();
-    let socket = Socket::new(&home);
+    let socket = Socket::new(&*home);
     // Nothing there.
     assert!(!reads(&socket));
     // Links to it, at each step.
@@ -338,9 +376,15 @@ fn only_a_socket_of_the_user_is_connected_to() {
     std::fs::remove_file(&last).unwrap();
     std::fs::write(&last, "").unwrap();
     assert!(!reads(&socket));
-    std::fs::remove_dir_all(home).unwrap();
-
     assert_eq!(fake.connections(), 1, "it was only told apart afterwards");
+
+    // The user's own file, served by someone else.
+    let other = Socket {
+        server: fake.socket.server + 1,
+        ..fake.socket.clone()
+    };
+    assert!(!reads(&other));
+    assert!(fake.asked().iter().filter(|asked| *asked == LIST).count() == 1);
 }
 
 #[test]
@@ -587,9 +631,29 @@ fn a_container_that_is_not_the_one_asked_about_is_left_alone() {
     let outcomes = fake.socket.stop(&targets);
     assert_eq!(
         outcomes,
-        [Outcome::Restarted, Outcome::Restarted, Outcome::Gone]
+        [Outcome::Restarted, Outcome::UnknownStart, Outcome::Gone]
     );
     assert_eq!(fake.asked(), [LIST]);
+}
+
+/// As if the engine came to say it with other words.
+#[test]
+fn a_container_not_known_since_when_is_left_alone() {
+    let list = entry(1, "").replace("Up 5 minutes", "Running for 5 minutes");
+    let list = super::tests::list(&[list]);
+    let fake = Fake::new(move |request| match request {
+        LIST => ok(&list),
+        _ => status(204, ""),
+    });
+    let targets = targets(&fake, &[1]);
+    assert_eq!(targets[0].started, None);
+    assert_eq!(fake.socket.stop(&targets), [Outcome::UnknownStart]);
+    let known = Target {
+        started: Started::read("Up 5 minutes", 1_000),
+        ..targets[0].clone()
+    };
+    assert_eq!(fake.socket.stop(&[known]), [Outcome::UnknownStart]);
+    assert_eq!(fake.asked(), [LIST, LIST]);
 }
 
 #[test]
@@ -602,7 +666,7 @@ fn nothing_is_stopped_without_checking_first() {
         id: id(1),
         started: None,
     };
-    assert_eq!(fake.socket.stop(&[target]), [Outcome::Refused]);
+    assert_eq!(fake.socket.stop(&[target]), [Outcome::Unchecked]);
     assert_eq!(fake.asked(), [LIST]);
 }
 

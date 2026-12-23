@@ -211,9 +211,11 @@ included: `MTLCompilerService` (the Metal shader compiler), the Safari AutoFill 
 search fields, and `SetStoreUpdateService`.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
-  web view, no GUI toolkit, and no threads of its own but one: while OrbStack's
-  row is open, each reading of its containers waits for the answer in a thread
-  that ends with it, so the window never waits.
+  web view, no GUI toolkit, and no thread that stays. What can be slow waits
+  in a thread that ends with it, so the window never does: a page of the manual
+  for Get Info, what the clean-up sheet reads and does, each reading of OrbStack's
+  containers while its row is open, and stopping them, which takes one more for
+  each container, up to 16 at once.
 - **It nearly sleeps when you are not looking.** Full sampling runs every two
   seconds only while the window can be seen. When it is hidden, minimised or
   covered, a slow timer (every 10 seconds, or up to 15 when macOS batches
@@ -689,25 +691,32 @@ figures show "—", since they are not asked for.
 OrbStack's own total is still the one macOS gives and does not change.
 
 **Stop Container…** and **Stop Containers…** ask first, naming each container.
-monirust checks that each one is still there and has not started again since you
-were asked, asks for the same stop as `docker stop`, and says what became of each.
+The question names the project too, and adds the engine's own name of a container
+when another one shown would read the same. monirust checks that each one is still
+there and has not started again since you were asked, asks for the same stop as
+`docker stop`, and says what became of each. If it cannot tell when one started, it
+leaves it running and says so. Until the stop ends, monirust does not update or
+change its language, and asks before it quits.
 Nothing is deleted: you can start them again from OrbStack or the terminal.
 Containers are not processes, so Quit and Force Quit do not apply to them.
 
 **What monirust asks OrbStack for.** Three things, through its local socket,
 `~/.orbstack/run/docker.sock`: the list of running containers, the usage of each,
 and the stop you confirm. It asks only while OrbStack's row is open and the window
-can be seen, every two seconds, and gives up after three. The environment,
+can be seen, every two seconds, and gives up after three. Each answer is
+shown with the window's next refresh. The environment,
 commands and mounts of a container are never shown or kept. If there is no answer,
 or one that makes no sense, the row looks as it does without this. The socket must
 be yours and not a link to somewhere else.
 
-**What it costs.** With 14 containers and the row open, monirust went from about 1.2 %
-to 3.4 % of one core, and OrbStack from about 13 % to 20 %. Closed, nothing is asked
-and neither pays anything.
+**What it costs.** With 14 containers and the row open, monirust took about half a
+point more of one core, and OrbStack about five more: some 21 % instead of 16 %.
+OrbStack pays about the same whether it is asked every two seconds or every eight.
+Closed, nothing is asked.
 
-<sub>Release build, two 30-second spells each way, taken in turns, on a Mac in use
-with 665 processes. A reading took about 0.1 seconds, outside the main thread.</sub>
+<sub>Release build, on a Mac in use with 577 processes and its display asleep, so what
+drawing the rows takes is not included. The figures of OrbStack vary by several points
+from one spell to the next, also when nothing is asked.</sub>
 
 ## How processes are named
 
@@ -778,6 +787,8 @@ could be private; the menu says which name it will search for.
 - **Containers are OrbStack's only.** Docker Desktop and other engines are not
   read, nor are OrbStack's Linux machines, which count in the rest. Search finds
   a container only while OrbStack's row is open.
+- **Up to 256 containers.** With more running, none is shown and OrbStack's row
+  looks as it does without this.
 - **A restart is told by the age of a container**, which the engine gives in
   words such as "Up 3 hours". One that had only just started when you were asked,
   and starts again within seconds, may be taken for the same.

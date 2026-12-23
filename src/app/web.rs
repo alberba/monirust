@@ -11,7 +11,7 @@ use monirust::texts;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 
-use super::controller::Controller;
+use super::controller::{Controller, State};
 use super::rows::Row;
 
 /// Google search URL for the quoted `name` followed by `macOS process`.
@@ -37,7 +37,10 @@ pub fn title(name: &str) -> String {
 /// process, even when the row shows the script it runs. None for a project
 /// and for the macOS group, which is no app to search for.
 pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
-    let state = controller.state();
+    name_in(&controller.state(), row)
+}
+
+fn name_in(state: &State, row: Row) -> Option<String> {
     match row {
         Row::Group(id) => state
             .monitor
@@ -77,6 +80,8 @@ pub fn open_target(controller: &Controller) {
 
 #[cfg(test)]
 mod tests {
+    use monirust::containers::{Compose, Entry, Reading};
+
     use super::*;
 
     #[test]
@@ -113,6 +118,35 @@ mod tests {
             search_url("a&b?c#d+e%f"),
             "https://www.google.com/search?q=%22a%26b%3Fc%23d%2Be%25f%22%20macOS%20process"
         );
+    }
+
+    /// Their names are private: they never reach the browser.
+    #[test]
+    fn a_container_or_its_project_is_never_searched_for() {
+        let mut state = State::new();
+        state.containers.update(Some(vec![Reading {
+            id: format!("{:064x}", 1),
+            name: "shop-db-1".to_owned(),
+            image: "img".to_owned(),
+            compose: Some(Compose {
+                project: "shop".to_owned(),
+                folder: None,
+            }),
+            service: Some("db".to_owned()),
+            paused: false,
+            started: None,
+            usage: None,
+        }]));
+        let entries = state
+            .containers
+            .entries(Default::default(), &Default::default());
+        let [Entry::Stack(stack)] = entries[..] else {
+            panic!("{entries:?}");
+        };
+        let container = state.containers.members(stack)[0].id;
+        assert_eq!(name_in(&state, Row::Stack(stack)), None);
+        assert_eq!(name_in(&state, Row::Container(container)), None);
+        assert_eq!(name_in(&state, Row::Machine(1)), None);
     }
 
     #[test]

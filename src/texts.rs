@@ -341,9 +341,18 @@ texts! {
     NOT_ALL_STOPPED = "Not every container was stopped", "No se han detenido todos los contenedores";
     HAS_STOPPED = "stopped", "detenido";
     WAS_GONE = "was no longer running", "ya no estaba en ejecución";
+    NOT_KNOWN_SINCE = "left running, as OrbStack does not say when it started and it may have started again",
+        "sigue en ejecución, ya que OrbStack no dice cuándo se inició y puede haberse vuelto a iniciar";
+    NOT_CHECKED = "not known, as OrbStack could not be asked; nothing was done to it",
+        "no se sabe, ya que no se ha podido preguntar a OrbStack; no se le ha hecho nada";
     HAS_RESTARTED = "left running, as it has started again since you were asked",
         "sigue en ejecución, ya que se ha vuelto a iniciar desde que se te preguntó";
-    WAS_REFUSED = "still running, as OrbStack did not stop it", "sigue en ejecución, ya que OrbStack no lo ha detenido";
+    WAS_REFUSED = "OrbStack refused to stop it", "OrbStack se ha negado a detenerlo";
+    STILL_STOPPING = "Containers are still being stopped", "Todavía se están deteniendo contenedores";
+    QUIT_WHILE_STOPPING = "If you quit monirust now, some may not be asked to stop, and you will not see what became of each.",
+        "Si sales de monirust ahora, puede que alguno no llegue a detenerse, y no verás qué ha pasado con cada uno.";
+    WAIT = "Wait", "Esperar";
+    QUIT_NOW = "Quit Now", "Salir ahora";
     NO_ANSWER_YET = "OrbStack has not answered yet, it may still be stopping",
         "OrbStack aún no ha respondido, puede que todavía se esté deteniendo";
     CONTAINER = "Container", "Contenedor";
@@ -417,6 +426,8 @@ texts! {
     NOT_UPDATED_YET = "The update has not started", "La actualización no ha empezado";
     UPDATE_AFTER_REOPEN = "monirust is waiting for an app to quit so it can open it again, and updating would interrupt that. Try again in a moment.",
         "monirust está esperando a que se cierre una app para volver a abrirla, y la actualización lo interrumpiría. Inténtalo de nuevo en un momento.";
+    UPDATE_AFTER_STOP = "monirust is stopping containers, and updating would interrupt that. Try again in a moment.",
+        "monirust está deteniendo contenedores, y la actualización lo interrumpiría. Inténtalo de nuevo en un momento.";
     UPDATE_FAILED = "The update could not be installed", "No se ha podido instalar la actualización";
     NOT_FOUND = "GitHub has no published release at that address (HTTP 404).",
         "GitHub no tiene ninguna versión publicada en esa dirección (HTTP 404).";
@@ -454,6 +465,8 @@ messages! {
         "Started by {app}, which has quit; nothing is connected to its input or output; running for {age}",
         "Iniciado por {app}, que ya se ha cerrado; no hay nada conectado a su entrada ni a su salida; en ejecución desde hace {age}";
     quit_process_question(name, pid) = "Quit “{name}” (PID {pid})?", "¿Quieres salir de “{name}” (PID {pid})?";
+    stop_container_of_question(name, project) = "Stop “{name}” of “{project}”?", "¿Quieres detener “{name}” de “{project}”?";
+    of_project(project) = "Project: {project}", "Proyecto: {project}";
     stop_container_question(name) = "Stop the container “{name}”?", "¿Quieres detener el contenedor “{name}”?";
     app_keeps_running(app) = "“{app}” itself keeps running.", "“{app}” sigue en ejecución.";
 
