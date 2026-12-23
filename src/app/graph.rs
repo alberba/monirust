@@ -95,7 +95,8 @@ define_class!(
         }
 
         /// Only the keyboard brings the focus here: a click would take it
-        /// from the table.
+        /// from the table. AppKit was seen to ask only for the left button; the
+        /// right one is a precaution, as nothing documents it.
         #[unsafe(method(acceptsFirstResponder))]
         fn accepts_first_responder(&self) -> bool {
             NSApplication::sharedApplication(self.mtm())

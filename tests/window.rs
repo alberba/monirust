@@ -3,7 +3,8 @@
 //! the clicks. What the graph does by itself is in `tests/graph.rs`.
 //!
 //! AppKit only works on the main thread, which the usual test harness does not
-//! give, so this is a plain program. Its window never appears. It shows the
+//! give, so this is a plain program. Its window is never seen: it is on screen
+//! only for the clicks, transparent and behind the others. It holds the
 //! processes of this Mac, so no message here quotes what it says.
 
 macro_rules! modules {
@@ -125,14 +126,22 @@ fn main() {
     window::replace_summary(controller.ui(), cpu, mtm);
     tab_reaches_the_graphs(&controller, &[GraphKind::Cpu]);
 
-    // Last, as the click stays the current event of the app.
+    // Last, as the click stays the current event of the app. AppKit gives a
+    // click only to a window on screen that takes itself for the key one; the
+    // app is not made active, and the delegate would start the timer.
+    let window = &controller.ui().window;
+    window.setDelegate(None);
+    window.setAlphaValue(0.0);
+    window.orderBack(None);
+    window.becomeKeyWindow();
     let graph = graph_of(&controller, GraphKind::Cpu);
     for (kind, mask) in [
         (NSEventType::LeftMouseDown, NSEventMask::LeftMouseDown),
         (NSEventType::RightMouseDown, NSEventMask::RightMouseDown),
     ] {
         click(&controller, &graph, kind, mask);
-        assert!(table_has_focus(&controller), "a click took the focus");
+        assert!(table_has_focus(&controller), "{kind:?} took the focus");
     }
+    controller.ui().window.orderOut(None);
     println!("the graphs are joined to the window");
 }
