@@ -830,6 +830,8 @@ mod tests {
     #[test]
     fn an_app_that_what_opened_monirust_has_joined_is_refused() {
         let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
+        // Its own too: any other member may belong to a parallel test and end.
+        let opener = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
         let mut monitor = Monitor::new();
         monitor.refresh(Needs::NONE);
         let group = monitor
@@ -849,12 +851,9 @@ mod tests {
             },
             ..item(&orphan, false)
         };
-        // Not the orphan of a test that runs at the same time and may end.
-        let own = std::env::current_exe().expect("current test executable");
-        let is_app = |pid| sys::path(pid).is_some_and(|path| std::path::Path::new(&path) != own);
-        let other = group.members.iter().find(|&&pid| is_app(pid));
+        assert!(group.members.contains(&opener.pid));
         let mut safety = Safety::current();
-        safety.ancestors.insert(*other.expect("the app itself"));
+        safety.ancestors.insert(opener.pid);
         let reports = quit_as(&[app], &Ignored::default(), &safety);
         assert_eq!(reports[0].outcome, Outcome::Refused(Refusal::Ancestor));
         assert_eq!(sys::identity(orphan.pid), Some(orphan.identity));
