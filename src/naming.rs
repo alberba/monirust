@@ -7,8 +7,9 @@
 //! Arguments can hold passwords and tokens, so nothing here copies one as it
 //! is. A name is built only from:
 //! - the file name of `argv[0]`, for a version-named executable;
-//! - the script's file name, when every option before it is one we know, so
-//!   an option's value is never taken for the script;
+//! - the script's file name, when every option before it is in our list for
+//!   that interpreter and written in a form we know, so an option's value is
+//!   never taken for the script, nor an argument of the script for it;
 //! - a tool and a subcommand that are both in the lists below;
 //! - our own word for a known `--type=` value.
 //!
@@ -107,7 +108,9 @@ enum Interpreter {
     Python,
     Ruby,
     Perl,
-    Shell,
+    /// bash, also when it runs as `sh`.
+    Bash,
+    Zsh,
 }
 
 /// The name to show for a process instead of `executable`, its file name;
@@ -119,7 +122,12 @@ pub fn display_name(executable: &str, argv0: &str, args: &[String]) -> Option<St
         .filter(|name| is_program_name(name));
     let program = own.unwrap_or(executable);
     let name = match interpreter(program) {
+        // `bunx` is bun under another name. What follows is a package the
+        // user chose, not a script.
+        Some(Interpreter::Bun) if file_name(argv0) == Some("bunx") => Some("bunx".to_owned()),
         Some(interpreter) => script_name(interpreter, args),
+        // Helpers of Chromium apps can have the role in their own name.
+        None if program.ends_with(')') => None,
         None => chromium_role(args).map(|role| format!("{program} ({role})")),
     };
     name.or_else(|| own.map(str::to_owned))
@@ -142,7 +150,8 @@ fn interpreter(executable: &str) -> Option<Interpreter> {
         "python" | "Python" => Interpreter::Python,
         "ruby" => Interpreter::Ruby,
         "perl" => Interpreter::Perl,
-        "sh" | "bash" | "zsh" => Interpreter::Shell,
+        "sh" | "bash" => Interpreter::Bash,
+        "zsh" => Interpreter::Zsh,
         _ => return None,
     })
 }
@@ -231,14 +240,25 @@ enum Step {
     /// An option complete in itself.
     Alone,
     /// An option whose value is the next argument.
-    TakesNext(usize),
+    TakesNext,
     /// Python's `-m`: a module instead of a script, attached or next.
     Module(Option<String>),
     /// Inline code, standard input or an option we do not know: no name.
     Unknown,
 }
 
+/// Whether bun and deno would run `arg` as a file, going by how it is written.
+fn is_source_file(arg: &str) -> bool {
+    const EXTENSIONS: [&str; 8] = ["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+    arg.starts_with(['/', '.'])
+        || (!arg.starts_with('@')
+            && arg
+                .rsplit_once('.')
+                .is_some_and(|(_, extension)| EXTENSIONS.contains(&extension)))
+}
+
 fn script_name(interpreter: Interpreter, args: &[String]) -> Option<String> {
+    let shell = matches!(interpreter, Interpreter::Bash | Interpreter::Zsh);
     let mut index = 0;
     // `bun run` and `deno run` come before the options and the script.
     let mut command: Option<String> = None;
@@ -254,15 +274,15 @@ fn script_name(interpreter: Interpreter, args: &[String]) -> Option<String> {
             }
             return script(next?, args.get(index + 2));
         }
-        if !arg.starts_with('-') && !(interpreter == Interpreter::Shell && arg.starts_with('+')) {
+        if !arg.starts_with('-') && !(shell && arg.starts_with('+')) {
             if !matches!(interpreter, Interpreter::Bun | Interpreter::Deno) {
                 // `node inspect app.js` debugs a script.
                 let debugger = interpreter == Interpreter::Node && arg == "inspect";
                 return if debugger { None } else { script(arg, next) };
             }
-            // A path or a file with an extension is a script; a bare word is
-            // a subcommand, or the name of a task the user chose.
-            if arg.contains(['/', '.']) {
+            // A path or a source file is a script; anything else is a
+            // subcommand, a package or the name of a task the user chose.
+            if is_source_file(arg) {
                 return script(arg, next);
             }
             if command.is_some() {
@@ -285,17 +305,20 @@ fn script_name(interpreter: Interpreter, args: &[String]) -> Option<String> {
             continue;
         }
         let step = match interpreter {
-            Interpreter::Node => node_option(arg),
-            Interpreter::Bun => bun_option(arg),
-            Interpreter::Deno => deno_option(arg),
+            Interpreter::Node => long_option(arg, &NODE),
+            Interpreter::Bun => long_option(arg, &BUN),
+            Interpreter::Deno => long_option(arg, &DENO),
             Interpreter::Python => python_option(arg),
             Interpreter::Ruby => ruby_option(arg),
             Interpreter::Perl => perl_option(arg),
-            Interpreter::Shell => shell_option(arg),
+            Interpreter::Bash => bash_option(arg, next),
+            Interpreter::Zsh => zsh_option(arg, next),
         };
         match step {
             Step::Alone => index += 1,
-            Step::TakesNext(count) => index += 1 + count,
+            // A value that looks like an option may not be one.
+            Step::TakesNext if next?.is_empty() || next?.starts_with(['-', '+']) => return None,
+            Step::TakesNext => index += 2,
             Step::Module(attached) => {
                 let (module, next) = match &attached {
                     Some(module) => (module, next),
@@ -310,271 +333,301 @@ fn script_name(interpreter: Interpreter, args: &[String]) -> Option<String> {
     }
 }
 
-/// Looks a long option up: `values` take the next argument unless written
-/// with `=`, `flags` take none.
-fn long_option(arg: &str, flags: &[&str], values: &[&str]) -> Step {
-    let (name, attached) = match arg.split_once('=') {
-        Some((name, _)) => (name, true),
-        None => (arg, false),
+/// The ways an option can be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Form {
+    /// `--flag`, never with a value.
+    Flag,
+    /// `--option` or `--option=value`; the next argument is never its value.
+    Optional,
+    /// Only `--option=value` is recognised: without `=`, whether the next
+    /// argument is its value depends on the version, or it is an error.
+    Attached,
+    /// `--option value`, never with `=`.
+    Next,
+    /// `--option value` or `--option=value`.
+    Value,
+}
+
+use Form::{Attached, Flag, Next, Optional, Value};
+
+// Every option allowed before a script, by interpreter. One that is missing,
+// or written in another form, gives no name: we could not tell the script from
+// the option's value. Before adding one, check it in the interpreter's own
+// documentation and run the ignored test that asks the interpreters.
+
+/// `node --help`. V8's own options take a value only after `=`.
+const NODE: [(&str, Form); 34] = [
+    ("--abort-on-uncaught-exception", Flag),
+    ("--enable-source-maps", Flag),
+    ("--experimental-strip-types", Flag),
+    ("--experimental-transform-types", Flag),
+    ("--experimental-vm-modules", Flag),
+    ("--expose-gc", Flag),
+    ("--expose_gc", Flag),
+    ("--insecure-http-parser", Flag),
+    ("--no-deprecation", Flag),
+    ("--no-warnings", Flag),
+    ("--preserve-symlinks", Flag),
+    ("--preserve-symlinks-main", Flag),
+    ("--throw-deprecation", Flag),
+    ("--trace-deprecation", Flag),
+    ("--trace-warnings", Flag),
+    ("--watch", Flag),
+    ("--inspect", Optional),
+    ("--inspect-brk", Optional),
+    ("--inspect-wait", Optional),
+    ("--max-old-space-size", Attached),
+    ("--max-semi-space-size", Attached),
+    ("--max_old_space_size", Attached),
+    ("--stack-size", Attached),
+    ("--stack-trace-limit", Attached),
+    ("-C", Next),
+    ("-r", Next),
+    ("--conditions", Value),
+    ("--env-file", Value),
+    ("--env-file-if-exists", Value),
+    ("--experimental-loader", Value),
+    ("--import", Value),
+    ("--loader", Value),
+    ("--require", Value),
+    ("--title", Value),
+];
+
+/// `bun --help`. `--config` takes no separate value in some versions.
+const BUN: [(&str, Form); 17] = [
+    ("-b", Flag),
+    ("--bun", Flag),
+    ("--hot", Flag),
+    ("--no-clear-screen", Flag),
+    ("--no-install", Flag),
+    ("--silent", Flag),
+    ("--smol", Flag),
+    ("--watch", Flag),
+    ("--inspect", Optional),
+    ("--inspect-brk", Optional),
+    ("--inspect-wait", Optional),
+    ("--config", Attached),
+    ("--cwd", Attached),
+    ("--env-file", Attached),
+    ("-r", Next),
+    ("--port", Value),
+    ("--preload", Value),
+];
+
+/// `cli/args/flags.rs` in deno: `require_equals` there is [`Optional`] here.
+const DENO: [(&str, Form); 38] = [
+    ("-A", Flag),
+    ("-q", Flag),
+    ("--allow-all", Flag),
+    ("--cached-only", Flag),
+    ("--no-lock", Flag),
+    ("--no-prompt", Flag),
+    ("--quiet", Flag),
+    ("--unstable", Flag),
+    ("-E", Optional),
+    ("-I", Optional),
+    ("-N", Optional),
+    ("-R", Optional),
+    ("-S", Optional),
+    ("-W", Optional),
+    ("-r", Optional),
+    ("--allow-env", Optional),
+    ("--allow-ffi", Optional),
+    ("--allow-import", Optional),
+    ("--allow-net", Optional),
+    ("--allow-read", Optional),
+    ("--allow-run", Optional),
+    ("--allow-sys", Optional),
+    ("--allow-write", Optional),
+    ("--check", Optional),
+    ("--deny-env", Optional),
+    ("--deny-net", Optional),
+    ("--deny-read", Optional),
+    ("--deny-run", Optional),
+    ("--deny-write", Optional),
+    ("--inspect", Optional),
+    ("--inspect-brk", Optional),
+    ("--no-check", Optional),
+    ("--reload", Optional),
+    ("--watch", Optional),
+    ("-c", Next),
+    ("--cert", Value),
+    ("--config", Value),
+    ("--import-map", Value),
+];
+
+/// `ruby --help`.
+const RUBY: [(&str, Form); 6] = [
+    ("--disable-gems", Flag),
+    ("--jit", Flag),
+    ("--yjit", Flag),
+    ("--disable", Value),
+    ("--enable", Value),
+    ("--encoding", Value),
+];
+
+/// `man bash`. They work with one dash too, and never with `=`.
+const BASH: [(&str, Form); 7] = [
+    ("--login", Flag),
+    ("--noediting", Flag),
+    ("--noprofile", Flag),
+    ("--norc", Flag),
+    ("--posix", Flag),
+    ("--init-file", Next),
+    ("--rcfile", Next),
+];
+
+/// Names both bash and zsh take after `-o`. Any other word there gives no
+/// name, so a script is never taken for an option's name.
+const SHELL_OPTIONS: [&str; 10] = [
+    "allexport",
+    "errexit",
+    "ignoreeof",
+    "monitor",
+    "noclobber",
+    "noglob",
+    "nounset",
+    "pipefail",
+    "verbose",
+    "xtrace",
+];
+
+/// Looks an option up by its whole name and checks the way it is written.
+fn long_option(arg: &str, options: &[(&str, Form)]) -> Step {
+    let (name, value) = match arg.split_once('=') {
+        Some((name, value)) => (name, Some(value)),
+        None => (arg, None),
     };
-    if values.contains(&name) {
-        if attached {
+    let Some((_, form)) = options.iter().find(|(option, _)| *option == name) else {
+        return Step::Unknown;
+    };
+    match (form, value) {
+        (Flag | Optional, None) => Step::Alone,
+        (Next | Value, None) => Step::TakesNext,
+        (Optional | Attached | Value, Some(value)) if !value.is_empty() => Step::Alone,
+        _ => Step::Unknown,
+    }
+}
+
+/// Reads short options written together, such as `-Bu`: letters in `flags`,
+/// then maybe one in `values`, whose value is the rest of the argument or
+/// else the next one.
+fn cluster(arg: &str, flags: &str, values: &str) -> Step {
+    let letters = &arg[1..];
+    let rest = letters.trim_start_matches(|letter| flags.contains(letter));
+    match rest.chars().next() {
+        None if letters.is_empty() => Step::Unknown,
+        None => Step::Alone,
+        // Every letter we list is ASCII.
+        Some(letter) if values.contains(letter) => {
+            if rest.len() == 1 {
+                Step::TakesNext
+            } else {
+                Step::Alone
+            }
+        }
+        Some(_) => Step::Unknown,
+    }
+}
+
+/// `python3 --help`.
+fn python_option(arg: &str) -> Step {
+    const FLAGS: &str = "bBdEiIOPqsSuvx";
+    let rest = arg[1..].trim_start_matches(|letter| FLAGS.contains(letter));
+    if let Some(module) = rest.strip_prefix('m') {
+        return Step::Module((!module.is_empty()).then(|| module.to_owned()));
+    }
+    cluster(arg, FLAGS, "WX")
+}
+
+/// `ruby --help`. `-W` and `-K` take one character and then go on reading
+/// options (`-W0e` runs code), so only their whole forms are here.
+fn ruby_option(arg: &str) -> Step {
+    if arg.starts_with("--") {
+        return long_option(arg, &RUBY);
+    }
+    if matches!(arg, "-W" | "-W0" | "-W1" | "-W2" | "-Ku" | "-KU") {
+        return Step::Alone;
+    }
+    if let Some(category) = arg.strip_prefix("-W:") {
+        let plain = |byte: u8| byte.is_ascii_lowercase() || matches!(byte, b'-' | b'_');
+        return if !category.is_empty() && category.bytes().all(plain) {
             Step::Alone
         } else {
-            Step::TakesNext(1)
+            Step::Unknown
+        };
+    }
+    cluster(arg, "alnpsSUvw", "CEIr")
+}
+
+/// `man perlrun`. `-0` takes octal digits and then goes on reading options.
+fn perl_option(arg: &str) -> Step {
+    if let Some(digits) = arg.strip_prefix("-0") {
+        let octal = digits.bytes().all(|byte| matches!(byte, b'0'..=b'7'));
+        return if octal && digits.len() <= 3 {
+            Step::Alone
+        } else {
+            Step::Unknown
+        };
+    }
+    // The module is always in the same argument.
+    if let Some(module) = arg.strip_prefix("-M").or_else(|| arg.strip_prefix("-m")) {
+        return if module.is_empty() {
+            Step::Unknown
+        } else {
+            Step::Alone
+        };
+    }
+    cluster(arg, "aflnpsStTUwWX", "I")
+}
+
+/// `man bash`: its own options and those of `set`. `-c` runs the next argument
+/// as code, after `-s` the arguments are the script's own, and `-O` takes a
+/// word that we could mistake for the script.
+fn bash_option(arg: &str, next: Option<&String>) -> Step {
+    const FLAGS: &str = "abefhiklmnpruvxBCEHPT";
+    if let Some(name) = arg.strip_prefix('-') {
+        // `-login` is `--login`, not `-l -o gin`.
+        let long = format!("-{arg}");
+        if name.starts_with('-') || BASH.iter().any(|(option, _)| *option == long) {
+            let arg = if name.starts_with('-') { arg } else { &long };
+            return long_option(arg, &BASH);
         }
-    } else if flags.contains(&name) {
-        Step::Alone
+    }
+    // `-o` takes the next argument, whatever letters follow it.
+    let Some((before, after)) = arg.split_once('o') else {
+        return cluster(arg, FLAGS, "");
+    };
+    let flags = |letters: &str| letters.chars().all(|letter| FLAGS.contains(letter));
+    if flags(&before[1..]) && flags(after) && next.is_some_and(|next| is_shell_option(next)) {
+        Step::TakesNext
     } else {
         Step::Unknown
     }
 }
 
-fn node_option(arg: &str) -> Step {
-    const FLAGS: [&str; 29] = [
-        "--abort-on-uncaught-exception",
-        "--enable-source-maps",
-        "--experimental-detect-module",
-        "--experimental-require-module",
-        "--experimental-sqlite",
-        "--experimental-strip-types",
-        "--experimental-transform-types",
-        "--experimental-vm-modules",
-        "--experimental-wasm-modules",
-        "--experimental-websocket",
-        "--expose-gc",
-        "--expose_gc",
-        "--insecure-http-parser",
-        "--inspect",
-        "--inspect-brk",
-        "--inspect-wait",
-        "--max-old-space-size",
-        "--max-semi-space-size",
-        "--max_old_space_size",
-        "--no-deprecation",
-        "--no-warnings",
-        "--preserve-symlinks",
-        "--preserve-symlinks-main",
-        "--stack-size",
-        "--test",
-        "--throw-deprecation",
-        "--trace-deprecation",
-        "--trace-warnings",
-        "--watch",
-    ];
-    const VALUES: [&str; 16] = [
-        "-C",
-        "-r",
-        "--conditions",
-        "--env-file",
-        "--env-file-if-exists",
-        "--experimental-default-type",
-        "--experimental-loader",
-        "--experimental-specifier-resolution",
-        "--import",
-        "--inspect-port",
-        "--loader",
-        "--require",
-        "--stack-trace-limit",
-        "--test-reporter",
-        "--title",
-        "--watch-path",
-    ];
-    long_option(arg, &FLAGS, &VALUES)
-}
-
-fn bun_option(arg: &str) -> Step {
-    const FLAGS: [&str; 14] = [
-        "-b",
-        "--bun",
-        "--config",
-        "--cwd",
-        "--env-file",
-        "--hot",
-        "--inspect",
-        "--inspect-brk",
-        "--inspect-wait",
-        "--no-clear-screen",
-        "--no-install",
-        "--silent",
-        "--smol",
-        "--watch",
-    ];
-    // Written without `=`, these could take the next argument or not.
-    const ATTACHED: [&str; 3] = ["--config", "--cwd", "--env-file"];
-    if ATTACHED.contains(&arg) {
+/// `man zsh` and `man zshoptions`. The word after `-o` can be in the same
+/// argument; `-b` ends the options, and `-O` takes no value.
+fn zsh_option(arg: &str, next: Option<&String>) -> Step {
+    const FLAGS: &str = "aCdefiklnuvxy";
+    let Some((before, after)) = arg.split_once('o') else {
+        return cluster(arg, FLAGS, "");
+    };
+    if !before[1..].chars().all(|letter| FLAGS.contains(letter)) {
         return Step::Unknown;
     }
-    long_option(arg, &FLAGS, &["-r", "--port", "--preload"])
-}
-
-fn deno_option(arg: &str) -> Step {
-    const FLAGS: [&str; 34] = [
-        "-A",
-        "-E",
-        "-I",
-        "-N",
-        "-R",
-        "-S",
-        "-W",
-        "-q",
-        "-r",
-        "--allow-all",
-        "--allow-env",
-        "--allow-ffi",
-        "--allow-import",
-        "--allow-net",
-        "--allow-read",
-        "--allow-run",
-        "--allow-sys",
-        "--allow-write",
-        "--cached-only",
-        "--check",
-        "--deny-env",
-        "--deny-net",
-        "--deny-read",
-        "--deny-run",
-        "--deny-write",
-        "--inspect",
-        "--inspect-brk",
-        "--no-check",
-        "--no-lock",
-        "--no-prompt",
-        "--quiet",
-        "--reload",
-        "--unstable",
-        "--watch",
-    ];
-    const VALUES: [&str; 6] = [
-        "-c",
-        "--cert",
-        "--config",
-        "--import-map",
-        "--location",
-        "--seed",
-    ];
-    long_option(arg, &FLAGS, &VALUES)
-}
-
-/// Reads a cluster of short options such as `-Bu`, letter by letter.
-/// `classify` says what the letter does with the text left after it.
-fn cluster(arg: &str, classify: impl Fn(char) -> Letter) -> Step {
-    let mut rest = arg[1..].chars();
-    let mut waiting = 0;
-    while let Some(letter) = rest.next() {
-        match classify(letter) {
-            Letter::Flag => {}
-            Letter::Digits => {
-                let digits = rest
-                    .as_str()
-                    .trim_start_matches(|c: char| c.is_ascii_digit());
-                rest = digits.chars();
-            }
-            Letter::Attached => return Step::Alone,
-            Letter::Value => {
-                return if rest.as_str().is_empty() {
-                    Step::TakesNext(1)
-                } else {
-                    Step::Alone
-                };
-            }
-            Letter::NextArgument => waiting += 1,
-            Letter::Module => {
-                let module = rest.as_str();
-                return Step::Module((!module.is_empty()).then(|| module.to_owned()));
-            }
-            Letter::Unknown => return Step::Unknown,
-        }
-    }
-    if waiting > 0 {
-        Step::TakesNext(waiting)
-    } else {
+    if is_shell_option(after) {
         Step::Alone
+    } else if after.is_empty() && next.is_some_and(|next| is_shell_option(next)) {
+        Step::TakesNext
+    } else {
+        Step::Unknown
     }
 }
 
-enum Letter {
-    Flag,
-    /// A flag with an optional number, as in Perl's `-0777`.
-    Digits,
-    /// The rest of the argument is its optional value.
-    Attached,
-    /// The rest of the argument is its value, or else the next argument.
-    Value,
-    /// Its value is the next argument, whatever letters follow it.
-    NextArgument,
-    Module,
-    Unknown,
-}
-
-fn python_option(arg: &str) -> Step {
-    if arg.starts_with("--") {
-        return Step::Unknown;
-    }
-    cluster(arg, |letter| match letter {
-        'b' | 'B' | 'd' | 'E' | 'i' | 'I' | 'O' | 'P' | 'q' | 's' | 'S' | 'u' | 'v' | 'x' => {
-            Letter::Flag
-        }
-        'W' | 'X' => Letter::Value,
-        'm' => Letter::Module,
-        _ => Letter::Unknown,
-    })
-}
-
-fn ruby_option(arg: &str) -> Step {
-    if arg.starts_with("--") {
-        const FLAGS: [&str; 6] = [
-            "--disable",
-            "--disable-gems",
-            "--enable",
-            "--jit",
-            "--verbose",
-            "--yjit",
-        ];
-        // `--enable gems` takes the next argument, `--enable=gems` does not.
-        return if matches!(arg, "--disable" | "--enable") {
-            Step::TakesNext(1)
-        } else {
-            long_option(arg, &FLAGS, &[])
-        };
-    }
-    cluster(arg, |letter| match letter {
-        'a' | 'c' | 'l' | 'n' | 'p' | 's' | 'S' | 'v' | 'w' | 'U' => Letter::Flag,
-        '0' => Letter::Digits,
-        'F' | 'i' | 'K' | 'T' | 'W' => Letter::Attached,
-        'C' | 'E' | 'I' | 'r' => Letter::Value,
-        _ => Letter::Unknown,
-    })
-}
-
-fn perl_option(arg: &str) -> Step {
-    if arg.starts_with("--") {
-        return Step::Unknown;
-    }
-    cluster(arg, |letter| match letter {
-        'a' | 'c' | 'f' | 'n' | 'p' | 's' | 'S' | 't' | 'T' | 'u' | 'U' | 'w' | 'W' | 'X' => {
-            Letter::Flag
-        }
-        '0' | 'l' => Letter::Digits,
-        'F' | 'i' | 'm' | 'M' => Letter::Attached,
-        'I' => Letter::Value,
-        _ => Letter::Unknown,
-    })
-}
-
-fn shell_option(arg: &str) -> Step {
-    if arg.starts_with("--") {
-        const FLAGS: [&str; 5] = ["--login", "--noediting", "--noprofile", "--norc", "--posix"];
-        return long_option(arg, &FLAGS, &["--init-file", "--rcfile"]);
-    }
-    cluster(arg, |letter| match letter {
-        // `-c` runs the next argument as code; after `-s` the arguments are
-        // the script's own, as the script comes from standard input.
-        'c' | 's' => Letter::Unknown,
-        'o' | 'O' => Letter::NextArgument,
-        letter if letter.is_ascii_alphabetic() => Letter::Flag,
-        _ => Letter::Unknown,
-    })
+fn is_shell_option(name: &str) -> bool {
+    SHELL_OPTIONS.contains(&name)
 }
 
 #[cfg(test)]
@@ -682,6 +735,22 @@ mod tests {
         check("bun", &["test", "hunter2"], "bun test");
         check("deno", &["task", "hunter2"], "deno task");
         check("deno", &["run", "--config", "a.json", "b.ts"], "b.ts");
+        check("bun", &["run", "build.hunter2"], "bun run");
+        for args in [
+            &["@acme/hunter2"][..],
+            &["--bun", "hunter2"],
+            &["vite", "build"],
+        ] {
+            assert_eq!(
+                with_argv0("bun", "/opt/bin/bunx", args).as_deref(),
+                Some("bunx")
+            );
+        }
+        assert_eq!(name("bun", &["x", "@acme/hunter2"]), None);
+        assert_eq!(
+            name("deno", &["run", "npm:@acme/hunter2"]).as_deref(),
+            Some("deno run")
+        );
         assert_eq!(name("bun", &["hunter2"]), None);
         assert_eq!(name("bun", &["-e", "hunter2.ts"]), None);
         assert_eq!(name("bun", &["--cwd", "hunter2.d", "app.ts"]), None);
@@ -711,6 +780,11 @@ mod tests {
         );
         check("ruby", &["--enable", "hunter2", "app.rb"], "app.rb");
         check(
+            "ruby",
+            &["-W0", "-Ku", "-W:no-deprecated", "app.rb"],
+            "app.rb",
+        );
+        check(
             "perl",
             &["-MHunter2", "-I", "lib", "-w", "app.pl"],
             "app.pl",
@@ -718,7 +792,15 @@ mod tests {
         check("bash", &["-eo", "pipefail", "app.sh"], "app.sh");
         check("bash", &["-oe", "pipefail", "app.sh"], "app.sh");
         check("bash", &["--rcfile", "hunter2", "+x", "app.sh"], "app.sh");
+        check("bash", &["-login", "app.sh", "hunter2"], "app.sh");
+        check(
+            "bash",
+            &["-noprofile", "-norc", "app.sh", "hunter2"],
+            "app.sh",
+        );
         check("zsh", &["-f", "app.zsh"], "app.zsh");
+        check("zsh", &["-oerrexit", "app.zsh", "hunter2"], "app.zsh");
+        check("zsh", &["-fo", "pipefail", "+x", "app.zsh"], "app.zsh");
     }
 
     #[test]
@@ -751,6 +833,365 @@ mod tests {
         assert_eq!(name("node", &["-", "hunter2"]), None);
     }
 
+    /// A word that must never show, wherever it is.
+    const SECRET: &str = "hunter2";
+
+    #[test]
+    fn hostile_command_lines_never_show_an_argument() {
+        let rows: &[(&str, &[&str])] = &[
+            ("bash", &["-O", "extglob", "d.sh", SECRET]),
+            ("bash", &["-Oe", "d.sh", SECRET]),
+            ("bash", &["-o", "d.sh", SECRET]),
+            ("bash", &["-oo", "errexit", "pipefail", SECRET]),
+            ("bash", &["--rcfile=d.sh", SECRET]),
+            ("bash", &["-init-file", "-x", SECRET]),
+            ("bash", &["-lc", SECRET, "d.sh"]),
+            ("bash", &["-ls", SECRET]),
+            ("bash", &["--debugger", "d.sh", SECRET]),
+            ("bash", &["+", SECRET]),
+            ("sh", &["-ec", SECRET]),
+            ("sh", &["-o", SECRET, "d.sh"]),
+            ("zsh", &["-login", "d.sh", SECRET]),
+            ("zsh", &["-O", "d.sh", SECRET]),
+            ("zsh", &["-ohunter2", "d.sh"]),
+            ("zsh", &["-oerrexite", "d.sh", SECRET]),
+            ("zsh", &["-oe", "errexit", SECRET]),
+            ("zsh", &["-bc", SECRET]),
+            ("zsh", &["--emulate", "sh", "-c", SECRET]),
+            ("zsh", &["+c", SECRET]),
+            ("ruby", &["-W0e", SECRET]),
+            ("ruby", &["-W2e", SECRET, "d.rb"]),
+            ("ruby", &["-We", SECRET]),
+            ("ruby", &["-Kue", SECRET]),
+            ("ruby", &["-Ke", SECRET]),
+            ("ruby", &["-T1e", SECRET]),
+            ("ruby", &["-0777e", SECRET]),
+            ("ruby", &["-x", "d.rb", SECRET]),
+            ("ruby", &["-W:no e", SECRET]),
+            ("perl", &["-0777e", SECRET]),
+            ("perl", &["-0xFFe", SECRET]),
+            ("perl", &["-l012e", SECRET]),
+            ("perl", &["-CSe", SECRET]),
+            ("perl", &["-M", SECRET, "d.pl"]),
+            ("perl", &["-i", "-pe", SECRET]),
+            ("perl", &["-d", "d.pl", SECRET]),
+            ("python3", &["-Wignore", "-c", SECRET]),
+            ("python3", &["-X", "-c", SECRET]),
+            ("python3", &["-Bm", SECRET, "pip"]),
+            ("python3", &["--check-hash-based-pycs", "always", SECRET]),
+            ("node", &["--stack-trace-limit", "d.js", SECRET]),
+            ("node", &["--max-old-space-size", "4096", SECRET]),
+            ("node", &["--no-warnings=d.js", SECRET]),
+            ("node", &["--test", "d.js", SECRET]),
+            ("node", &["-r=d.js", SECRET]),
+            ("node", &["--require", "--eval", SECRET]),
+            ("node", &["--run", SECRET]),
+            ("bun", &["--config", "d.js", SECRET]),
+            ("bun", &["--filter", "shop", SECRET]),
+            ("bun", &["-pe", SECRET]),
+            ("deno", &["run", "--ext", "ts", SECRET]),
+            ("deno", &["run", "-A=x", SECRET]),
+            ("deno", &["-L", "info", SECRET]),
+        ];
+        for (executable, args) in rows {
+            assert_eq!(name(executable, args), None, "{executable} {args:?}");
+        }
+    }
+
+    /// Per interpreter: options as documented, each complete with its value;
+    /// letters that take a value; and options that run code.
+    type Documented = (
+        &'static str,
+        &'static [&'static [&'static str]],
+        &'static str,
+        &'static [&'static str],
+    );
+    const DOCUMENTED: [Documented; 8] = [
+        (
+            "node",
+            &[
+                &["--no-warnings"],
+                &["--inspect"],
+                &["--inspect=9229"],
+                &["--stack-size=900"],
+                &["-r", SECRET],
+                &["--require", SECRET],
+                &["--import=hunter2"],
+            ],
+            "",
+            &["-e", "--eval", "-p", "--print", "-pe"],
+        ),
+        (
+            "bun",
+            &[
+                &["--smol"],
+                &["--hot"],
+                &["--cwd=hunter2"],
+                &["-r", SECRET],
+                &["--port", SECRET],
+                &["run"],
+            ],
+            "",
+            &["-e", "--eval", "-p", "--print"],
+        ),
+        (
+            "deno",
+            &[
+                &["run"],
+                &["-A"],
+                &["--allow-net"],
+                &["--allow-net=hunter2"],
+                &["-c", SECRET],
+                &["--cert", SECRET],
+            ],
+            "",
+            &["eval"],
+        ),
+        (
+            "python3",
+            &[
+                &["-B"],
+                &["-Iu"],
+                &["-W", SECRET],
+                &["-Whunter2"],
+                &["-uX", SECRET],
+            ],
+            "WXm",
+            &["-c"],
+        ),
+        (
+            "ruby",
+            &[
+                &["-w"],
+                &["-W0"],
+                &["-W"],
+                &["-Ku"],
+                &["-r", SECRET],
+                &["-Ihunter2"],
+                &["--enable", SECRET],
+                &["--disable=hunter2"],
+            ],
+            "CEFIirxW:",
+            &["-e"],
+        ),
+        (
+            "perl",
+            &[
+                &["-w"],
+                &["-0777"],
+                &["-MHunter2"],
+                &["-I", SECRET],
+                &["-wT"],
+            ],
+            "ICDFMVdimx",
+            &["-e", "-E"],
+        ),
+        (
+            "bash",
+            &[
+                &["-e"],
+                &["-login"],
+                &["--norc"],
+                &["-rcfile", SECRET],
+                &["-euo", "pipefail"],
+                &["-oe", "pipefail"],
+                &["+x"],
+            ],
+            "",
+            &["-c"],
+        ),
+        (
+            "zsh",
+            &[
+                &["-f"],
+                &["-o", "errexit"],
+                &["-xoerrexit"],
+                &["+opipefail"],
+                &["-dx"],
+            ],
+            "o",
+            &["-c"],
+        ),
+    ];
+
+    #[test]
+    fn no_combination_of_options_shows_a_secret() {
+        let clean = |executable: &str, args: &[&str]| {
+            let shown = name(executable, args);
+            let leaked = shown
+                .as_ref()
+                .is_some_and(|name| name.to_lowercase().contains(SECRET));
+            assert!(!leaked, "{executable} {args:?} shows {shown:?}");
+            shown
+        };
+        for (executable, options, values, code) in DOCUMENTED {
+            let mut lines: Vec<Vec<&str>> = vec![Vec::new()];
+            let mut from = 0;
+            for _ in 0..3 {
+                let to = lines.len();
+                for line in from..to {
+                    for option in options {
+                        lines.push([&lines[line], *option].concat());
+                    }
+                }
+                from = to;
+            }
+            // Every short option there could be, alone and after another.
+            let letters: Vec<char> = (' '..='~').collect();
+            let mut clusters = Vec::new();
+            for &first in &letters {
+                clusters.push(format!("-{first}"));
+                clusters.push(format!("+{first}"));
+                for &second in &letters {
+                    clusters.push(format!("-{first}{second}"));
+                }
+            }
+            for line in &lines {
+                // As an argument of the script: the script shows, or nothing.
+                let shown = clean(executable, &[line, &["app.js", SECRET][..]].concat());
+                assert!(
+                    shown
+                        .as_deref()
+                        .is_none_or(|name| matches!(name, "app.js" | "bun run" | "deno run")),
+                    "{executable} {line:?} shows {shown:?}"
+                );
+                // As inline code, and as the value of an unknown option.
+                for option in code.iter().chain(&["--password", "--password=x"]) {
+                    clean(
+                        executable,
+                        &[line, &[*option, SECRET, "app.js"][..]].concat(),
+                    );
+                    clean(executable, &[line, &[*option, SECRET, SECRET][..]].concat());
+                }
+            }
+            // Code behind any other letters, unless one takes the rest of
+            // the argument as its value.
+            for cluster in clusters {
+                if cluster.contains(|letter| values.contains(letter)) {
+                    continue;
+                }
+                for option in code.iter().filter(|option| option.len() == 2) {
+                    let option = format!("{cluster}{}", &option[1..]);
+                    clean(executable, &[&option, SECRET]);
+                    clean(executable, &[&option, SECRET, "app.js"]);
+                }
+            }
+        }
+    }
+
+    /// Runs the interpreters of this Mac with every listed option and every
+    /// letter, and checks that the script we name is the one they run.
+    #[test]
+    #[ignore = "runs every interpreter installed, thousands of times"]
+    fn the_interpreters_run_the_script_we_name() {
+        let interpreters = [
+            (
+                "node",
+                &NODE[..],
+                "console.log('RAN ' + process.argv[1].split('/').pop())",
+            ),
+            ("bun", &BUN[..], "console.log('RAN %')"),
+            ("python3", &[], "print('RAN %')"),
+            ("ruby", &RUBY[..], "puts('RAN %')"),
+            ("/usr/bin/ruby", &RUBY[..], "puts('RAN %')"),
+            ("perl", &[], "print(\"RAN %\\n\");"),
+            ("/bin/bash", &BASH[..], "echo 'RAN %'"),
+            ("bash", &BASH[..], "echo 'RAN %'"),
+            ("/bin/sh", &BASH[..], "echo 'RAN %'"),
+            ("zsh", &[], "echo 'RAN %'"),
+        ];
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while let Some((executable, options, print)) =
+                        interpreters.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        compare_with(executable, options, print);
+                    }
+                });
+            }
+        });
+    }
+
+    fn compare_with(executable: &str, options: &[(&str, Form)], print: &str) {
+        use std::process::{Command, Stdio};
+        let folder = std::env::temp_dir().join(format!(
+            "monirust-run-{}-{}",
+            std::process::id(),
+            executable.replace('/', "-")
+        ));
+        std::fs::create_dir_all(&folder).unwrap();
+        let words = ["./one.js", "./two.js", "./three.js"];
+        for word in words {
+            std::fs::write(folder.join(word), print.replace('%', &word[2..])).unwrap();
+        }
+        let mut tokens: Vec<String> = ["pipefail", "-W0", "-0777", "-Mstrict", "-Ku", "--"]
+            .map(str::to_owned)
+            .to_vec();
+        for (option, _) in options {
+            // These wait for something.
+            if ["watch", "inspect", "hot"]
+                .iter()
+                .any(|word| option.contains(word))
+            {
+                continue;
+            }
+            tokens.push((*option).to_owned());
+            tokens.push(format!("{option}=1"));
+            tokens.push(option.replacen("--", "-", 1));
+        }
+        // An interactive shell would take over the terminal.
+        for letter in ('!'..='~').filter(|&letter| letter != 'i') {
+            tokens.push(format!("-{letter}"));
+            tokens.push(format!("+{letter}"));
+            tokens.push(format!("-{letter}pipefail"));
+            tokens.push(format!("-e{letter}"));
+            tokens.push(format!("-{letter}e"));
+        }
+        // What `-o`, `-W0` or a dash leave for the next argument matters where
+        // letters are read together; node and bun read whole words.
+        let alone = matches!(executable, "node" | "bun");
+        let seconds = ["", "pipefail", "--", "-e", "-W0", "-o", "-login", "+x"];
+        let seconds = if alone { &seconds[..1] } else { &seconds[..] };
+        let file = file_name(executable).unwrap();
+        let (mut agreed, mut nothing_ran) = (0, Vec::new());
+        for first in &tokens {
+            for second in seconds {
+                let mut args = vec![&**first];
+                args.extend((!second.is_empty()).then_some(*second));
+                let line = args.join(" ");
+                args.extend(words);
+                let Some(shown) = name(file, &args) else {
+                    continue;
+                };
+                let output = Command::new(executable)
+                    .args(&args)
+                    .current_dir(&folder)
+                    .env("HOME", &folder)
+                    .stdin(Stdio::null())
+                    .output();
+                let Ok(output) = output else {
+                    println!("{executable} is not installed");
+                    return;
+                };
+                let output = String::from_utf8_lossy(&output.stdout).into_owned();
+                // The last one: an option can load a file before the script.
+                let mut ran = output.lines().filter_map(|line| line.strip_prefix("RAN "));
+                match ran.next_back() {
+                    Some(ran) => {
+                        assert_eq!(shown, ran, "{executable} {args:?}");
+                        agreed += 1;
+                    }
+                    None if second.is_empty() && first.starts_with('-') => nothing_ran.push(line),
+                    None => {}
+                }
+            }
+        }
+        println!("{executable}: {agreed} agree; options that ran nothing: {nothing_ran:?}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
     #[test]
     fn an_unknown_option_hides_what_follows() {
         for executable in ["node", "bun", "deno", "python3", "ruby", "perl", "bash"] {
@@ -770,6 +1211,7 @@ mod tests {
         assert_eq!(name("node", &["--"]), None);
         // A new title can leave the environment in the arguments' place.
         assert_eq!(name("node", &["API_TOKEN=hunter2"]), None);
+        assert_eq!(name("node", &["API_HOME=/srv/hunter2"]), None);
         assert_eq!(name("node", &["API_URL=https://example.com/hunter2"]), None);
     }
 
@@ -804,6 +1246,7 @@ mod tests {
             &["--type=renderer"],
             "chrome-headless-shell (Renderer)",
         );
+        assert_eq!(name("Probe Helper (GPU)", &["--type=gpu-process"]), None);
         assert_eq!(name(shell, &["--type=hunter2"]), None);
         assert_eq!(name(shell, &["--type="]), None);
         assert_eq!(name(shell, &["--headless"]), None);

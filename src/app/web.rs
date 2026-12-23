@@ -33,7 +33,8 @@ pub fn title(name: &str) -> String {
 }
 
 /// The name to search for: the app name of a group, the executable name of a
-/// process, even when the row shows the script it runs. None for a project and for the macOS group, which is no app to search for.
+/// process, even when the row shows the script it runs. None for a project
+/// and for the macOS group, which is no app to search for.
 pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
     let state = controller.state();
     match row {
@@ -47,7 +48,7 @@ pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
         Row::Process(pid) => state
             .monitor
             .process(pid)
-            .map(|process| process.name.clone()),
+            .map(|process| process.web_search_name().to_owned()),
     }
 }
 
