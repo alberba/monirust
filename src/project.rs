@@ -82,6 +82,19 @@ pub enum Found {
     Gone,
 }
 
+/// Whether the disk can be read at `path` without macOS asking the user for
+/// access and without waiting for another volume. Decided from the path alone.
+pub fn can_look_at(path: &str) -> bool {
+    let mounts = sys::mount_points();
+    let home = sys::home_dir(sys::current_uid());
+    let homes = home.map_or_else(Vec::new, |home| homes(&home, &mounts));
+    allowed(path, &homes, &mounts)
+}
+
+fn allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
+    !is_private(path, homes) && on_startup_disk(path, mounts)
+}
+
 /// Finds repositories and remembers the answers by folder.
 #[derive(Default)]
 pub struct Finder {
@@ -209,7 +222,7 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> String {
 
 fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
     let folder = without_data_volume(folder);
-    let allowed = |path: &str| !is_private(path, homes) && on_startup_disk(path, mounts);
+    let allowed = |path: &str| allowed(path, homes, mounts);
     if !folder.starts_with('/') || contains_home(folder, homes) || !allowed(folder) {
         return Found::Nothing;
     }
@@ -554,6 +567,24 @@ mod tests {
         match look(folder) {
             Found::Repository(repository, _) => repository,
             other => panic!("{folder}: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_app_is_looked_at_only_where_nothing_asks_or_waits() {
+        let mounts = ["/", "/Volumes/Backup", "/System/Volumes/Preboot"].map(str::to_owned);
+        let look = |path: &str| allowed(path, &alice(), &mounts);
+        assert!(look("/Applications/Acme.app"));
+        assert!(look("/Users/alice/Applications/Acme.app"));
+        for path in [
+            "/Users/alice/Desktop/Acme.app",
+            "/Users/alice/Documents/Acme.app",
+            "/Users/alice/Downloads/Acme.app",
+            "/Users/alice/Library/Mobile Documents/Acme.app",
+            "/Volumes/Backup/Acme.app",
+            "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app",
+        ] {
+            assert!(!look(path), "{path}");
         }
     }
 

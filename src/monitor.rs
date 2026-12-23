@@ -2968,7 +2968,7 @@ mod tests {
             argv0: Some("node".to_owned()),
             args: args.iter().map(|&arg| arg.to_owned()).collect(),
             bundle_id: None,
-            launchd_job: false,
+            launchd_job: None,
         };
         let before = Identity {
             unique_id: 7,

@@ -9,9 +9,10 @@ use std::path::Path;
 use block2::RcBlock;
 use libc::pid_t;
 use monirust::group::Kind;
-use monirust::reopen::{self, LIMIT_SECONDS, Main, Seen, Step};
+use monirust::project;
+use monirust::reopen::{self, LIMIT_SECONDS, Main, Step};
 use monirust::sys::{self, Identity};
-use monirust::terminate::{ask_app_to_quit, is_main_process, is_open_again, is_regular_app};
+use monirust::terminate::{ask_app_to_quit, is_main_process, is_regular_app, open_copies};
 use monirust::texts;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse};
@@ -38,6 +39,8 @@ struct Target {
 pub struct Pending {
     target: Target,
     asked: bool,
+    /// It has quit, and macOS was asked to open it.
+    opening: bool,
     /// On the clock that keeps going while the Mac sleeps.
     deadline_ns: u64,
 }
@@ -62,10 +65,7 @@ fn target(controller: &Controller) -> Option<Target> {
     let group = state.monitor.group(id).filter(|g| g.kind() == Kind::App)?;
     let bundle = group.key.bundle()?;
     let own = pid_t::try_from(std::process::id()).ok()?;
-    if group.members.contains(&own)
-        || !reopen::can_reopen_bundle(bundle)
-        || !Path::new(bundle).is_dir()
-    {
+    if group.members.contains(&own) || !reopen::can_reopen_bundle(bundle) || !may_exist(bundle) {
         return None;
     }
     let mains: Vec<Main> = group
@@ -77,7 +77,7 @@ fn target(controller: &Controller) -> Option<Target> {
             pid: process.pid,
             uid: process.uid,
             regular: is_regular_app(process.pid, process.identity),
-            job: sys::process_strings(process.pid).is_some_and(|strings| strings.launchd_job),
+            job: sys::process_strings(process.pid).and_then(|strings| strings.launchd_job),
         })
         .collect();
     let process = state
@@ -93,6 +93,17 @@ fn target(controller: &Controller) -> Option<Target> {
         pid: process.pid,
         identity: process.identity,
     })
+}
+
+fn is_open_again(bundle: &str, old: Identity) -> bool {
+    open_copies(bundle).iter().any(|&id| id != old.unique_id)
+}
+
+/// Whether the bundle is there, for all that can be known without a permission
+/// prompt or a wait: in a guarded folder or on another volume it is taken to
+/// be, and opening it says otherwise.
+fn may_exist(bundle: &str) -> bool {
+    !project::can_look_at(bundle) || Path::new(bundle).is_dir()
 }
 
 /// Asks for confirmation for the current row in a sheet, then starts.
@@ -124,6 +135,7 @@ fn start(controller: &Controller, target: Target) {
     controller.pending_reopen().replace(Some(Pending {
         target,
         asked,
+        opening: false,
         deadline_ns: sys::clock().total_ns + LIMIT_SECONDS * 1_000_000_000,
     }));
     controller.refresh_soon();
@@ -145,45 +157,49 @@ fn look_after(controller: &Controller, delay: f64) {
 }
 
 /// Forgets the pending reopen of an app that the user has now asked to just
-/// quit: `quits` says whether a process is one of those.
-pub fn drop_if(controller: &Controller, quits: impl Fn(pid_t, Identity) -> bool) {
-    controller
-        .pending_reopen()
-        .borrow_mut()
-        .take_if(|pending| quits(pending.target.pid, pending.target.identity));
+/// quit: `quits` says whether a process is one of those. `true` if it is too
+/// late for that, as macOS is already opening it.
+pub fn drop_if(controller: &Controller, quits: impl Fn(pid_t, Identity) -> bool) -> bool {
+    let mut slot = controller.pending_reopen().borrow_mut();
+    let named = slot
+        .as_ref()
+        .filter(|pending| quits(pending.target.pid, pending.target.identity));
+    let opening = named.map(|pending| pending.opening);
+    if opening == Some(false) {
+        *slot = None;
+    }
+    opening == Some(true)
 }
 
-fn see(target: &Target) -> Seen {
-    let Target {
-        bundle,
-        pid,
-        identity,
-        ..
-    } = target;
-    Seen {
-        // A process that runs another program is still the same process. One
-        // the kernel no longer knows must be gone for macOS too, or opening
-        // the app would only bring the old copy to the front.
-        running: match sys::identity(*pid) {
-            Some(now) => now.unique_id == identity.unique_id,
-            None => is_main_process(*pid, bundle),
-        },
-        open_again: is_open_again(bundle, *identity),
-        bundle_exists: Path::new(bundle).is_dir(),
+/// Whether the very process that was asked to quit is still there.
+fn is_running(target: &Target) -> bool {
+    // A process that runs another program is still the same process. One the
+    // kernel no longer knows must be gone for macOS too, or opening the app
+    // would only bring the old copy to the front.
+    match sys::identity(target.pid) {
+        Some(now) => now.unique_id == target.identity.unique_id,
+        None => is_main_process(target.pid, &target.bundle),
     }
 }
 
 /// Looks at the app that is quitting, and opens it, reports or looks again.
 pub fn check(controller: &Controller) {
-    // Whatever the step is, only a wait puts it back.
-    let Some(pending) = controller.pending_reopen().take() else {
+    // Whatever the step is, only a wait or the opening puts it back.
+    let pending = {
+        let mut slot = controller.pending_reopen().borrow_mut();
+        slot.take_if(|pending| !pending.opening)
+    };
+    let Some(mut pending) = pending else {
         return;
     };
+    let target = &pending.target;
     let step = reopen::step(
         pending.asked,
         pending.deadline_ns,
         sys::clock().total_ns,
-        see(&pending.target),
+        is_running(target),
+        || is_open_again(&target.bundle, target.identity),
+        || may_exist(&target.bundle),
     );
     let Target { name, bundle, .. } = &pending.target;
     let reason = match step {
@@ -197,8 +213,11 @@ pub fn check(controller: &Controller) {
             return;
         }
         Step::Open => {
-            let name = name.clone();
-            updater::open_app(controller, Path::new(bundle), move |controller, error| {
+            let (name, bundle) = (name.clone(), bundle.clone());
+            pending.opening = true;
+            controller.pending_reopen().replace(Some(pending));
+            updater::open_app(controller, Path::new(&bundle), move |controller, error| {
+                controller.pending_reopen().take();
                 controller.refresh_soon();
                 if let Some(error) = error {
                     report(controller, &name, &texts::app_not_opened(error));

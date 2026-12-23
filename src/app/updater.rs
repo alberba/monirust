@@ -35,6 +35,7 @@ use monirust::update::{self, UpdateInfo};
 
 use super::controller::Controller;
 use super::lang::ns;
+use super::reopen;
 use super::whats_new;
 
 const AUTO_KEY: &str = "CheckForUpdatesAutomatically";
@@ -747,6 +748,17 @@ pub fn present_alert(controller: &Controller, style: NSAlertStyle, title: &str, 
 }
 
 fn start_update(controller: &Controller, info: &UpdateInfo) {
+    // Updating ends by quitting this copy, and the reopening with it. None can
+    // start later: the update's own sheet stays open to the end.
+    if reopen::is_pending(controller) {
+        present_alert(
+            controller,
+            NSAlertStyle::Informational,
+            texts::NOT_UPDATED_YET.get(),
+            texts::UPDATE_AFTER_REOPEN.get(),
+        );
+        return;
+    }
     let Some(destination) = update::current_replaceable_bundle() else {
         present_available(controller, info);
         return;
@@ -1113,7 +1125,8 @@ fn open_with(
     configuration: &NSWorkspaceOpenConfiguration,
     done: impl Fn(&Controller, Option<String>) + 'static,
 ) {
-    let url = NSURL::fileURLWithPath(&NSString::from_str(&path_argument(bundle)));
+    // Saying that it is a folder saves looking at the disk, which can wait.
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path_argument(bundle)), true);
     let this = controller.retain();
     let done = Rc::new(done);
     let handler = RcBlock::new(

@@ -9,8 +9,9 @@ use libc::pid_t;
 use monirust::abandoned::{self, QuitOutcome};
 use monirust::group::{self, Kind};
 use monirust::monitor::{Filter, Sort};
+use monirust::reopen::came_back;
 use monirust::sys::{self, Identity, SignalError};
-use monirust::terminate::{ask_app_to_quit, is_main_process};
+use monirust::terminate::{ask_app_to_quit, is_main_process, open_copies};
 use monirust::texts;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
@@ -24,6 +25,7 @@ use super::controller::Controller;
 use super::lang::ns;
 use super::reopen;
 use super::rows::Row;
+use super::updater;
 
 pub enum Target {
     Process {
@@ -69,6 +71,44 @@ impl Target {
                 .any(|(member, known, _)| (*member, *known) == (pid, identity)),
             Target::Group { members, .. } => members.contains(&(pid, identity)),
         }
+    }
+}
+
+/// The main processes, by unique id, that a sheet names when it asks about an
+/// app, to know at the click whether a new copy has replaced them.
+struct NamedApp {
+    name: String,
+    bundle: String,
+    mains: Vec<u64>,
+}
+
+impl NamedApp {
+    fn new(controller: &Controller, row: Row, target: &Target) -> Option<NamedApp> {
+        let state = controller.state();
+        let group = match row {
+            Row::Process(pid) | Row::Holder(pid) => state.monitor.process(pid)?.group,
+            Row::Group(id) => id,
+            Row::Project(_) => return None,
+        };
+        let group = state.monitor.group(group)?;
+        let bundle = group.key.bundle()?;
+        let mains = group
+            .members
+            .iter()
+            .filter_map(|&pid| state.monitor.process(pid))
+            .filter(|process| target.includes(process.pid, process.identity))
+            .filter(|process| is_main_process(process.pid, bundle))
+            .map(|process| process.identity.unique_id)
+            .collect();
+        Some(NamedApp {
+            name: group.name.clone(),
+            bundle: bundle.to_owned(),
+            mains,
+        })
+    }
+
+    fn came_back(&self) -> bool {
+        came_back(&self.mains, &open_copies(&self.bundle))
     }
 }
 
@@ -207,6 +247,7 @@ pub fn confirm_row(controller: &Controller, row: Row) {
     let Some(target) = target(controller, row) else {
         return;
     };
+    let app = NamedApp::new(controller, row, &target);
     let alert = NSAlert::new(controller.mtm());
     let (message, info) = describe(&target);
     alert.setMessageText(&NSString::from_str(&message));
@@ -230,7 +271,21 @@ pub fn confirm_row(controller: &Controller, row: Row) {
             return;
         };
         // The latest order wins: this app is to stay closed.
-        reopen::drop_if(&this, |pid, identity| target.includes(pid, identity));
+        let opening = reopen::drop_if(&this, |pid, identity| target.includes(pid, identity));
+        if let Some(app) = &app
+            && (opening || app.came_back())
+        {
+            // The sheet did not name the new copy, so it is left alone. AppKit
+            // shows this once the sheet has closed.
+            updater::present_alert(
+                &this,
+                NSAlertStyle::Informational,
+                &texts::app_came_back(&app.name),
+                texts::APP_CAME_BACK_INFO.get(),
+            );
+            this.refresh_soon();
+            return;
+        }
         let denied = perform(&target, force);
         this.refresh_soon();
         if denied > 0 {
