@@ -812,10 +812,11 @@ cargo test --locked
 scripts/bundle.sh
 ```
 
-The visual rules live in [DESIGN.md](DESIGN.md). User-facing release notes
-for each version live in [`release-notes/`](release-notes/README.md), where
-their writing rules are documented too. Agents start at [AGENTS.md](AGENTS.md),
-and reviews follow [CODING_STANDARDS.md](CODING_STANDARDS.md).
+How the app looks and behaves, and why, is in [DESIGN.md](DESIGN.md).
+User-facing release notes for each version live in
+[`release-notes/`](release-notes/README.md), where their writing rules are
+documented too. Agents start at [AGENTS.md](AGENTS.md), and reviews follow
+[CODING_STANDARDS.md](CODING_STANDARDS.md).
 
 ## License
 
