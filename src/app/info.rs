@@ -311,7 +311,9 @@ fn open(controller: &Controller, row: Row) {
             }
         });
     });
-    window.beginSheet_completionHandler(&sheet_window, Some(&handler));
+    controller
+        .sheet_window()
+        .beginSheet_completionHandler(&sheet_window, Some(&handler));
     if let Some(name) = ask_manual {
         read_manual(id, name);
     }

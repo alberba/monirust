@@ -90,10 +90,19 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     view.addItem(&NSMenuItem::separatorItem(mtm));
     let hide_macos = add(&view, texts::HIDE_MACOS, sel!(toggleHideMacOS:), "", mtm);
     let hide_apple = add(&view, texts::HIDE_APPLE, sel!(toggleHideApple:), "", mtm);
+    view.addItem(&NSMenuItem::separatorItem(mtm));
+    let show = add(
+        &view,
+        texts::SHOW_IN_MENU_BAR,
+        sel!(toggleMenuBarItem:),
+        "",
+        mtm,
+    );
     // SAFETY: the controller outlives the menu bar.
     unsafe {
         hide_macos.setTarget(Some(target));
         hide_apple.setTarget(Some(target));
+        show.setTarget(Some(target));
     }
     view.addItem(&NSMenuItem::separatorItem(mtm));
     add(&view, texts::GET_INFO, sel!(getInfo:), "i", mtm);

@@ -372,8 +372,7 @@ pub fn open(controller: &Controller) {
         if_open(&closing, |_| OPEN.set(None));
     });
     controller
-        .ui()
-        .window
+        .sheet_window()
         .beginSheet_completionHandler(sheet.window(), Some(&handler));
 }
 
@@ -411,7 +410,7 @@ fn show_reports(controller: &Controller, reports: Option<&[Report]>) {
         None => alert.setInformativeText(&ns(texts::CLEAN_UP_CUT_SHORT)),
     }
     alert.addButtonWithTitle(&ns(texts::OK));
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), None);
 }
 
 fn report_line(report: &Report) -> String {

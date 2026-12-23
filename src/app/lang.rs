@@ -190,7 +190,7 @@ pub fn choose(controller: &Controller, tag: NSInteger) {
         alert.setMessageText(&ns(texts::language_chosen(next.own_name())));
         alert.setInformativeText(&ns(texts::REOPEN_BY_HAND));
         alert.addButtonWithTitle(&ns(texts::OK));
-        alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+        alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), None);
         return;
     };
     alert.setMessageText(&ns(texts::reopen_question(next.own_name())));
@@ -205,7 +205,7 @@ pub fn choose(controller: &Controller, tag: NSInteger) {
             reopen(&this, &bundle);
         }
     });
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), Some(&handler));
 }
 
 /// Opens a new copy of the app and quits this one, which stays if macOS could

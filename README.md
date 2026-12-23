@@ -212,6 +212,8 @@ A monitor should not show up in its own list.
 | CPU, Network view visible | **0.8 %** of one core (release build, 900 pt, default sort; median 0.5 %, 0.0–4.5 % per second) | — |
 | CPU, Energy view visible | **2.3 %** of one core (release build, 900 pt, default sort; 41 MB of memory) | — |
 | CPU, window hidden | **~0 %** of one core (0.01 % in the All view, 0.04 % in the Energy view), only the graphs' counters are read | — |
+| CPU, window closed with the menu bar icon on | **~0 %** of one core (0.01–0.02 %), the same as hidden: nothing is read for the icon | — |
+| CPU, window closed and the icon's menu open | **1.2 %** of one core, only while it is open | — |
 
 <sub>Measured once on an Apple Silicon Mac running a release build with about 680 processes while
 other builds ran on the shared Mac. Your numbers will differ. The figure is the main process.
@@ -219,6 +221,8 @@ The Energy row was measured later, on a busier Mac with about 580 processes, whe
 1.7 % instead of 0.9 %.
 The hidden row was measured over 60 s with the app hidden and about 590 processes; without any hidden
 sampling the same views took 0.004 % and 0.015 %.
+The two rows of the menu bar icon were measured in the All view, twice over 60 s each, with about
+720 processes and the screen locked.
 macOS services that AppKit starts on the app's behalf, and that therefore show in its group, are not
 included: `MTLCompilerService` (the Metal shader compiler), the Safari AutoFill helper started by
 search fields, and `SetStoreUpdateService`.</sub>
@@ -340,6 +344,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | See what a macOS process does | Open the **macOS** group and an area in it, then leave the pointer on the process, or use Get Info |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name (a process also answers to its executable's and to the branch it shows, and a project or an area of macOS to its own) or a PID |
+| Keep monirust in the menu bar | View › Show in Menu Bar, off by default |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | See OrbStack's containers | Open OrbStack's row |
 | Stop a container or all those of a project | Select it, then View › Stop Container… or the right-click menu |
@@ -354,6 +359,13 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Quit processes left behind by closed apps | The toolbar button showing how many, or View › Clean Up… |
 | See what is unknown or starts by itself, and turn it off | View › Clean Up… |
 | Never mark a program as abandoned | Right-click the process row → Never Mark as Abandoned; click again to undo |
+
+**Show in Menu Bar** adds an icon to the menu bar. Its menu says how much CPU and
+memory the Mac is using and which three apps use the most CPU; click one to see it in
+the window. The CPU figures take about a second to measure and show "—" until then.
+While the icon is on, closing the window keeps monirust running: **Open monirust** in
+that menu, the Dock icon or opening the app again bring the window back as you left it.
+**Quit monirust** is in the same menu. While it is off, closing the window quits.
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
 hides every app whose code is signed by Apple (Finder, Safari, Mail, Xcode…),

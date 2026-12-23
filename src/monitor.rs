@@ -13,6 +13,7 @@ use libc::pid_t;
 
 use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
+use crate::busiest::App;
 use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
 use crate::known::{self, Area, Known};
@@ -1045,6 +1046,40 @@ impl Monitor {
         (self.generation > 0).then(|| sys::now_ns().saturating_sub(self.sampled_at))
     }
 
+    /// Brings the processes and their apps up to date without reading a
+    /// figure, for the menu of the menu bar item while the window is out of
+    /// sight. What the window shows stays as it was, and its next sample is a
+    /// baseline, as after [`Monitor::resume`]. Projects wait for that sample.
+    pub fn list_apps(&mut self) {
+        self.resuming = true;
+        self.generation += 1;
+        let now = sys::now_ns();
+        sys::list_pids(&mut self.pids);
+        for index in 0..self.pids.len() {
+            let pid = self.pids[index];
+            let Some(identity) = sys::identity(pid) else {
+                continue;
+            };
+            if let Some(process) = self.processes.get_mut(&pid)
+                && process.identity == identity
+            {
+                process.seen = self.generation;
+                continue;
+            }
+            self.forget(pid);
+            self.discover(pid, identity, now, true, true, Needs::NONE);
+        }
+        self.drop_exited();
+        self.adopt_fresh();
+        self.drop_empty_groups();
+    }
+
+    fn drop_empty_groups(&mut self) {
+        self.groups.retain(|_, group| !group.members.is_empty());
+        let groups = &self.groups;
+        self.by_key.retain(|_, id| groups.contains_key(id));
+    }
+
     fn take_sample(&mut self, needs: Needs, keep_rates: bool) {
         let reads_usage = needs.reads_usage();
         // A view that starts reading usage after one that did not (like a
@@ -1119,9 +1154,7 @@ impl Monitor {
         self.drop_exited();
         self.adopt_fresh();
         self.update_abandonment();
-        self.groups.retain(|_, group| !group.members.is_empty());
-        let groups = &self.groups;
-        self.by_key.retain(|_, id| groups.contains_key(id));
+        self.drop_empty_groups();
         self.update_projects();
         apply_process_network(
             &mut self.processes,
@@ -2228,6 +2261,32 @@ impl Monitor {
     /// Every tracked group, in no particular order.
     pub fn groups(&self) -> impl Iterator<Item = &TrackedGroup> {
         self.groups.values()
+    }
+
+    /// The apps that the visibility options leave in the table, in no
+    /// particular order, with the sum of `cpu` over the members shown. Those
+    /// without a figure are left out.
+    pub fn visible_group_cpu(
+        &self,
+        hidden: Hidden,
+        cpu: impl Fn(&TrackedProcess) -> Option<f32>,
+    ) -> Vec<App> {
+        let of_group = |group: &TrackedGroup| {
+            let apple_group = self.is_apple_group(group, hidden);
+            let sum = group
+                .members
+                .iter()
+                .filter_map(|pid| self.processes.get(pid))
+                .filter(|process| !self.member_hidden(group, process, hidden, apple_group))
+                .filter_map(&cpu)
+                .reduce(|sum, cpu| sum + cpu)?;
+            Some(App {
+                id: group.id,
+                name: Rc::clone(&group.name),
+                cpu: sum,
+            })
+        };
+        self.groups.values().filter_map(of_group).collect()
     }
 
     /// Whether the group's own name passes `filter`, as opposed to only
