@@ -1046,11 +1046,9 @@ define_class!(
                 };
                 let item =
                     NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
-                item.setLabel(&ns(texts::quit_abandoned_label(count)));
-                item.setPaletteLabel(&ns(texts::QUIT_ABANDONED));
-                item.setToolTip(Some(&NSString::from_str(&texts::quit_abandoned_tooltip(
-                    count,
-                ))));
+                item.setLabel(&ns(texts::clean_up_label(count)));
+                item.setPaletteLabel(&ns(texts::CLEAN_UP));
+                item.setToolTip(Some(&NSString::from_str(&texts::clean_up_tooltip(count))));
                 let button = self.make_abandoned_button(count);
                 item.setView(Some(&button));
                 item.setEnabled(!self.is_cleaning_up());
@@ -1485,7 +1483,7 @@ impl Controller {
     fn make_abandoned_button(&self, count: usize) -> Retained<NSButton> {
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             ns_string!("xmark.octagon.fill"),
-            Some(&ns(texts::QUIT_ABANDONED)),
+            Some(&ns(texts::CLEAN_UP)),
         )
         .expect("SF Symbol xmark.octagon.fill");
         image.setSize(NSSize::new(16.0, 16.0));
@@ -1506,9 +1504,7 @@ impl Controller {
         button.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             size, weight,
         )));
-        button.setToolTip(Some(&NSString::from_str(&texts::quit_abandoned_tooltip(
-            count,
-        ))));
+        button.setToolTip(Some(&NSString::from_str(&texts::clean_up_tooltip(count))));
         button.setEnabled(!self.is_cleaning_up());
         button.sizeToFit();
         button
@@ -1550,7 +1546,7 @@ impl Controller {
             );
             return;
         }
-        let tooltip = NSString::from_str(&texts::quit_abandoned_tooltip(count));
+        let tooltip = NSString::from_str(&texts::clean_up_tooltip(count));
         if let Some(button) = self.ivars().abandoned_button.borrow().as_ref().cloned() {
             button.setTitle(&NSString::from_str(&count.to_string()));
             button.setToolTip(Some(&tooltip));
@@ -1558,7 +1554,7 @@ impl Controller {
             button.sizeToFit();
         }
         if let Some(item) = self.ivars().abandoned_item.borrow().as_ref().cloned() {
-            item.setLabel(&ns(texts::quit_abandoned_label(count)));
+            item.setLabel(&ns(texts::clean_up_label(count)));
             item.setToolTip(Some(&tooltip));
             item.setEnabled(!pending);
         }

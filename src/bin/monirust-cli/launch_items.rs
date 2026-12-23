@@ -49,7 +49,9 @@ none of them. Nothing on disk is edited or deleted. Only the current user's
 agents in ~/Library/LaunchAgents can be changed; machine-wide items in
 /Library and Apple's items in /System/Library are refused with distinct exit
 codes, and so is a label that also exists in either protected scope even when
-a user plist uses it. The home directory comes from the user database
+a user plist uses it. A label that is not a plain name (empty, with a slash, a
+space or a control character, or starting with a dash) is refused with reason
+unsafe_label, exit 5: launchctl would read X/anything as X. The home directory comes from the user database
 (getpwuid(getuid())), not $HOME; if the user's LaunchAgents folder resolves
 inside /System/Library or /Library, the command refuses (reason
 untrusted_home, exit 3 or 4); if the home folder cannot be determined or
@@ -67,7 +69,7 @@ JSON (--json), schema_version 1:
                   results[] label, plist, scope, status, reason, message,
                             commands[], applied_commands[], exit_code
                   status: disabled | enabled | refused | not_found | failed
-                  reason: null | machine_wide | apple | plist_mismatch |
+                  reason: null | machine_wide | apple | unsafe_label | plist_mismatch |
                           not_found | launchctl_failed |
                           disable_override_set | enable_override_set
                   commands[] are the planned commands; applied_commands[]

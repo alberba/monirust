@@ -92,6 +92,11 @@ impl Item {
             )
     }
 
+    /// Whether it is stopped by force if it does not close.
+    pub fn may_be_forced(&self) -> bool {
+        self.starts_ticked()
+    }
+
     /// Whether quitting it quits this process.
     pub fn includes(&self, pid: pid_t, identity: Identity) -> bool {
         let same = |process: &Process| (process.pid, process.identity) == (pid, identity);
@@ -253,6 +258,25 @@ pub fn leftovers(abandoned: Vec<Item>, candidates: Vec<Item>) -> Vec<Item> {
     abandoned.into_iter().chain(rest).collect()
 }
 
+/// The rows of Unknown: what is also abandoned is told as such there too, as
+/// its tick is the same in both sections and quitting it may use force.
+pub fn unknown_rows(unknown: Vec<Item>, abandoned: &[Item]) -> Vec<Item> {
+    let as_abandoned = |item: Item| {
+        let same = abandoned.iter().find(|other| other.key() == item.key());
+        same.cloned().unwrap_or(item)
+    };
+    unknown.into_iter().map(as_abandoned).collect()
+}
+
+/// What quitting from a section quits: those of its rows that are ticked, and
+/// nothing of the other sections.
+pub fn ticked(rows: &[Item], ticks: &HashSet<Key>) -> Vec<Item> {
+    rows.iter()
+        .filter(|item| item.blocked.is_none() && ticks.contains(&item.key()))
+        .cloned()
+        .collect()
+}
+
 /// What `monirust-cli unknown` finds.
 pub fn read_unknown() -> Vec<Item> {
     let mut monitor = Monitor::new();
@@ -410,9 +434,12 @@ struct Waiting {
 /// checked again on a fresh look at the Mac. Takes up to [`GRACE`], or less
 /// once everything has closed; not for the main thread.
 pub fn quit(items: &[Item], ignored: &Ignored) -> Vec<Report> {
+    quit_as(items, ignored, &Safety::current())
+}
+
+fn quit_as(items: &[Item], ignored: &Ignored, safety: &Safety) -> Vec<Report> {
     let mut monitor = Monitor::new();
     monitor.refresh(Needs::NONE);
-    let safety = Safety::current();
     let uid = sys::current_uid();
     let mut reports: Vec<Report> = Vec::new();
     let mut waiting = Vec::new();
@@ -425,7 +452,7 @@ pub fn quit(items: &[Item], ignored: &Ignored) -> Vec<Report> {
             .map(TrackedGroup::kind);
         // Started after the fresh look: not what was listed.
         let kind = kind.ok_or(Outcome::Skipped)?;
-        terminate::check(process.pid, process.identity, &info, kind, &safety).map_err(|blocked| {
+        terminate::check(process.pid, process.identity, &info, kind, safety).map_err(|blocked| {
             match blocked {
                 Blocked::Refused(refusal) => Outcome::Refused(refusal),
                 Blocked::Zombie => Outcome::Gone,
@@ -436,7 +463,7 @@ pub fn quit(items: &[Item], ignored: &Ignored) -> Vec<Report> {
 
     // Abandoned ones first: they also count as part of an app that is ticked.
     let (abandoned, others): (Vec<&Item>, Vec<&Item>) =
-        items.iter().partition(|item| item.starts_ticked());
+        items.iter().partition(|item| item.may_be_forced());
     for item in abandoned.into_iter().chain(others) {
         let (processes, by_force, refusal): (&[Process], bool, _) = match &item.subject {
             Subject::Process { process, abandoned } => {
@@ -449,7 +476,7 @@ pub fn quit(items: &[Item], ignored: &Ignored) -> Vec<Report> {
                 let refusal = monitor
                     .groups()
                     .find(|group| group.key.bundle() == Some(bundle))
-                    .and_then(|group| terminate::group_refusal(&group.members, &safety));
+                    .and_then(|group| terminate::group_refusal(&group.members, safety));
                 (members, false, refusal)
             }
         };
@@ -514,7 +541,10 @@ pub fn quit(items: &[Item], ignored: &Ignored) -> Vec<Report> {
         let Process { pid, identity, .. } = report.process;
         // Never a pid that now names another process: `signal` looks again.
         report.outcome = match sys::signal(pid, identity, libc::SIGKILL) {
-            Ok(()) | Err(SignalError::Gone) => Outcome::Quit,
+            Ok(()) => Outcome::Quit,
+            // It runs another program now, which was not listed.
+            Err(SignalError::Gone) if is_running(&report.process) => Outcome::Skipped,
+            Err(SignalError::Gone) => Outcome::Quit,
             Err(error) => failure(error),
         };
     }
@@ -724,5 +754,83 @@ mod tests {
             let items = candidate_items(&monitor, &found);
             assert!(items[0].reasons.starts_with("La app o el terminal"));
         });
+    }
+
+    #[test]
+    fn a_section_quits_only_its_own_ticks() {
+        let make = |pid: pid_t, abandoned, blocked| Item {
+            subject: Subject::Process {
+                process: Process {
+                    pid,
+                    identity: Identity {
+                        unique_id: pid as u64,
+                        version: 1,
+                    },
+                    name: "tool".to_owned(),
+                },
+                abandoned,
+            },
+            owner: None,
+            memory: None,
+            reasons: String::new(),
+            why: String::new(),
+            path: None,
+            signature: None,
+            blocked,
+        };
+        let abandoned = [make(10, true, None), make(11, true, None)];
+        let unknown = unknown_rows(
+            vec![
+                make(11, false, None),
+                make(20, false, None),
+                make(21, false, Some(Blocked::Zombie)),
+            ],
+            &abandoned,
+        );
+        // In both sections: the same tick, and both rows warn of the force.
+        assert!(unknown[0].may_be_forced());
+        assert!(!unknown[1].may_be_forced());
+
+        let ticks: HashSet<Key> = abandoned.iter().chain(&unknown).map(Item::key).collect();
+        let pids = |items: Vec<Item>| -> Vec<pid_t> {
+            let process = |item: Item| match item.subject {
+                Subject::Process { process, .. } => process.pid,
+                Subject::App { .. } => 0,
+            };
+            items.into_iter().map(process).collect()
+        };
+        assert_eq!(pids(ticked(&unknown, &ticks)), [11, 20]);
+        assert_eq!(pids(ticked(&abandoned, &ticks)), [10, 11]);
+        assert!(ticked(&unknown, &HashSet::from([abandoned[0].key()])).is_empty());
+    }
+
+    #[test]
+    fn an_app_that_what_opened_monirust_has_joined_is_refused() {
+        let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        let group = monitor
+            .groups()
+            .find(|group| group.members.contains(&orphan.pid))
+            .expect("grouped with the app that started it");
+        // Only the orphan is listed, so nothing else is quit if this fails.
+        let app = Item {
+            subject: Subject::App {
+                name: group.name.clone(),
+                bundle: group.key.bundle().expect("an app").to_owned(),
+                members: vec![Process {
+                    pid: orphan.pid,
+                    identity: orphan.identity,
+                    name: "orphan".to_owned(),
+                }],
+            },
+            ..item(&orphan, false)
+        };
+        let other = group.members.iter().find(|&&pid| pid != orphan.pid);
+        let mut safety = Safety::current();
+        safety.ancestors.insert(*other.expect("the app itself"));
+        let reports = quit_as(&[app], &Ignored::default(), &safety);
+        assert_eq!(reports[0].outcome, Outcome::Refused(Refusal::Ancestor));
+        assert_eq!(sys::identity(orphan.pid), Some(orphan.identity));
     }
 }

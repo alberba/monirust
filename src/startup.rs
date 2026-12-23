@@ -9,10 +9,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::group::bundle_name;
 use crate::lang::Text;
-use crate::launch_control::{self, Action, HomeError, ListedItem};
+use crate::launch_control::{self, Action, HomeError, Listed, ListedItem};
 use crate::launch_items::{self, Locked, Reason, Refusal, Scope};
 use crate::project;
 use crate::signature::{Signature, SignatureCache};
@@ -116,9 +117,24 @@ pub struct Part {
     pub warning: Option<Text>,
     pub locked: Option<Locked>,
     pub can_change: bool,
+    /// Tells whether its file is still the one that was read.
+    pub digest: u64,
 }
 
 impl Part {
+    /// What identifies it when it is to be changed.
+    pub fn listed(&self) -> Listed {
+        Listed {
+            label: self.label.clone(),
+            plist: self.plist.clone(),
+            digest: self.digest,
+        }
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        self.state == State::OffRunning
+    }
+
     fn is_on(&self) -> bool {
         !matches!(self.state, State::Off | State::OffRunning)
     }
@@ -216,12 +232,27 @@ pub fn pressed(parts: &[Part]) -> Option<(Action, Vec<Part>)> {
     Some((action, parts.cloned().collect()))
 }
 
+/// Those of `asked` that are not as `action` was to leave them, now that the
+/// list has been read again: `launchctl` can succeed on something else.
+pub fn unchanged(action: Action, asked: &[Part], now: &[Thing]) -> Vec<Part> {
+    let is_done = |part: &Part| match action {
+        Action::Disable => matches!(part.state, State::Off | State::OffRunning),
+        Action::Enable => matches!(part.state, State::Running | State::Waiting),
+    };
+    let done = |asked: &&Part| {
+        now.iter()
+            .flat_map(|thing| &thing.parts)
+            .any(|part| part.plist == asked.plist && part.label == asked.label && is_done(part))
+    };
+    asked.iter().filter(|part| !done(part)).cloned().collect()
+}
+
 /// Everything that can start by itself except what is part of macOS. Not for
 /// the main thread.
 pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
     let home = launch_control::current_home()?;
     let scopes = [Scope::UserAgent, Scope::LocalAgent, Scope::LocalDaemon];
-    let listed = launch_control::list(&home, sys::current_uid(), &scopes, may_look);
+    let listed = launch_control::list(&home, sys::current_uid(), &scopes, project::can_read);
     // Whether a label is only the user's takes knowing them all.
     let items = launch_items::discover(&home);
     let mut signatures = SignatureCache::default();
@@ -229,9 +260,10 @@ pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
         .into_iter()
         .map(|listed| Source {
             locked: launch_items::locked(&items, &listed.item),
-            program: look(&listed),
+            program: program_of(&listed),
             opens: opened_app(&listed).and_then(|bundle| {
-                let signature = may_look(&bundle).then(|| signatures.get(&bundle).clone())?;
+                let signature =
+                    project::can_read(&bundle).then(|| signatures.get(&bundle).clone())?;
                 Some((bundle, signature))
             }),
             listed,
@@ -248,16 +280,25 @@ pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
     Ok(things(&sources, &apps))
 }
 
-/// What is part of macOS, as one thing. There are hundreds, and reading who
-/// signed them can take many seconds the first time.
-pub fn read_macos() -> Result<Vec<Thing>, HomeError> {
+/// What is part of macOS, as one thing, without looking at its programs.
+pub fn list_macos() -> Result<Vec<Thing>, HomeError> {
+    macos(|_| false)
+}
+
+/// The same with who signed each program. There are hundreds, and reading them
+/// can take many seconds the first time; it stops early once `cancelled`.
+pub fn read_macos(cancelled: &AtomicBool) -> Result<Vec<Thing>, HomeError> {
+    macos(|path| !cancelled.load(Ordering::Relaxed) && project::can_read(path))
+}
+
+fn macos(may_look: impl Fn(&str) -> bool) -> Result<Vec<Thing>, HomeError> {
     let home = launch_control::current_home()?;
     let scopes = [Scope::SystemAgent, Scope::SystemDaemon];
     let sources: Vec<_> = launch_control::list(&home, sys::current_uid(), &scopes, may_look)
         .into_iter()
         .map(|listed| Source {
             locked: Some(Locked::Refused(Refusal::Apple)),
-            program: look(&listed),
+            program: Program::NotSeen,
             opens: None,
             listed,
         })
@@ -265,36 +306,22 @@ pub fn read_macos() -> Result<Vec<Thing>, HomeError> {
     Ok(things(&sources, &Apps::new()))
 }
 
-/// Whether reading a file asks nothing of the user, wherever it leads.
-fn may_look(path: &str) -> bool {
-    let mut path = PathBuf::from(path);
-    // As many links as macOS itself follows.
-    for _ in 0..32 {
-        if !path.to_str().is_some_and(project::can_look_at) {
-            return false;
-        }
-        let Ok(target) = std::fs::read_link(&path) else {
-            return true;
-        };
-        path = path
-            .parent()
-            .map_or_else(|| target.clone(), |parent| parent.join(&target));
+fn program_of(listed: &ListedItem) -> Program {
+    match listed.item.program.as_deref() {
+        // A name without a folder is looked for by launchd, not from here.
+        Some(program) if listed.checked && program.starts_with('/') => look(Path::new(program)),
+        _ => Program::NotSeen,
     }
-    false
 }
 
-fn look(listed: &ListedItem) -> Program {
-    let Some(program) = listed.item.program.as_deref() else {
-        return Program::NotSeen;
-    };
-    // A name without a folder is looked for by launchd, not from here.
-    if !listed.checked || !program.starts_with('/') {
-        return Program::NotSeen;
-    }
-    match std::fs::File::open(program) {
-        Ok(_) => Program::There,
+/// What the disk says of a program that may be looked at.
+fn look(program: &Path) -> Program {
+    match std::fs::metadata(program) {
+        // Opening something else, such as a pipe, could wait for ever.
+        Ok(metadata) if !metadata.is_file() => Program::NotSeen,
+        Ok(_) if std::fs::File::open(program).is_ok() => Program::There,
         Err(error) if error.kind() == ErrorKind::NotFound => Program::Gone,
-        Err(_) => Program::NotSeen,
+        _ => Program::NotSeen,
     }
 }
 
@@ -334,7 +361,7 @@ fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
         let entries = std::fs::read_dir(folder).into_iter().flatten();
         entries.flatten().map(|entry| entry.path()).collect()
     };
-    let may_look = |path: &Path| path.to_str().is_some_and(may_look);
+    let may_look = |path: &Path| path.to_str().is_some_and(project::can_read);
     let mut paths = Vec::new();
     for path in inside(folder) {
         if is_app(&path) {
@@ -454,7 +481,9 @@ fn part_name(source: &Source) -> String {
         return by_label();
     };
     // As in `shown_program`, what follows a space may be an argument.
-    let is_path = source.program == Program::There || !program.contains(char::is_whitespace);
+    let is_path = source.program == Program::There
+        || item.scope.is_apple()
+        || !program.contains(char::is_whitespace);
     if !is_path || (is_launcher(Some(program)) && !item.scope.is_apple()) {
         return by_label();
     }
@@ -471,16 +500,22 @@ fn part_name(source: &Source) -> String {
     }
 }
 
+/// Whether it is known to be stopped. Something that runs does something,
+/// whatever has become of its file.
+fn is_stopped(listed: &ListedItem) -> bool {
+    listed.state_read && listed.pid.is_none()
+}
+
 /// The one thing about an item that is worth a warning.
 fn warning(source: &Source) -> Option<Text> {
     let listed = &source.listed;
     if listed.item.scope.is_apple() {
         return None;
     }
-    if listed.item.program.is_none() {
+    if listed.item.program.is_none() && is_stopped(listed) {
         return Some(texts::WARN_NO_PROGRAM);
     }
-    if source.program == Program::Gone {
+    if source.program == Program::Gone && is_stopped(listed) {
         return Some(texts::WARN_GONE);
     }
     if matches!(author(source), Author::Script) {
@@ -507,8 +542,13 @@ fn part(source: &Source) -> Part {
         (true, true, Some(_)) => State::OffRunning,
         (true, true, None) => State::Off,
     };
-    let unchecked = (!listed.checked).then_some(texts::PROGRAM_NOT_CHECKED);
-    let reasons = listed.reasons.iter().map(|reason| reason.text());
+    let unchecked = !listed.checked && !listed.item.scope.is_apple();
+    let unchecked = unchecked.then_some(texts::PROGRAM_NOT_CHECKED);
+    let reasons = listed
+        .reasons
+        .iter()
+        .filter(|&&reason| reason != Reason::MissingProgram || is_stopped(listed))
+        .map(|reason| reason.text());
     let signature = match &source.opens {
         Some((_, signature)) => Some(signature),
         None => listed.signature.as_ref(),
@@ -530,6 +570,7 @@ fn part(source: &Source) -> Part {
         warning: warning(source),
         can_change: source.locked.is_none() && listed.state_read,
         locked: source.locked,
+        digest: listed.item.digest,
     }
 }
 
@@ -619,6 +660,7 @@ mod tests {
             program: Some(program.to_owned()),
             arguments: vec![program.to_owned()],
             disabled_in_plist: false,
+            digest: 0,
         };
         Source {
             locked: launch_items::locked(std::slice::from_ref(&item), &item),
@@ -898,5 +940,83 @@ mod tests {
         let mut names = found.remove("T1").unwrap();
         names.sort();
         assert_eq!(names, ["One", "Two"]);
+    }
+
+    #[test]
+    fn what_runs_is_never_said_to_do_nothing() {
+        let mut updated = source(Scope::UserAgent, "com.acme.sync", "/opt/acme/sync", None);
+        updated.listed.pid = Some(7);
+        for disabled in [false, true] {
+            updated.listed.disabled = disabled;
+            assert_eq!(warning(&updated), None);
+            assert_eq!(part(&updated).reasons, "");
+        }
+        updated.listed.item.program = None;
+        assert_eq!(warning(&updated), None);
+        updated.listed.pid = None;
+        assert_eq!(warning(&updated), Some(texts::WARN_NO_PROGRAM));
+        // Nobody said that it is stopped.
+        updated.listed.state_read = false;
+        assert_eq!(warning(&updated), None);
+    }
+
+    #[test]
+    fn a_program_that_cannot_be_read_is_not_gone() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = std::env::temp_dir().join(format!("monirust-look-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let program = folder.join("tool");
+        std::fs::write(&program, "x").unwrap();
+        let allow = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let there = look(&program);
+        allow(&program, 0o000);
+        let closed = look(&program);
+        allow(&folder, 0o000);
+        let hidden = look(&program);
+        allow(&folder, 0o700);
+        let is_folder = look(&folder);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert_eq!(there, Program::There);
+        assert_eq!(closed, Program::NotSeen);
+        assert_eq!(hidden, Program::NotSeen);
+        assert_eq!(is_folder, Program::NotSeen);
+        assert_eq!(look(&program), Program::Gone);
+    }
+
+    #[test]
+    fn a_change_that_did_not_reach_the_item_is_noticed() {
+        let make = |disabled| {
+            let mut source = source(
+                Scope::UserAgent,
+                "a.x",
+                "/opt/acme/tool",
+                signed("T1", "Acme"),
+            );
+            source.listed.disabled = disabled;
+            things(&[source], &Apps::new())
+        };
+        let (on, off) = (make(false), make(true));
+        let asked = &on[0].parts;
+        assert_eq!(unchanged(Action::Disable, asked, &off), []);
+        assert_eq!(unchanged(Action::Disable, asked, &on), asked[..]);
+        assert_eq!(unchanged(Action::Enable, asked, &on), []);
+        assert_eq!(unchanged(Action::Enable, asked, &off), asked[..]);
+        assert_eq!(unchanged(Action::Disable, asked, &[]), asked[..]);
+    }
+
+    #[test]
+    fn an_unsafe_label_is_mine_but_has_no_switch() {
+        let odd = source(
+            Scope::UserAgent,
+            "com.acme.sync/x",
+            "/opt/acme/sync",
+            signed("T1", "Acme"),
+        );
+        let things = things(&[odd], &Apps::new());
+        assert!(things[0].mine);
+        assert_eq!(switch(&things[0].parts), None);
+        assert!(pressed(&things[0].parts).is_none());
     }
 }

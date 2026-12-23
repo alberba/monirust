@@ -427,10 +427,11 @@ listed is no proof that something should be quit.
   Settings are not listed.
 
 Only the abandoned processes start ticked, and nothing is quit until you click
-**Quit Ticked**. monirust then checks each ticked process again, skips any that
+**Quit Ticked**, which quits only what is ticked in the section you see.
+monirust then checks each ticked process again, skips any that
 is no longer the one listed, asks the rest to quit, and says what happened to
 each. Only an abandoned one is stopped by force, if it has not closed after a
-few seconds. The button with an *i* in each row (⌘I) shows the technical
+few seconds, and its row says so beforehand. The button with an *i* in each row (⌘I) shows the technical
 details. No file is ever changed or deleted. The lists are those of
 `monirust-cli candidates`, `unknown` and `launch-items`.
 
@@ -511,7 +512,10 @@ cannot be determined it stops with `home_unavailable` (exit 1). `disable` and `e
 `bootout`/`bootstrap`; no file is edited or deleted, and `enable` reverses
 `disable`. Machine-wide items in `/Library` and Apple's items in
 `/System/Library` are listed (Apple's with `--all`) but refused for changes
-with distinct exit codes (3 and 4; see `launch-items --help`), and a label that
+with distinct exit codes (3 and 4; see `launch-items --help`). A label that is
+not a plain name (empty, with a slash, a space or a control character, or
+starting with a dash) is refused with reason `unsafe_label` (exit 5), because
+`launchctl` would act on another item: it reads `X/anything` as `X`. A label that
 also exists in either protected scope is refused even when a user plist uses
 it. Before changing a loaded job, `launch-items` checks that `launchctl print
 gui/<uid>/<label>` reports the user's plist (canonicalised); otherwise it

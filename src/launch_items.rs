@@ -2,6 +2,7 @@
 //! flagging their programs and deciding which ones may be changed.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
 use crate::lang::Text;
@@ -105,6 +106,8 @@ pub struct LaunchItem {
     pub program: Option<String>,
     pub arguments: Vec<String>,
     pub disabled_in_plist: bool,
+    /// Tells whether the file has changed since it was read.
+    pub digest: u64,
 }
 
 /// Parses one launchd property list. Returns `None` when the data is not a
@@ -125,7 +128,14 @@ pub fn parse_plist(plist: &str, scope: Scope, data: &[u8]) -> Option<LaunchItem>
         program,
         arguments,
         disabled_in_plist,
+        digest: digest(data),
     })
+}
+
+fn digest(data: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Finds the scope of a property list path, when it is in one of the known
@@ -346,6 +356,9 @@ pub enum Refusal {
     MachineWide,
     /// `/System/Library/...`: Apple's own launch items.
     Apple,
+    /// The user's own, but its label is not a plain name, and `launchctl`
+    /// could take it for another item: it reads `X/anything` as `X`.
+    UnsafeLabel,
 }
 
 impl Refusal {
@@ -353,6 +366,7 @@ impl Refusal {
         match self {
             Refusal::MachineWide => "machine_wide",
             Refusal::Apple => "apple",
+            Refusal::UnsafeLabel => "unsafe_label",
         }
     }
 
@@ -360,6 +374,7 @@ impl Refusal {
         match self {
             Refusal::MachineWide => 3,
             Refusal::Apple => 4,
+            Refusal::UnsafeLabel => 5,
         }
     }
 }
@@ -373,6 +388,19 @@ pub fn refusal(scope: Scope) -> Option<Refusal> {
     } else {
         None
     }
+}
+
+/// Whether `launchctl` takes `label` whole, as one component of the target
+/// `gui/<uid>/<label>`.
+fn is_plain_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.contains(|c: char| c == '/' || c.is_whitespace() || c.is_control())
+}
+
+/// Why `item` may not be changed, whatever others there are.
+pub fn item_refusal(item: &LaunchItem) -> Option<Refusal> {
+    refusal(item.scope).or_else(|| (!is_plain_label(&item.label)).then_some(Refusal::UnsafeLabel))
 }
 
 /// What `disable` or `enable` may do with a label.
@@ -413,7 +441,10 @@ pub fn resolve<'a>(items: &'a [LaunchItem], label: &str) -> Resolution<'a> {
         return Resolution::Refused(Refusal::MachineWide, item);
     }
     if let Some(item) = user_agent {
-        return Resolution::Allowed(item);
+        return match item_refusal(item) {
+            Some(refusal) => Resolution::Refused(refusal, item),
+            None => Resolution::Allowed(item),
+        };
     }
     Resolution::NotFound
 }
@@ -430,7 +461,7 @@ pub enum Locked {
 /// Whether [`resolve`] would not take `item` for its label among `items`,
 /// which must cover every scope.
 pub fn locked(items: &[LaunchItem], item: &LaunchItem) -> Option<Locked> {
-    if let Some(refusal) = refusal(item.scope) {
+    if let Some(refusal) = item_refusal(item) {
         return Some(Locked::Refused(refusal));
     }
     match resolve(items, &item.label) {
@@ -552,6 +583,7 @@ mod tests {
             program: Some("/bin/sleep".to_owned()),
             arguments: vec!["/bin/sleep".to_owned()],
             disabled_in_plist: false,
+            digest: 0,
         }
     }
 
@@ -949,5 +981,40 @@ gui/501 = {
         let found = discover_in(home.to_str().unwrap(), &[Scope::UserAgent]);
         assert!(found.is_empty(), "a symlink in the user folder is skipped");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_label_that_launchctl_could_misread_is_refused() {
+        for label in [
+            "a/b", "/a", "a/", "a b", "a\tb", "a\nb", "a\u{0}b", "-k", "",
+        ] {
+            let items = [item(label, Scope::UserAgent)];
+            assert!(
+                matches!(
+                    resolve(&items, label),
+                    Resolution::Refused(Refusal::UnsafeLabel, _)
+                ),
+                "{label:?}"
+            );
+            assert_eq!(
+                locked(&items, &items[0]),
+                Some(Locked::Refused(Refusal::UnsafeLabel)),
+                "{label:?}"
+            );
+        }
+        let items = [item("com.example.tool-2_x", Scope::UserAgent)];
+        assert_eq!(locked(&items, &items[0]), None);
+    }
+
+    #[test]
+    fn a_label_that_something_else_uses_is_locked() {
+        let mut twin = item("shared", Scope::UserAgent);
+        twin.plist = "/elsewhere/second.plist".to_owned();
+        let mine = item("shared", Scope::UserAgent);
+        let items = [mine.clone(), twin.clone()];
+        assert_eq!(locked(&items, &mine), None);
+        assert_eq!(locked(&items, &twin), Some(Locked::SharedLabel));
+        let items = [mine.clone(), item("shared", Scope::LocalDaemon)];
+        assert_eq!(locked(&items, &mine), Some(Locked::SharedLabel));
     }
 }

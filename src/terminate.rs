@@ -336,4 +336,30 @@ mod tests {
         );
         assert_eq!(group_refusal(&[10, 11], &safety), None);
     }
+
+    #[test]
+    fn a_process_that_is_not_the_one_listed_is_not_quit() {
+        let pid = sys::short_info(std::process::id() as pid_t)
+            .map(|info| info.ppid)
+            .expect("has a parent");
+        let identity = sys::identity(pid).expect("the parent is running");
+        let info = sys::short_info(pid).expect("the parent is running");
+        let nobody = Safety {
+            uid: info.uid,
+            pid: 0,
+            ancestors: HashSet::new(),
+        };
+        let check = |identity| check(pid, identity, &info, Kind::Other, &nobody);
+        assert_eq!(check(identity), Ok(()));
+        let later = Identity {
+            version: identity.version.wrapping_add(1),
+            ..identity
+        };
+        assert_eq!(check(later), Err(Blocked::Changed));
+        let other = Identity {
+            unique_id: identity.unique_id.wrapping_add(1),
+            ..identity
+        };
+        assert_eq!(check(other), Err(Blocked::Changed));
+    }
 }

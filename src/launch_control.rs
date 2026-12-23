@@ -182,7 +182,7 @@ pub fn list(
                 .get(&item.label)
                 .copied()
                 .unwrap_or(item.disabled_in_plist);
-            let can_disable = rules::refusal(item.scope).is_none();
+            let can_disable = rules::item_refusal(&item).is_none();
             ListedItem {
                 item,
                 signature,
@@ -279,6 +279,59 @@ pub fn change(
     Ok(evaluate_mutations(
         action, labels, dry_run, &items, uid, &mut state, &home,
     ))
+}
+
+/// An item as it was shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub label: String,
+    pub plist: String,
+    pub digest: u64,
+}
+
+/// Like [`change`] for items that were listed before: if any of them could not
+/// be changed or is not what it was, contents of its file included, nothing is.
+pub fn change_listed(
+    action: Action,
+    listed: &[Listed],
+    dry_run: bool,
+) -> Result<Vec<ActionResult>, HomeError> {
+    let home = current_home()?;
+    let uid = sys::current_uid();
+    let items = rules::discover(&home);
+    let mut state = load_state(uid);
+    Ok(evaluate_listed(
+        action, listed, dry_run, &items, uid, &mut state, &home,
+    ))
+}
+
+fn evaluate_listed(
+    action: Action,
+    listed: &[Listed],
+    dry_run: bool,
+    items: &[LaunchItem],
+    uid: u32,
+    state: &mut LaunchctlState,
+    home: &str,
+) -> Vec<ActionResult> {
+    let labels: Vec<_> = listed.iter().map(|listed| listed.label.clone()).collect();
+    let mut preview = evaluate_mutations(action, &labels, true, items, uid, state, home);
+    for (result, listed) in preview.iter_mut().zip(listed) {
+        let is_same = items.iter().any(|item| {
+            item.label == listed.label && item.plist == listed.plist && item.digest == listed.digest
+        });
+        if result.exit_code == 0 && (!is_same || result.plist.as_ref() != Some(&listed.plist)) {
+            result.message = format!("refused: {} has changed since it was listed", listed.plist);
+            result.status = "refused";
+            result.reason = Some("changed_since_listed");
+            result.exit_code = 1;
+            result.commands.clear();
+        }
+    }
+    if dry_run || preview.iter().any(|result| result.exit_code != 0) {
+        return preview;
+    }
+    evaluate_mutations(action, &labels, false, items, uid, state, home)
 }
 
 fn evaluate_mutations(
@@ -482,6 +535,11 @@ fn refused_result(item: &LaunchItem, refusal: Refusal) -> ActionResult {
     let reason = match refusal {
         Refusal::MachineWide => format!("'{}' is machine-wide ({})", item.label, item.plist),
         Refusal::Apple => format!("'{}' is Apple's launch item ({})", item.label, item.plist),
+        Refusal::UnsafeLabel => format!(
+            "'{}' is not a plain label, and launchctl could take it for another item ({})",
+            item.label.escape_debug(),
+            item.plist
+        ),
     };
     ActionResult {
         label: item.label.clone(),
@@ -812,5 +870,77 @@ mod tests {
             "{}",
             result.message
         );
+    }
+
+    #[test]
+    fn a_label_with_a_path_is_refused_without_commands() {
+        let home = TempHome::new();
+        write_agent(&home, "odd.plist", "com.monirust.test.odd/x");
+        let items = rules::discover_in(home.text(), &[Scope::UserAgent]);
+        let results = evaluate_mutations(
+            Action::Disable,
+            &["com.monirust.test.odd/x".to_owned()],
+            true,
+            &items,
+            sys::current_uid(),
+            &mut empty_state(),
+            home.text(),
+        );
+        assert_eq!(results[0].status, "refused");
+        assert_eq!(results[0].reason, Some("unsafe_label"));
+        assert_eq!(results[0].exit_code, 5);
+        assert!(results[0].commands.is_empty());
+        let listed = list(home.text(), sys::current_uid(), &[Scope::UserAgent], |_| {
+            true
+        });
+        assert!(!listed[0].can_disable);
+    }
+
+    #[test]
+    fn nothing_changes_if_a_file_is_not_the_one_listed() {
+        let home = TempHome::new();
+        let label = "com.monirust.test.listed";
+        let path = write_agent(&home, "listed.plist", label);
+        write_agent(&home, "other.plist", "com.monirust.test.other");
+        let read = || rules::discover_in(home.text(), &[Scope::UserAgent]);
+        let before: Vec<_> = read()
+            .into_iter()
+            .map(|item| Listed {
+                label: item.label,
+                plist: item.plist,
+                digest: item.digest,
+            })
+            .collect();
+        // Only dry runs: a rule that fails must not reach launchctl.
+        let evaluate = |listed: &[Listed]| {
+            let uid = sys::current_uid();
+            let state = &mut empty_state();
+            evaluate_listed(
+                Action::Enable,
+                listed,
+                true,
+                &read(),
+                uid,
+                state,
+                home.text(),
+            )
+        };
+        let refused = |results: &[ActionResult]| {
+            let reasons = results.iter().map(|result| result.reason);
+            reasons.collect::<Vec<_>>()
+        };
+        assert_eq!(refused(&evaluate(&before)), [None, None]);
+
+        let mut moved = before.clone();
+        moved[0].plist.push('x');
+        let changed = Some("changed_since_listed");
+        assert_eq!(refused(&evaluate(&moved)), [changed, None]);
+
+        // Same label and program: only an argument differs.
+        let text = fs::read_to_string(&path).unwrap().replace("300", "301");
+        fs::write(&path, text).unwrap();
+        let results = evaluate(&before);
+        assert_eq!(refused(&results), [changed, None]);
+        assert!(results[0].commands.is_empty());
     }
 }

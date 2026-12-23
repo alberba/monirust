@@ -11,12 +11,15 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use block2::RcBlock;
 use monirust::cleanup::{self, Item, Key, Report, Subject};
 use monirust::lang::Text;
 use monirust::launch_control::{self, Action, ActionResult, HomeError};
-use monirust::launch_items::Locked;
+use monirust::launch_items::{Locked, Refusal};
 use monirust::startup::{self, Id, Part, Thing};
 use monirust::texts;
 use objc2::rc::{Retained, autoreleasepool};
@@ -58,6 +61,10 @@ const INDENT: f64 = 20.0;
 /// The first line of a row and the space around its lines.
 const ROW_BASE: f64 = 26.0;
 const DETAILS_WIDTH: f64 = 440.0;
+/// How often, and how many times, something turned off that is still running
+/// is looked at again. macOS gives it 20 seconds unless its file says more.
+const STOPPING_WAIT: Duration = Duration::from_secs(4);
+const STOPPING_LOOKS: u32 = 10;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Section {
@@ -169,8 +176,14 @@ fn read_installed() -> Result<Vec<Thing>, Text> {
     startup::read_installed().map_err(|error| home_text(&error))
 }
 
-fn read_macos() -> Result<Vec<Thing>, Text> {
-    startup::read_macos().map_err(|error| home_text(&error))
+/// What is part of macOS; who signed each program only with `signed`, which
+/// takes long and stops once the flag in it is set.
+fn read_macos(signed: Option<&AtomicBool>) -> Result<Vec<Thing>, Text> {
+    match signed {
+        Some(cancelled) => startup::read_macos(cancelled),
+        None => startup::list_macos(),
+    }
+    .map_err(|error| home_text(&error))
 }
 
 fn home_text(error: &HomeError) -> Text {
@@ -188,20 +201,14 @@ struct Change {
     /// What the user pressed, by its name.
     name: String,
     parts: Vec<Part>,
+    /// How many parts it has, changed or not.
+    of: usize,
 }
 
 impl Change {
     fn run(&self, dry_run: bool) -> Result<Vec<ActionResult>, HomeError> {
-        let labels: Vec<_> = self.parts.iter().map(|part| part.label.clone()).collect();
-        launch_control::change(self.action, &labels, dry_run)
-    }
-
-    /// Whether everything would change, and from the files that were listed.
-    fn is_as_listed(&self, results: &[ActionResult]) -> bool {
-        results.len() == self.parts.len()
-            && results.iter().zip(&self.parts).all(|(result, part)| {
-                result.exit_code == 0 && result.plist.as_ref() == Some(&part.plist)
-            })
+        let listed: Vec<_> = self.parts.iter().map(Part::listed).collect();
+        launch_control::change_listed(self.action, &listed, dry_run)
     }
 
     /// What to say when it did not work.
@@ -224,13 +231,13 @@ impl Change {
                 }
             })
             .collect();
-        if failed.is_empty() {
-            // Allowed, but from another file than the one listed.
-            texts::ITEM_MISMATCH.to_string()
-        } else {
-            failed.join("\n\n")
-        }
+        failed.join("\n\n")
     }
+}
+
+/// Whether all of it was changed, or would be.
+fn all_done(results: Option<&Result<Vec<ActionResult>, HomeError>>) -> bool {
+    matches!(results, Some(Ok(results)) if results.iter().all(|result| result.exit_code == 0))
 }
 
 fn failure_text(result: &ActionResult) -> String {
@@ -239,6 +246,8 @@ fn failure_text(result: &ActionResult) -> String {
         Some("enable_override_set") => texts::ITEM_HALF_ON,
         Some("machine_wide" | "apple" | "plist_mismatch") => texts::ITEM_MISMATCH,
         Some("not_found") => texts::ITEM_GONE,
+        Some("changed_since_listed") => texts::ITEM_CHANGED,
+        Some("unsafe_label") => texts::ITEM_UNSAFE_LABEL,
         _ => texts::ITEM_NOT_CHANGED,
     };
     match &result.detail {
@@ -330,6 +339,7 @@ pub fn open(controller: &Controller) {
         )
     };
     let sheet = CleanUp::new(controller, abandoned.clone());
+    let forced = abandoned.clone();
     OPEN.set(Some(sheet.clone()));
 
     let this = sheet.clone();
@@ -345,16 +355,19 @@ pub fn open(controller: &Controller) {
     let this = sheet.clone();
     in_background(cleanup::read_unknown, move |read| {
         if_open(&this, |sheet| {
-            let read = read.ok_or(texts::CLEAN_UP_NOT_READ);
+            let read = read
+                .map(|unknown| cleanup::unknown_rows(unknown, &forced))
+                .ok_or(texts::CLEAN_UP_NOT_READ);
             sheet.ivars().unknown.borrow_mut().finish(read);
             sheet.show(Section::Unknown);
         });
     });
-    sheet.read_startup();
-    sheet.read_macos();
+    sheet.read_startup(None);
+    sheet.read_macos(false);
 
     let closing = sheet.clone();
     let handler = RcBlock::new(move |_response: NSModalResponse| {
+        closing.ivars().closed.store(true, Ordering::Relaxed);
         if_open(&closing, |_| OPEN.set(None));
     });
     controller
@@ -486,11 +499,17 @@ struct Ivars {
     startup: RefCell<List<Thing>>,
     /// What Startup lists of macOS, which takes longer and does not change.
     macos: RefCell<List<Thing>>,
+    /// Whether it is being read who signed the programs of macOS, or has been.
+    /// Only for a user who opens that row.
+    signing: Cell<bool>,
+    signed: Cell<bool>,
+    /// Stops what is still being read once the sheet has closed.
+    closed: Arc<AtomicBool>,
     /// The things of Startup whose parts are shown.
     open: RefCell<HashSet<Id>>,
     /// The rows of Startup, as the table has them.
     rows: RefCell<Vec<Row>>,
-    /// Shared by both lists, as a process can be in the two.
+    /// By process and not by row: one that is in both lists is ticked in both.
     ticks: RefCell<HashSet<Key>>,
     /// The switch that was pressed; no other can be until the list is read.
     changing: RefCell<Option<Change>>,
@@ -599,6 +618,9 @@ impl CleanUp {
             startup: RefCell::new(List::reading(Vec::new())),
             ticks: RefCell::new(ticks),
             macos: RefCell::new(List::reading(Vec::new())),
+            signing: Cell::new(false),
+            signed: Cell::new(false),
+            closed: Arc::default(),
             open: RefCell::default(),
             rows: RefCell::default(),
             changing: RefCell::new(None),
@@ -655,40 +677,102 @@ impl CleanUp {
         }
     }
 
-    /// Reads what is installed, again after a change.
-    fn read_startup(&self) {
+    /// Reads what is installed, again after a change. Then what is shown must be
+    /// what was changed, and what has not stopped yet is looked at again.
+    fn read_startup(&self, changed: Option<Change>) {
         let this = self.retain();
         in_background(read_installed, move |read| {
             if_open(&this, |sheet| {
-                let mut read = read.unwrap_or(Err(texts::CLEAN_UP_NOT_READ));
-                if let Ok(things) = &mut read {
-                    things.extend(sheet.ivars().macos.borrow().rows.iter().cloned());
-                }
-                sheet.ivars().startup.borrow_mut().finish(read);
+                let read = read.unwrap_or(Err(texts::CLEAN_UP_NOT_READ));
+                let left = match (&changed, &read) {
+                    (Some(change), Ok(now)) => {
+                        startup::unchanged(change.action, &change.parts, now)
+                    }
+                    _ => Vec::new(),
+                };
                 sheet.ivars().changing.replace(None);
-                sheet.show(Section::Startup);
+                sheet.show_installed(read);
+                if let Some(change) = changed.filter(|_| !left.is_empty()) {
+                    let names: Vec<_> = left.iter().map(|part| part.name.as_str()).collect();
+                    let info = texts::still_as_it_was(names.join(", "));
+                    sheet.say_unchanged(&change, &info);
+                }
+                sheet.wait_for_stopping(STOPPING_LOOKS);
             });
         });
     }
 
-    fn read_macos(&self) {
+    fn show_installed(&self, mut read: Result<Vec<Thing>, Text>) {
+        if let Ok(things) = &mut read {
+            things.extend(self.ivars().macos.borrow().rows.iter().cloned());
+        }
+        self.ivars().startup.borrow_mut().finish(read);
+        self.show(Section::Startup);
+    }
+
+    /// Looks again in a while, up to `looks` times, if something that was
+    /// turned off is still running: macOS stops it by force in the end.
+    fn wait_for_stopping(&self, looks: u32) {
+        let is_stopping = self
+            .ivars()
+            .startup
+            .borrow()
+            .rows
+            .iter()
+            .any(|thing| thing.mine && thing.parts.iter().any(Part::is_stopping));
+        if !is_stopping || looks == 0 {
+            return;
+        }
         let this = self.retain();
-        in_background(read_macos, move |read| {
-            if_open(&this, |sheet| {
-                let read = read.unwrap_or(Err(texts::CLEAN_UP_NOT_READ));
-                {
-                    let mut macos = sheet.ivars().macos.borrow_mut();
-                    macos.finish(read);
-                    let mut startup = sheet.ivars().startup.borrow_mut();
-                    // Goes last, as in the order of `startup::things`. If the
-                    // rest is not there yet, it brings this in.
-                    if !startup.reading && startup.error.is_none() {
-                        startup.rows.extend(macos.rows.iter().cloned());
+        in_background(
+            || {
+                std::thread::sleep(STOPPING_WAIT);
+                read_installed()
+            },
+            move |read| {
+                if_open(&this, |sheet| {
+                    // A switch pressed meanwhile reads the list by itself.
+                    if sheet.ivars().changing.borrow().is_some() {
+                        return;
                     }
-                }
-                sheet.show(Section::Startup);
-            });
-        });
+                    if let Some(Ok(things)) = read {
+                        sheet.show_installed(Ok(things));
+                    }
+                    sheet.wait_for_stopping(looks - 1);
+                });
+            },
+        );
+    }
+
+    /// Lists what is part of macOS, or finds out who signed it.
+    fn read_macos(&self, signed: bool) {
+        let closed = self.ivars().closed.clone();
+        let this = self.retain();
+        in_background(
+            move || read_macos(signed.then_some(&*closed)),
+            move |read| {
+                if_open(&this, |sheet| {
+                    let ivars = sheet.ivars();
+                    let read = read.unwrap_or(Err(texts::CLEAN_UP_NOT_READ));
+                    if signed {
+                        ivars.signing.set(false);
+                        ivars.signed.set(read.is_ok());
+                    }
+                    if !signed || read.is_ok() {
+                        let mut macos = ivars.macos.borrow_mut();
+                        macos.finish(read);
+                        let mut startup = ivars.startup.borrow_mut();
+                        // Goes last, as in the order of `startup::things`. If
+                        // the rest is not there yet, it brings this in.
+                        if !startup.reading && startup.error.is_none() {
+                            startup.rows.retain(|thing| thing.id != Id::MacOs);
+                            startup.rows.extend(macos.rows.iter().cloned());
+                        }
+                    }
+                    sheet.show(Section::Startup);
+                });
+            },
+        );
     }
 
     /// Opens or closes the selected row of Startup, or else goes to the section
@@ -764,7 +848,7 @@ impl CleanUp {
         views.ticked.setHidden(!quits);
         views.quit.setHidden(!quits);
         self.lay_out(section);
-        if reading {
+        if reading || (section == Section::Startup && self.ivars().signing.get()) {
             // SAFETY: the sender is not used.
             unsafe { views.spinner.startAnimation(None) };
         } else {
@@ -814,27 +898,25 @@ impl CleanUp {
             .setFrameOrigin(NSPoint::new(right - width, BOTTOM));
     }
 
+    /// Says how many rows of this section are ticked, as only those are quit.
     fn show_ticks(&self) {
         let views = self.views();
-        let count = self.ivars().ticks.borrow().len();
+        let count = self.ticked_items().len();
         views
             .ticked
             .setStringValue(&NSString::from_str(&texts::ticked(count)));
         views.quit.setEnabled(count > 0);
     }
 
-    /// What was ticked, once each, abandoned processes as such.
+    /// What is ticked in the section on screen.
     fn ticked_items(&self) -> Vec<Item> {
-        let mut ticks = self.ivars().ticks.borrow().clone();
-        let leftovers = self.ivars().leftovers.borrow();
-        let unknown = self.ivars().unknown.borrow();
-        leftovers
-            .rows
-            .iter()
-            .chain(&unknown.rows)
-            .filter(|item| ticks.remove(&item.key()))
-            .cloned()
-            .collect()
+        match self.ivars().section.get() {
+            Section::Startup => Vec::new(),
+            section => cleanup::ticked(
+                &self.items(section).borrow().rows,
+                &self.ivars().ticks.borrow(),
+            ),
+        }
     }
 
     /// Ticks or unticks a row, or presses its switch.
@@ -898,6 +980,7 @@ impl CleanUp {
         let Some((id, was_open)) = self.group(row) else {
             return;
         };
+        let id_opened = id.clone();
         {
             let mut open = self.ivars().open.borrow_mut();
             if was_open {
@@ -905,6 +988,11 @@ impl CleanUp {
             } else {
                 open.insert(id);
             }
+        }
+        let ivars = self.ivars();
+        if id_opened == Id::MacOs && !was_open && !ivars.signed.get() && !ivars.signing.get() {
+            ivars.signing.set(true);
+            self.read_macos(true);
         }
         self.show(Section::Startup);
         self.select_row(row);
@@ -959,6 +1047,7 @@ impl CleanUp {
         let Some((name, parts)) = self.named_parts(row) else {
             return;
         };
+        let of = parts.len();
         let Some((action, parts)) = startup::pressed(&parts) else {
             self.toggle_open(row);
             return;
@@ -967,6 +1056,7 @@ impl CleanUp {
             action,
             name,
             parts,
+            of,
         };
         // The switches wait, this one where the user has put it.
         self.ivars().changing.replace(Some(change.clone()));
@@ -976,13 +1066,12 @@ impl CleanUp {
         in_background(
             move || asked.run(true),
             move |preview| {
-                if_open(&this, |sheet| match &preview {
-                    Some(Ok(results)) if change.is_as_listed(results) => {
+                if_open(&this, |sheet| {
+                    if all_done(preview.as_ref()) {
                         sheet.confirm_change(change);
-                    }
-                    _ => {
-                        sheet.say_unchanged(&change, preview.as_ref());
-                        sheet.read_startup();
+                    } else {
+                        sheet.say_unchanged(&change, &change.failure_text(preview.as_ref()));
+                        sheet.read_startup(None);
                     }
                 });
             },
@@ -1004,8 +1093,11 @@ impl CleanUp {
             ),
         };
         let mut info = info.to_string();
-        if change.parts.len() > 1 {
-            info = format!("{} {info}", texts::all_parts_change(change.parts.len()));
+        if change.of > 1 {
+            info = format!(
+                "{} {info}",
+                texts::parts_change(change.parts.len(), change.of)
+            );
         }
         alert.setMessageText(&NSString::from_str(&question));
         alert.setInformativeText(&NSString::from_str(&info));
@@ -1032,38 +1124,32 @@ impl CleanUp {
         in_background(
             move || asked.run(false),
             move |results| {
-                let done = matches!(&results, Some(Ok(results))
-                    if results.iter().all(|result| result.exit_code == 0));
+                let done = all_done(results.as_ref());
                 if !done {
-                    this.say_unchanged(&change, results.as_ref());
+                    this.say_unchanged(&change, &change.failure_text(results.as_ref()));
                 }
                 // Shows what launchd says now, whatever happened.
-                if_open(&this, CleanUp::read_startup);
+                if_open(&this, |sheet| sheet.read_startup(done.then_some(change)));
             },
         );
     }
 
     /// Says why something was not turned off or on, over this sheet or, if it
     /// has been closed, over the window.
-    fn say_unchanged(
-        &self,
-        change: &Change,
-        results: Option<&Result<Vec<ActionResult>, HomeError>>,
-    ) {
+    fn say_unchanged(&self, change: &Change, info: &str) {
         let title = match change.action {
             Action::Disable => texts::not_turned_off(&change.name),
             Action::Enable => texts::not_turned_on(&change.name),
         };
-        let info = change.failure_text(results);
         if self.window().sheetParent().is_none() {
             let controller = &self.ivars().controller;
-            updater::present_alert(controller, NSAlertStyle::Warning, &title, &info);
+            updater::present_alert(controller, NSAlertStyle::Warning, &title, info);
             return;
         }
         let alert = NSAlert::new(self.mtm());
         alert.setAlertStyle(NSAlertStyle::Warning);
         alert.setMessageText(&NSString::from_str(&title));
-        alert.setInformativeText(&NSString::from_str(&info));
+        alert.setInformativeText(&NSString::from_str(info));
         alert.addButtonWithTitle(&ns(texts::OK));
         alert.beginSheetModalForWindow_completionHandler(self.window(), None);
     }
@@ -1130,6 +1216,11 @@ impl CleanUp {
             if has_warning {
                 lines = 2.0;
             }
+        } else if let Ok(index) = usize::try_from(row) {
+            let list = self.items(self.ivars().section.get()).borrow();
+            if list.rows.get(index).is_some_and(Item::may_be_forced) {
+                lines = 2.0;
+            }
         }
         ROW_BASE + lines * TEXT_LINE
     }
@@ -1174,12 +1265,23 @@ impl CleanUp {
 
     fn item_cell(&self, mut cell: RowView, item: &Item, row: NSInteger) -> Retained<NSView> {
         let mtm = self.mtm();
-        let memory = self.ivars().controller.state().memory_text(item.memory);
         let name = item_name(item);
-        let title = format!("{name} — {memory}");
+        let title = if item.memory.is_some() {
+            let memory = self.ivars().controller.state().memory_text(item.memory);
+            format!("{name} — {memory}")
+        } else {
+            name.clone()
+        };
         let line = match item.blocked {
             Some(blocked) => cleanup::blocked_text(blocked).to_string(),
             None => item.why.clone(),
+        };
+        let force = item
+            .may_be_forced()
+            .then(|| texts::MAY_BE_FORCED.to_string());
+        let help = match &force {
+            Some(force) => format!("{line}. {force}"),
+            None => line.clone(),
         };
         cell.add_details_button(self, &name, row);
         // SAFETY: `pressRow:` takes the button as its sender.
@@ -1203,7 +1305,7 @@ impl CleanUp {
         } else {
             NSControlStateValueOff
         });
-        button.setAccessibilityHelp(Some(&NSString::from_str(&line)));
+        button.setAccessibilityHelp(Some(&NSString::from_str(&help)));
         if item.blocked.is_some() {
             // A dimmed title would be hard to read, and the name still matters.
             button.setTitle(ns_string!(""));
@@ -1217,6 +1319,9 @@ impl CleanUp {
             cell.add(&button, 0.0);
         }
         cell.line(&line, 0, INDENT);
+        if let Some(force) = &force {
+            cell.line(force, 1, INDENT);
+        }
         cell.finish(facts_text(&item_facts(item), "\n"))
     }
 
@@ -1467,10 +1572,10 @@ fn header_cell(cell: RowView, mine: bool, any: bool) -> Retained<NSView> {
 /// What needs saying of a part: a warning, or why it cannot be changed if the
 /// header does not say it.
 fn part_warning(part: &Part) -> Option<Text> {
-    if part.locked == Some(Locked::SharedLabel) {
-        Some(texts::ITEM_SHARED_LABEL)
-    } else {
-        part.warning
+    match part.locked {
+        Some(Locked::SharedLabel) => Some(texts::ITEM_SHARED_LABEL),
+        Some(Locked::Refused(Refusal::UnsafeLabel)) => Some(texts::ITEM_UNSAFE_LABEL),
+        _ => part.warning,
     }
 }
 

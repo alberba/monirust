@@ -167,7 +167,6 @@ texts! {
     QUIT = "Quit", "Salir";
     QUIT_PROCESS = "Quit Process", "Salir del proceso";
     QUIT_TOOLTIP = "Quit the selected process or app", "Salir del proceso o de la app que se ha seleccionado";
-    QUIT_ABANDONED = "Quit Abandoned Processes", "Salir de los procesos abandonados";
     SWITCH_VIEW = "Switch view", "Cambiar de visualización";
     SEARCH = "Search", "Buscar";
     FILTER = "Filter", "Filtrar";
@@ -203,8 +202,8 @@ texts! {
     LEFTOVERS = "Leftovers", "Olvidados";
     UNKNOWN = "Unknown", "Desconocidos";
     STARTUP = "Startup", "Inicio automático";
-    LEFTOVERS_INFO = "Programs still running after the app that opened them quit, or using a lot of memory without doing anything. Being here does not mean you should quit them. Only the abandoned ones start ticked: if they have not closed after a few seconds they are forced to, and unsaved changes are lost.",
-        "Programas que siguen en marcha aunque se cerró la app que los abrió, o que ocupan mucha memoria sin hacer nada. Que algo esté aquí no significa que debas cerrarlo. Solo los abandonados aparecen marcados: si no se cierran en unos segundos, se fuerza su salida y se pierden los cambios sin guardar.";
+    LEFTOVERS_INFO = "Programs still running after the app that opened them quit, or using a lot of memory without doing anything. Being here does not mean you should quit them. Only those that an app has clearly left behind start ticked.",
+        "Programas que siguen en marcha aunque se cerró la app que los abrió, o que ocupan mucha memoria sin hacer nada. Que algo esté aquí no significa que debas cerrarlo. Solo aparece marcado lo que una app ha dejado atrás sin duda.";
     UNKNOWN_INFO = "Programs that are not part of any app or of macOS, or that have something unusual about them. Many are tools you use yourself: being here does not mean you should quit them.",
         "Programas que no forman parte de ninguna app ni de macOS, o que tienen algo poco habitual. Muchos son herramientas que usas tú: que algo esté aquí no significa que debas cerrarlo.";
     STARTUP_INFO = "Things that start by themselves when the Mac starts up or when you log in.",
@@ -259,6 +258,8 @@ texts! {
     PROGRAM_NOT_CHECKED = "program not checked because of its folder", "programa sin comprobar por su carpeta";
 
     // The same in plain words, one for each row.
+    MAY_BE_FORCED = "If it does not close in a few seconds it is forced to, and unsaved changes are lost",
+        "Si no se cierra en unos segundos se fuerza su salida, y se pierden los cambios sin guardar";
     LEFT_RUNNING = "The app that opened it has quit", "La app que lo abrió se ha cerrado";
     LEFT_USING_MEMORY = "Uses a lot of memory and seems to be doing nothing", "Ocupa mucha memoria y parece que no hace nada";
     NOT_IN_AN_APP = "Not part of any app or of macOS", "No forma parte de ninguna app ni de macOS";
@@ -297,12 +298,16 @@ texts! {
     TURN_ON = "Turn On", "Activar";
     TURN_OFF_INFO = "If it is running, it stops now. It will not start by itself again, not even after a restart, until you turn it back on here. Nothing is deleted.",
         "Si está en marcha, se detiene ahora. No volverá a ponerse en marcha por su cuenta, ni siquiera al reiniciar el Mac, hasta que lo actives aquí. No se borra nada.";
-    TURN_ON_INFO = "It can start by itself again from now on, also after a restart.",
-        "Podrá volver a ponerse en marcha por su cuenta desde ahora, también al reiniciar el Mac.";
+    TURN_ON_INFO = "It may start right now, and by itself again from now on, also after a restart.",
+        "Puede ponerse en marcha ahora mismo, y volverá a hacerlo por su cuenta desde ahora, también al reiniciar el Mac.";
     ITEM_SHARED_LABEL = "Cannot be changed here: something else on this Mac uses the same identifier",
         "No se puede cambiar aquí: otra cosa de este Mac usa el mismo identificador";
     ITEM_MISMATCH = "What macOS has running under this identifier comes from another file, so nothing was changed.",
         "Lo que macOS tiene en marcha con este identificador viene de otro archivo, así que no se ha cambiado nada.";
+    ITEM_CHANGED = "Its file has changed since this list was read, so nothing was changed.",
+        "Su archivo ha cambiado después de leer esta lista, así que no se ha cambiado nada.";
+    ITEM_UNSAFE_LABEL = "Cannot be changed here: macOS could mistake its identifier for that of something else",
+        "No se puede cambiar aquí: macOS podría confundir su identificador con el de otra cosa";
     ITEM_GONE = "It is no longer there, so nothing was changed.", "Ya no está, así que no se ha cambiado nada.";
     ITEM_NOT_CHANGED = "Nothing was changed.", "No se ha cambiado nada.";
     ITEM_HALF_OFF = "It will not start by itself again after you log out or restart, but it could not be stopped now.",
@@ -403,7 +408,7 @@ messages! {
     whats_new_in(version) = "What's New in monirust {version}", "Novedades de monirust {version}";
     readable_of(readable, total) = "{readable} of {total}", "{readable} de {total}";
     readable_only(power) = "{power}, readable processes only", "{power}, solo legibles";
-    quit_abandoned_label(count) = "Quit Abandoned ({count})", "Salir de los abandonados ({count})";
+    clean_up_label(count) = "Clean Up ({count})", "Limpieza ({count})";
     /// Why a process is marked as abandoned; also its tooltip.
     abandoned_reason(app, age) =
         "Started by {app}, which has quit; nothing is connected to its input or output; running for {age}",
@@ -411,6 +416,8 @@ messages! {
     quit_process_question(name, pid) = "Quit “{name}” (PID {pid})?", "¿Quieres salir de “{name}” (PID {pid})?";
     app_keeps_running(app) = "“{app}” itself keeps running.", "“{app}” sigue en ejecución.";
 
+    still_as_it_was(names) = "macOS says that this is still as it was: {names}", "macOS indica que esto sigue como estaba: {names}";
+    parts_change(count, total) = "Parts that change: {count} of {total}.", "Partes que cambian: {count} de {total}.";
     made_by(developer) = "By {developer}", "De {developer}";
     show_parts(name) = "Parts of “{name}”", "Partes de “{name}”";
     details_of(name) = "Details of “{name}”", "Detalles de “{name}”";
@@ -521,25 +528,17 @@ plurals! {
         one: "{count} part", "{count} parte";
         other: "{count} parts", "{count} partes";
     }
-    all_parts_change(count) {
-        one: "This changes {count} part.", "Esto cambia {count} parte.";
-        other: "This changes its {count} parts.", "Esto cambia sus {count} partes.";
-    }
     left_identical(count) {
         one: "{count} left running", "Ha quedado {count} en marcha";
         other: "One of {count} identical ones left running", "Uno de {count} iguales que han quedado en marcha";
-    }
-    processes_count(count) {
-        one: "{count} process", "{count} proceso";
-        other: "{count} processes", "{count} procesos";
     }
     identical_processes(count) {
         one: "{count} identical leftover process", "{count} resto idéntico";
         other: "one of {count} identical leftover processes", "uno de {count} restos idénticos";
     }
-    quit_abandoned_tooltip(count) {
-        one: "Quit {count} abandoned process…", "Salir de {count} proceso abandonado…";
-        other: "Quit {count} abandoned processes…", "Salir de {count} procesos abandonados…";
+    clean_up_tooltip(count) {
+        one: "Open Clean Up: {count} process left behind by an app that quit", "Abrir Limpieza: {count} proceso olvidado por una app que se ha cerrado";
+        other: "Open Clean Up: {count} processes left behind by apps that quit", "Abrir Limpieza: {count} procesos olvidados por apps que se han cerrado";
     }
     /// Of `members` processes, always more than one or all of them.
     figures_left_out(count, members) {
@@ -688,8 +687,8 @@ mod tests {
                 "¿Quieres salir de “Safari” y de sus 12 procesos?"
             );
             assert_eq!(
-                quit_abandoned_tooltip(0),
-                "Salir de 0 procesos abandonados…"
+                clean_up_tooltip(0),
+                "Abrir Limpieza: 0 procesos olvidados por apps que se han cerrado"
             );
         });
     }

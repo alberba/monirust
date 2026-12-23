@@ -12,8 +12,8 @@ const NOT_TRANSLATED: &[&str] = &[
     "{} (PID {pid})",
     "PID {pid}",
     "{} (PID {})",
-    "{name} — {owner} — {memory}",
     "{name} — {memory}",
+    "{line}. {force}",
     // Only for the web search, which is in English.
     "\\\"{name}\\\" macOS process",
     // Sentences of `texts` put one after another.
