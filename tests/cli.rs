@@ -18,6 +18,7 @@ const CLI: &str = env!("CARGO_BIN_EXE_monirust-cli");
 /// Starts `command`, one at a time. On macOS a new pipe is close-on-exec only a
 /// moment after it is made: a child that another test starts in between would
 /// keep it open, and reading it would only end with that child.
+#[expect(clippy::disallowed_methods, reason = "takes the lock")]
 fn spawn(command: &mut Command) -> Child {
     static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());

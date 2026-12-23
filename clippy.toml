@@ -1,0 +1,10 @@
+# Tests run in parallel, and on macOS a new pipe is close-on-exec only a moment
+# after it is made: a process started in between keeps it open for as long as it
+# lives. So tests start processes only through the functions named here, which
+# take a lock. The app starts very few, each allowed where it is, with a reason.
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "in tests, use `test_support::spawn`, or `spawn` in tests/cli.rs" },
+    { path = "std::process::Command::output", reason = "in tests, use `test_support::spawn`, or `output` in tests/cli.rs" },
+    { path = "std::process::Command::status", reason = "in tests, use `test_support::spawn`, or `output` in tests/cli.rs" },
+    { path = "libc::posix_spawn", reason = "in tests, use `test_support::spawn`, or take `test_support::spawn_lock`" },
+]
