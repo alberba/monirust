@@ -884,6 +884,7 @@ pub struct Monitor {
     processes: HashMap<pid_t, TrackedProcess>,
     groups: HashMap<GroupId, TrackedGroup>,
     by_key: HashMap<Key, GroupId>,
+    explanations: known::Finder,
     next_group: GroupId,
     projects: HashMap<ProjectId, TrackedProject>,
     project_ids: HashMap<(GroupId, TopicKey), ProjectId>,
@@ -1390,7 +1391,9 @@ impl Monitor {
             if let Some(group) = self.groups.get_mut(&id) {
                 group.members.push(process.pid);
                 if group.kind() == Kind::System {
-                    known = known::find(process.pid, &process.name, process.path.as_deref());
+                    known =
+                        self.explanations
+                            .find(process.pid, &process.name, process.path.as_deref());
                 }
             }
             self.processes.insert(
@@ -2639,12 +2642,18 @@ impl Monitor {
             })
             .collect();
         rows.sort_by(|(a, a_figures), (b, b_figures)| {
-            directed(
-                compare_figures(&a.name, a_figures, &b.name, b_figures, sort),
-                sort,
-            )
-            .then_with(|| compare_names(&a.name, &b.name))
-            .then(a.id.cmp(&b.id))
+            // The remainder comes last, whatever the order.
+            let is_other = |project: &TrackedProject| project.area() == Some(Area::Other);
+            is_other(a)
+                .cmp(&is_other(b))
+                .then_with(|| {
+                    directed(
+                        compare_figures(&a.name, a_figures, &b.name, b_figures, sort),
+                        sort,
+                    )
+                })
+                .then_with(|| compare_names(&a.name, &b.name))
+                .then(a.id.cmp(&b.id))
         });
         out.extend(rows.iter().map(|(project, _)| Member::Project(project.id)));
         out.extend(
@@ -5124,6 +5133,41 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].0, Area::Diagnostics);
         assert!(areas(&spanish, HIGHEST_CPU, "network").is_empty());
+    }
+
+    #[test]
+    fn other_comes_last_in_every_order() {
+        let mut monitor = macos_monitor();
+        for (cpu, memory) in [(90.0, 1 << 40), (0.0, 0)] {
+            let other = monitor.processes.get_mut(&22).unwrap();
+            (other.cpu, other.memory) = (Some(cpu), Some(memory));
+            for column in [
+                Column::Name,
+                Column::Cpu,
+                Column::CpuTime,
+                Column::Threads,
+                Column::Memory,
+                Column::CompressedMemory,
+                Column::BytesWritten,
+                Column::BytesRead,
+                Column::WriteRate,
+                Column::ReadRate,
+                Column::SentBytes,
+                Column::ReceivedBytes,
+                Column::SentRate,
+                Column::ReceivedRate,
+                Column::Power,
+                Column::PreventingSleep,
+                Column::Processes,
+                Column::Pid,
+            ] {
+                for ascending in [true, false] {
+                    let rows = areas(&monitor, Sort { column, ascending }, "");
+                    let last = rows.last().unwrap().0;
+                    assert_eq!(last, Area::Other, "{column:?} {ascending}");
+                }
+            }
+        }
     }
 
     #[test]

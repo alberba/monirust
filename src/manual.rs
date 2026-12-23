@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::project::is_unseen;
 
@@ -24,9 +24,13 @@ pub struct Description {
 
 /// Where macOS keeps the pages about its programs. The pages of other
 /// programs are elsewhere.
-const FOLDERS: [(&str, &str); 2] = [("/usr/share/man/man8", "8"), ("/usr/share/man/man1", "1")];
+const FOLDERS: [&str; 2] = ["/usr/share/man/man8", "/usr/share/man/man1"];
 
-/// How long `man` may take. A page takes a few hundredths of a second.
+/// Sections about programs. A page may be in the folder of the other one.
+const SECTIONS: [&str; 2] = ["8", "1"];
+
+/// How long a whole lookup may take. A page takes a few hundredths of a
+/// second.
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 
 /// Bytes of a page that are read. What a program is comes at the start.
@@ -38,8 +42,13 @@ const LONGEST: usize = 300;
 /// What the manual says the program `name` does, if it says anything useful.
 /// Blocks until `man` answers or its time runs out.
 pub fn describe(name: &str) -> Option<Description> {
-    FOLDERS.iter().find_map(|&(folder, section)| {
-        let page = page_in(Path::new(folder), name, section)?;
+    describe_until(name, Instant::now() + TIME_LIMIT)
+}
+
+fn describe_until(name: &str, deadline: Instant) -> Option<Description> {
+    FOLDERS.iter().find_map(|folder| {
+        let (page, section) = page_in(Path::new(folder), name)?;
+        let left = deadline.checked_duration_since(Instant::now())?;
         let mut man = Command::new("/usr/bin/man");
         man.arg(page)
             .env_clear()
@@ -47,7 +56,7 @@ pub fn describe(name: &str) -> Option<Description> {
             .env("LC_ALL", "en_US.UTF-8")
             .env("MANPAGER", "/bin/cat")
             .env("PAGER", "/bin/cat");
-        let output = run(&mut man, TIME_LIMIT)?;
+        let output = run(&mut man, left)?;
         Some(Description {
             text: summary(name, &String::from_utf8_lossy(&output))?,
             page: format!("{name}({section})"),
@@ -55,15 +64,20 @@ pub fn describe(name: &str) -> Option<Description> {
     })
 }
 
-/// The page called exactly like `name`: the disk may ignore case, and `Dock`
-/// is not `dock`.
-fn page_in(folder: &Path, name: &str, section: &str) -> Option<PathBuf> {
-    let file = format!("{name}.{section}");
+/// The page called exactly like `name`, and its section: the disk may ignore
+/// case, and `Dock` is not `dock`.
+fn page_in(folder: &Path, name: &str) -> Option<(PathBuf, &'static str)> {
     std::fs::read_dir(folder)
         .ok()?
         .flatten()
-        .find(|entry| entry.file_name().to_str() == Some(&file))
-        .map(|entry| entry.path())
+        .filter_map(|entry| {
+            let file = entry.file_name();
+            let (page, extension) = file.to_str()?.rsplit_once('.')?;
+            let rank = SECTIONS.iter().position(|section| *section == extension)?;
+            (page == name).then(|| (rank, entry.path()))
+        })
+        .min()
+        .map(|(rank, path)| (path, SECTIONS[rank]))
 }
 
 /// What `command` writes, up to a limit, or `None` if it takes longer than
@@ -303,18 +317,20 @@ fn telling_words(name: &str, sentence: &str) -> usize {
         "responsible",
     ];
     let name = name.to_lowercase();
+    // `lampd` is the daemon of `lamp`.
+    let short = name.strip_suffix('d').unwrap_or(&name);
     sentence
         .to_lowercase()
         .split(|c: char| !c.is_alphanumeric() && c != '-')
-        .filter(|word| word.chars().count() > 2 && !EMPTY.contains(word) && !name.contains(word))
+        .filter(|word| word.chars().count() > 2 && !EMPTY.contains(word))
+        .filter(|word| *word != name && *word != short)
         .count()
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
+    use crate::test_support::spawn_lock;
 
     fn page(name: &str, about: &str, description: &str) -> String {
         format!(
@@ -397,20 +413,37 @@ mod tests {
     fn only_a_page_with_exactly_that_name_is_read() {
         let folder = std::env::temp_dir().join(format!("monirust-manual-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
-        std::fs::write(folder.join("Lampd.8"), "").unwrap();
-        let found = |name| page_in(&folder, name, "8").is_some();
+        for file in ["Lampd.8", "bulbd.1", "wickd.1", "wickd.8", "waxd.5"] {
+            std::fs::write(folder.join(file), "").unwrap();
+        }
+        let found = |name| page_in(&folder, name).map(|(_, section)| section);
         let answers = [
             found("Lampd"),
             found("lampd"),
             found("Lamp"),
             found("../Lampd"),
+            found("bulbd"),
+            found("wickd"),
+            found("waxd"),
         ];
         std::fs::remove_dir_all(&folder).unwrap();
-        assert_eq!(answers, [true, false, false, false]);
+        assert_eq!(
+            answers,
+            [Some("8"), None, None, None, Some("1"), Some("8"), None]
+        );
+    }
+
+    #[test]
+    fn words_that_are_part_of_the_name_still_say_something() {
+        let text = "homelampd is a daemon that manages home lamps and their use at Home";
+        assert!(useful("homelampd", text).is_some());
+        assert_eq!(telling_words("lampd", "lampd lamp"), 0);
+        assert_eq!(telling_words("homelampd", "home lamps"), 2);
     }
 
     #[test]
     fn a_command_that_does_not_end_is_stopped() {
+        let _guard = spawn_lock();
         let start = Instant::now();
         let limit = Duration::from_millis(100);
         // Its own child keeps the output open too.
@@ -425,9 +458,12 @@ mod tests {
 
     #[test]
     fn the_manual_of_this_mac_can_be_read() {
+        let _guard = spawn_lock();
         let found = describe("mds").unwrap();
         assert_eq!(found.page, "mds(8)");
         assert!(found.text.contains("metadata server"), "{}", found.text);
         assert_eq!(describe("no-such-program"), None);
+        // The time is for the whole lookup: once over, no page is asked for.
+        assert_eq!(describe_until("mds", Instant::now()), None);
     }
 }

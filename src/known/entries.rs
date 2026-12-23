@@ -47,10 +47,13 @@ known! {
         "parsecd" => "Gets suggestions for Siri, Spotlight, Safari and Look Up.",
             "Obtiene sugerencias para Siri, Spotlight, Safari y Consultar.",
             "parsecd(8)";
+        "mdbulkimport" => "Runs the extensions that let Spotlight search more kinds of files.",
+            "Ejecuta las extensiones con las que Spotlight busca en más tipos de archivo.",
+            "https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/";
     }
     Siri {
         "assistantd" => "Makes the features of Siri work.",
-            "Hace funcionar las características de Siri.",
+            "Hace funcionar las funciones de Siri.",
             "assistantd(8)";
         "assistant_cdmd" => "Works out the meaning of what you ask Siri.",
             "Interpreta lo que le pides a Siri.",
@@ -86,7 +89,7 @@ known! {
             "Crea imágenes en segundo plano para Image Playground.",
             "imageplaygroundd(8)";
         "visualintelligenced" => "Runs the features of Visual Intelligence.",
-            "Hace funcionar las características de Inteligencia visual.",
+            "Hace funcionar las funciones de Inteligencia visual.",
             "visualintelligenced(8)";
         "intelligenceflowd" => "Connects apps with the intelligence services of macOS.",
             "Conecta las apps con los servicios inteligentes de macOS.",
@@ -122,8 +125,14 @@ known! {
             "Permite que las apps ejecuten modelos de aprendizaje automático en el Neural Engine.",
             "https://ane-guide.readthedocs.io/en/latest/part-2-reaching/05-software-stack.html";
         "translationd" => "Makes the Translation features work.",
-            "Hace funcionar las características de traducción.",
+            "Hace funcionar las funciones de traducción.",
             "translationd(8)";
+        "Siri" => "Lets you ask Siri to get things done on this Mac.",
+            "Te permite pedirle a Siri que haga cosas en este Mac.",
+            "https://support.apple.com/guide/mac-help/mchl6b029310/mac";
+        "ShortcutsViewService" => "Belongs to Shortcuts, which automates tasks in your apps.",
+            "Forma parte de Atajos, que automatiza tareas en tus apps.",
+            "https://support.apple.com/guide/shortcuts-mac/apdf22b0444c/mac";
     }
     Photos {
         "photoanalysisd" => "Analyzes your photos to recognize people and objects and to create Memories.",
@@ -183,18 +192,18 @@ known! {
         "watchlistd" => "Supports the Apple TV app.",
             "Da servicio a la app Apple TV.",
             "watchlistd(8)";
-        "gamecontrollerd" => "Decides which app uses each connected game controller.",
-            "Decide qué app usa cada mando de juego conectado.",
-            "gamecontrollerd(8)";
-        "gamepolicyd" => "Adjusts the resources of the Mac while you play a game.",
-            "Ajusta los recursos del Mac mientras juegas.",
-            "gamepolicyd(8)";
         "SpeechSynthesisServer" => "Speaks selected text and announces the time.",
             "Lee en voz alta el texto seleccionado y anuncia la hora.",
             "SpeechSynthesisServer(8)";
         "com.apple.speech.speechsynthesisd" => "Turns text into speech for Siri, VoiceOver and other features.",
             "Convierte texto en voz para Siri, VoiceOver y otras funciones.",
             "com.apple.speech.speechsynthesisd(8)";
+        "VTDecoderXPCService" => "Decodes video for apps.",
+            "Descodifica vídeo para las apps.",
+            "https://tendmac.app/guides/what-is-vtdecoderxpcservice, https://developer.apple.com/documentation/videotoolbox";
+        "localspeechrecognition" => "Recognizes the words spoken in audio.",
+            "Reconoce las palabras que se dicen en un audio.",
+            "https://developer.apple.com/documentation/speech";
     }
     ICloud {
         "cloudd" => "Syncs the data that macOS and apps keep in iCloud.",
@@ -224,6 +233,15 @@ known! {
         "appleaccounttransparencyd" => "Keeps a record of events of your Apple Account.",
             "Guarda un registro de eventos de tu cuenta de Apple.",
             "appleaccounttransparencyd(8)";
+        "accountsd" => "Keeps the accounts that macOS shares with apps.",
+            "Guarda las cuentas que macOS comparte con las apps.",
+            "https://developer.apple.com/documentation/accounts";
+        "ProtectedCloudKeySyncing" => "Backs up and syncs encryption keys with iCloud.",
+            "Guarda una copia de las claves de cifrado en iCloud y las sincroniza.",
+            "ProtectedCloudKeySyncing(8)";
+        "FeatureAccessAgent" => "Keeps track of your iCloud subscription.",
+            "Lleva el control de tu suscripción a iCloud.",
+            "FeatureAccessAgent(8)";
     }
     People {
         "contactsd" => "Manages your contacts and gives apps access to them.",
@@ -245,7 +263,7 @@ known! {
             "Lleva el control de las llamadas en curso.",
             "callservicesd(8)";
         "callintelligenced" => "Runs the intelligence features for calls.",
-            "Hace funcionar las funciones inteligentes de las llamadas.",
+            "Se ocupa de las funciones inteligentes de las llamadas.",
             "callintelligenced(8)";
         "CommCenter" => "Lets the Mac make and receive phone calls.",
             "Permite hacer y recibir llamadas telefónicas en el Mac.",
@@ -333,11 +351,14 @@ known! {
         "AssetCache" => "Keeps copies of Apple downloads to share them with devices on your network.",
             "Guarda copias de las descargas de Apple para compartirlas con los dispositivos de tu red.",
             "AssetCache(8)";
+        "AssetCacheTetheratorService" => "Helps share the internet connection of this Mac with USB devices.",
+            "Ayuda a compartir la conexión a internet de este Mac con dispositivos USB.",
+            "AssetCacheTetheratorService(8)";
     }
     Security {
         "tccd" => "Controls which apps can use private data, the camera or the microphone.",
             "Controla qué apps pueden usar datos privados, la cámara o el micrófono.",
-            "https://eclecticlight.co/2018/10/10/watching-mojaves-privacy-protection-at-work/, https://eclecticlight.co/2025/03/26/how-macos-sequoia-launches-an-app/";
+            "https://github.com/yo-yo-yo-jbo/macos_tcc";
         "syspolicyd" => "Decides which software can be installed and opened.",
             "Decide qué software se puede instalar y abrir.",
             "syspolicyd(8)";
@@ -520,6 +541,12 @@ known! {
         "helpd" => "Manages the help of apps and macOS.",
             "Gestiona la ayuda de las apps y de macOS.",
             "helpd(8)";
+        "AXVisualSupportAgent" => "Supports the accessibility features.",
+            "Da servicio a las funciones de accesibilidad.",
+            "https://developer.apple.com/documentation/accessibility";
+        "AccessibilityUIServer" => "Supports the accessibility features.",
+            "Da servicio a las funciones de accesibilidad.",
+            "https://developer.apple.com/documentation/accessibility";
     }
     Files {
         "apfsd" => "Looks after the disks in Apple's format, including their encryption.",
@@ -570,6 +597,9 @@ known! {
         "DiskUnmountWatcher" => "Removes the saved credentials of a disk when it is ejected.",
             "Borra las credenciales guardadas de un disco cuando se expulsa.",
             "DiskUnmountWatcher(8)";
+        "deleted_helper" => "Deletes files that can be removed when disk space is needed.",
+            "Borra archivos prescindibles cuando hace falta espacio en el disco.",
+            "deleted_helper(8)";
     }
     Devices {
         "bluetoothd" => "Manages Bluetooth connections and paired devices.",
@@ -617,6 +647,21 @@ known! {
         "cupsd" => "Manages printers and print jobs.",
             "Gestiona las impresoras y los trabajos de impresión.",
             "cupsd(8)";
+        "homeenergyd" => "Manages home energy for the Home app.",
+            "Gestiona la energía de tu hogar para la app Casa.",
+            "homeenergyd(8)";
+        "nfcd" => "Controls the NFC chip.",
+            "Controla el chip NFC.",
+            "nfcd(8)";
+        "AirPlay Receiver" => "Receives what other devices share with this Mac through AirPlay.",
+            "Recibe lo que otros dispositivos comparten con este Mac mediante AirPlay.",
+            "https://support.apple.com/102661";
+        "AirPlayUIAgent" => "Supports screen mirroring with AirPlay.",
+            "Da servicio a la duplicación de pantalla con AirPlay.",
+            "https://support.apple.com/102661";
+        "gamecontrollerd" => "Decides which app uses each connected game controller.",
+            "Decide qué app usa cada mando de juego conectado.",
+            "gamecontrollerd(8)";
     }
     Location {
         "locationd" => "Works out where the Mac is and controls which apps can know it.",
@@ -643,6 +688,9 @@ known! {
         "mapssyncd" => "Syncs your Maps data with iCloud.",
             "Sincroniza tus datos de Mapas con iCloud.",
             "mapssyncd(8)";
+        "findmybeaconingd" => "Manages the signals this Mac sends for Find My.",
+            "Gestiona las señales que emite este Mac para Buscar.",
+            "findmybeaconingd(8)";
     }
     Diagnostics {
         "analyticsd" => "Collects diagnostics and usage data if you have agreed to it.",
@@ -693,9 +741,21 @@ known! {
         "PerfPowerServices" => "Stores data about the performance and power use of the Mac.",
             "Guarda datos sobre el rendimiento y el consumo del Mac.",
             "PerfPowerServices(8)";
-        "coresymbolicationd" => "Keeps data that makes diagnostic reports easier to read.",
-            "Guarda datos que hacen más legibles los informes de diagnóstico.",
+        "coresymbolicationd" => "Keeps the names of functions in macOS libraries for diagnostic tools.",
+            "Guarda los nombres de las funciones de las bibliotecas de macOS para el diagnóstico.",
             "coresymbolicationd(8)";
+        "inputanalyticsd" => "Collects diagnostics about user input if you have agreed to it.",
+            "Recopila datos de diagnóstico sobre la entrada del usuario si has dado permiso.",
+            "inputanalyticsd(8)";
+        "osanalyticshelper" => "Writes and sends diagnostic reports that help Apple improve its products.",
+            "Escribe y envía informes de diagnóstico que ayudan a Apple a mejorar sus productos.",
+            "osanalyticshelper(8)";
+        "diagnosticservicesd" => "Helps send diagnostics and usage data.",
+            "Ayuda a enviar datos de diagnóstico y de uso.",
+            "diagnosticservicesd(8)";
+        "cloudtelemetryd" => "Handles the usage events that macOS records.",
+            "Gestiona los eventos de uso que registra macOS.",
+            "cloudtelemetryd(8)";
     }
     System {
         "kernel_task" => "Is the core of macOS, and also helps keep the processor from getting too hot.",
@@ -710,8 +770,8 @@ known! {
         "KernelEventAgent" => "Warns you when a disk is full or a file server does not respond.",
             "Te avisa cuando un disco está lleno o un servidor de archivos no responde.",
             "KernelEventAgent(8)";
-        "runningboardd" => "Keeps apps running while they still have work to do.",
-            "Mantiene las apps en marcha mientras les queda trabajo por hacer.",
+        "runningboardd" => "Keeps processes in the right state while something needs them.",
+            "Mantiene los procesos en el estado adecuado mientras algo los necesita.",
             "runningboardd(8)";
         "launchservicesd" => "Keeps track of which apps are open.",
             "Lleva el control de las apps que están abiertas.",
@@ -785,5 +845,11 @@ known! {
         "sysextd" => "Manages system extensions, which add features to macOS.",
             "Gestiona las extensiones del sistema, que añaden funciones a macOS.",
             "sysextd(8)";
+        "suhelperd" => "Helps install software updates.",
+            "Ayuda a instalar las actualizaciones de software.",
+            "suhelperd(8)";
+        "gamepolicyd" => "Adjusts the resources of the Mac while you play a game.",
+            "Ajusta los recursos del Mac mientras juegas.",
+            "gamepolicyd(8)";
     }
 }

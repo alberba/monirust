@@ -601,8 +601,13 @@ add up to the group.
   nothing is looked up online.
 - **Never a guess.** Each one was written from a page somebody published: the
   system manual, Apple's site or another public source, noted beside it in
-  `src/known/entries.rs`. A process without such a page goes to **Other**. Many
-  do, because Apple documents only some of them.
+  `src/known/entries.rs`. A process without such a page goes to
+  **Other**, always the last row.
+- **Extensions, by their kind.** Widgets, wallpapers, System Settings panels and
+  other extensions of macOS declare what they extend in their own bundle. One
+  without a sentence of its own gets that of its kind, such as “Adds a panel to
+  System Settings”, and no more. The kinds and their sources are in
+  `src/known/extensions.rs`.
 - **The rest, from the manual.** For a process monirust does not explain, Get
   Info looks for its page in the manual that comes with macOS and quotes it, in
   English. If there is none, or it says nothing useful, it says the process is

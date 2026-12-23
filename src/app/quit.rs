@@ -8,7 +8,7 @@ use block2::RcBlock;
 use libc::pid_t;
 use monirust::abandoned::{self, QuitOutcome};
 use monirust::group::{self, Kind};
-use monirust::monitor::{Filter, Sort};
+use monirust::monitor::{Filter, Monitor, Sort};
 use monirust::sys::{self, Identity, SignalError};
 use monirust::terminate::{ask_app_to_quit, is_main_process};
 use monirust::texts;
@@ -66,34 +66,27 @@ pub fn can_quit(controller: &Controller) -> bool {
 
 /// Whether `row` can be quit by the current user.
 pub fn can_quit_row(controller: &Controller, row: Row) -> bool {
-    let state = controller.state();
-    let uid = sys::current_uid();
+    user_can_quit(&controller.state().monitor, row, sys::current_uid())
+}
+
+/// Whether the user `uid` can quit `row`.
+fn user_can_quit(monitor: &Monitor, row: Row, uid: u32) -> bool {
+    let owned = |pid: &pid_t| {
+        monitor
+            .process(*pid)
+            .is_some_and(|process| process.uid == uid)
+    };
     match row {
-        Row::Process(pid) | Row::Holder(pid) => state
-            .monitor
-            .process(pid)
-            .is_some_and(|process| pid > 1 && process.uid == uid),
-        Row::Project(id) => state.monitor.project(id).is_some_and(|project| {
-            // An area is a part of the macOS group, which cannot be quit.
-            project.area().is_none()
-                && project.members.iter().any(|&pid| {
-                    state
-                        .monitor
-                        .process(pid)
-                        .is_some_and(|process| process.uid == uid)
-                })
-        }),
-        Row::Group(id) => state.monitor.group(id).is_some_and(|group| {
-            // The macOS group includes loginwindow: quitting it all would
-            // log the user out.
-            group.kind() != Kind::System
-                && group.members.iter().any(|pid| {
-                    state
-                        .monitor
-                        .process(*pid)
-                        .is_some_and(|process| process.uid == uid)
-                })
-        }),
+        Row::Process(pid) | Row::Holder(pid) => pid > 1 && owned(&pid),
+        // An area is a part of the macOS group, which cannot be quit.
+        Row::Project(id) => monitor
+            .project(id)
+            .is_some_and(|project| project.area().is_none() && project.members.iter().any(owned)),
+        // The macOS group includes loginwindow: quitting it all would log the
+        // user out.
+        Row::Group(id) => monitor
+            .group(id)
+            .is_some_and(|group| group.kind() != Kind::System && group.members.iter().any(owned)),
     }
 }
 
@@ -595,7 +588,35 @@ pub fn finish_abandoned(controller: &Controller) {
 
 #[cfg(test)]
 mod tests {
+    use monirust::monitor::{Hidden, Member, Needs};
+
     use super::*;
+
+    #[test]
+    fn macos_and_its_areas_cannot_be_quit_by_the_owner_of_their_processes() {
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        let mut groups = Vec::new();
+        let (sort, filter, hidden) = (Sort::default(), Filter::default(), Hidden::default());
+        monitor.visible_groups(sort, &filter, hidden, &mut groups);
+        let macos = groups
+            .into_iter()
+            .find(|&id| monitor.group(id).unwrap().kind() == Kind::System)
+            .unwrap();
+        let mut areas = Vec::new();
+        monitor.visible_children(macos, sort, &filter, hidden, &mut areas);
+        assert!(areas.len() > 1);
+        for area in areas {
+            let Member::Project(id) = area else {
+                panic!("a macOS process outside its area: {area:?}");
+            };
+            let &pid = monitor.project(id).unwrap().members.iter().max().unwrap();
+            let uid = monitor.process(pid).unwrap().uid;
+            assert!(user_can_quit(&monitor, Row::Process(pid), uid) || pid <= 1);
+            assert!(!user_can_quit(&monitor, Row::Project(id), uid));
+            assert!(!user_can_quit(&monitor, Row::Group(macos), uid));
+        }
+    }
 
     #[test]
     fn quitting_a_process_that_holds_others_says_it_goes_alone() {
