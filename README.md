@@ -522,18 +522,19 @@ little about what is running:
 
 | Executable | Shown | Example |
 | --- | --- | --- |
-| Named only after a version | what the program calls itself (`argv[0]`) | `2.1.357` → `claude` |
-| `node`, `bun`, `deno`, `python`, `ruby`, `perl`, `sh`, `bash`, `zsh` | the file name of the script, when it comes first | `node` → `e2e-server.mjs` |
+| Named only after a version | what the program calls itself (`argv[0]`), if it is one plain name or an absolute path without spaces | `2.1.357` → `claude` |
+| `node`, `python`, `ruby`, `perl`, `sh`, `bash`, `zsh` | the file name of the script, when it comes first | `node` → `e2e-server.mjs` |
 | The same, running a tool monirust knows | the tool, with its subcommand when that is known too | `node` → `playwright test` |
 | Started with a Chromium `--type=` | the executable and its role | `chrome-headless-shell (GPU)` |
 
 **Arguments are never shown as they are**, because they can hold passwords and
 tokens. A script gives its name only when it is the first thing after the
 interpreter; monirust does not interpret options. With any option before it, as
-in `python -u app.py` or `node --inspect app.js`, the row shows the executable's
+in `python -u app.py` or `node --inspect app.js`, or when the interpreter has
+changed its own title, the row shows the executable's
 name, as it does for inline code (`-e`, `-c`), an address or anything else in
-doubt. `bun` and `deno` also have to be followed by a source file, so
-`bun run dev` shows `bun`. Only
+doubt. `bun` and `deno` always keep their own name, because their first argument
+can be a subcommand, a task or nothing they run. Only
 **Get Info** and `monirust-cli inspect` show a process's arguments, for the one
 you ask about.
 
