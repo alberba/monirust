@@ -67,14 +67,16 @@ impl Panel {
     /// Width reserved for the figures next to the labels, in points.
     pub fn value_width(self) -> f64 {
         match self {
-            Panel::Cpu => 64.0,
+            // `100.00 %` and five digits, with little to spare: the CPU view
+            // needs the rest for its graph at the minimum window width.
+            Panel::Cpu => 56.0,
             // Its longer Spanish labels leave less room at the minimum window
             // width; `1536.00 GB` still fits.
             Panel::Memory if lang::current() == Lang::Es => 72.0,
             Panel::Memory => 76.0,
             Panel::Counts => 48.0,
-            Panel::Threads => 48.0,
-            Panel::Processes => 48.0,
+            Panel::Threads => 42.0,
+            Panel::Processes => 42.0,
             Panel::Disk => 76.0,
             Panel::Network => 88.0,
             Panel::Energy => 84.0,

@@ -798,7 +798,7 @@ fn started_text(start_unix_ns: u64) -> String {
 fn group_processes_text(members: usize, visible: usize, option: Text) -> String {
     let hidden = members.saturating_sub(visible);
     if hidden > 0 {
-        texts::hidden_by(visible, hidden, option)
+        texts::hidden_by(hidden, visible, option)
     } else {
         visible.to_string()
     }
@@ -1305,6 +1305,7 @@ mod tests {
 
     #[test]
     fn group_processes_name_hidden_members() {
+        use monirust::lang::{self, Lang};
         assert_eq!(group_processes_text(6, 6, texts::HIDE_APPLE), "6");
         assert_eq!(
             group_processes_text(6, 1, texts::HIDE_APPLE),
@@ -1314,6 +1315,16 @@ mod tests {
             group_processes_text(470, 0, texts::HIDE_MACOS),
             "0 (470 hidden by Hide macOS Processes)"
         );
+        lang::with(Lang::Es, || {
+            assert_eq!(
+                group_processes_text(6, 5, texts::HIDE_APPLE),
+                "5 (1 oculto por “Ocultar apps de Apple”)"
+            );
+            assert_eq!(
+                group_processes_text(6, 1, texts::HIDE_APPLE),
+                "1 (5 ocultos por “Ocultar apps de Apple”)"
+            );
+        });
     }
 
     #[test]

@@ -283,8 +283,6 @@ messages! {
     abandoned_reason(app, age) =
         "Started by {app}, which has quit; nothing is connected to its input or output; running for {age}",
         "Iniciado por {app}, que ya se ha cerrado; no hay nada conectado a su entrada ni a su salida; en ejecución desde hace {age}";
-    hidden_by(visible, hidden, option) = "{visible} ({hidden} hidden by {option})",
-        "{visible} ({hidden} por “{option}”)";
     quit_process_question(name, pid) = "Quit “{name}” (PID {pid})?", "¿Quieres salir de “{name}” (PID {pid})?";
     app_keeps_running(app) = "“{app}” itself keeps running.", "“{app}” sigue en ejecución.";
 
@@ -383,6 +381,11 @@ plurals! {
     outcome_skipped(count) {
         one: "{count} was skipped", "{count} se ha omitido";
         other: "{count} were skipped", "{count} se han omitido";
+    }
+    /// A count that leaves `count` hidden members out.
+    hidden_by(count, visible, option) {
+        one: "{visible} ({count} hidden by {option})", "{visible} ({count} oculto por “{option}”)";
+        other: "{visible} ({count} hidden by {option})", "{visible} ({count} ocultos por “{option}”)";
     }
     outcome_failed(count) {
         one: "{count} process could not be stopped.", "No se ha podido detener {count} proceso.";
@@ -489,6 +492,14 @@ mod tests {
                 entry.name
             );
         }
+    }
+
+    /// No test can judge a translation, but these must never be swapped.
+    #[test]
+    fn the_buttons_that_quit_say_what_they_do() {
+        assert_eq!(QUIT.es, "Salir");
+        assert_eq!(FORCE_QUIT.es, "Forzar salida");
+        assert_eq!(CANCEL.es, "Cancelar");
     }
 
     #[test]

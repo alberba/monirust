@@ -332,12 +332,7 @@ pub fn build_summary(width: f64, view: &View, mtm: MainThreadMarker) -> SummaryB
 
         let value = multiline("", mtm);
         value.setAlignment(NSTextAlignment::Right);
-        let size = NSFont::smallSystemFontSize();
-        // SAFETY: reading an AppKit constant.
-        let weight = unsafe { NSFontWeightRegular };
-        value.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
-            size, weight,
-        )));
+        value.setFont(Some(&figures_font()));
 
         let value_width = panel.value_width();
         let panel_width = label_size.width + SUMMARY_GAP + value_width;
@@ -482,6 +477,13 @@ fn layout_bar(width: f64, panel_widths: &[f64], graph_count: usize) -> BarLayout
     BarLayout { panels, graphs }
 }
 
+/// Font of the figures of the bottom panels.
+fn figures_font() -> Retained<NSFont> {
+    // SAFETY: reading an AppKit constant.
+    let weight = unsafe { NSFontWeightRegular };
+    NSFont::monospacedDigitSystemFontOfSize_weight(NSFont::smallSystemFontSize(), weight)
+}
+
 fn as_any<T>(value: &T) -> &AnyObject {
     // SAFETY: Objective-C objects share the same root layout.
     unsafe { &*(value as *const T).cast::<AnyObject>() }
@@ -502,7 +504,7 @@ mod tests {
     use monirust::lang::{self, Lang};
     use monirust::views;
 
-    use super::super::lang::text_width;
+    use super::super::lang::{text_width, width_in_font};
     use super::*;
 
     #[test]
@@ -565,11 +567,30 @@ mod tests {
                     view.key
                 );
                 let layout = layout_bar(MIN_WIDTH, &widths, view.graphs.len());
+                if view.key == "cpu" {
+                    assert!(layout.graphs[0].1 >= MIN_GRAPH_WIDTH, "{lang:?}: no graph");
+                }
                 for index in 1..widths.len() {
                     let end = layout.panels[index - 1] + widths[index - 1];
                     assert!(end <= layout.panels[index] + 1e-9, "{lang:?} {}", view.key);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_largest_figures_fit_their_panel() {
+        use monirust::views::Panel;
+        for (panel, figures) in [
+            (Panel::Cpu, "100.00 %"),
+            (Panel::Cpu, "100,00 %"),
+            (Panel::Threads, "99999"),
+            (Panel::Processes, "99999"),
+            (Panel::Counts, "99999"),
+        ] {
+            // The text field adds 4 points to the text it shows.
+            let width = width_in_font(figures, figures_font()) + 4.0;
+            assert!(width <= panel.value_width(), "{figures}: {width}");
         }
     }
 

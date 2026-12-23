@@ -97,9 +97,11 @@ fn read(defaults: &NSUserDefaults, domain: &NSString) -> Choice {
 }
 
 /// Stores `choice` in `defaults`, whose domain is `domain`. Choosing what is
-/// already chosen keeps the variant System Settings wrote.
+/// already chosen keeps the variant System Settings wrote. System Default
+/// always removes the key: an empty or malformed value reads as no choice, but
+/// macOS still finds it.
 fn write(defaults: &NSUserDefaults, domain: &NSString, choice: Choice) {
-    if read(defaults, domain) == choice {
+    if choice != Choice::System && read(defaults, domain) == choice {
         return;
     }
     let key = NSString::from_str(KEY);
@@ -218,9 +220,15 @@ fn reopen(controller: &Controller, bundle: &std::path::Path) {
 /// check that every language fits.
 #[cfg(test)]
 pub fn text_width(text: &str, size: f64) -> f64 {
-    use objc2_app_kit::{NSFont, NSFontAttributeName, NSStringDrawing};
+    width_in_font(text, objc2_app_kit::NSFont::systemFontOfSize(size))
+}
+
+/// [`text_width`] in any font.
+#[cfg(test)]
+pub fn width_in_font(text: &str, font: Retained<objc2_app_kit::NSFont>) -> f64 {
+    use objc2_app_kit::{NSFontAttributeName, NSStringDrawing};
     use objc2_foundation::NSDictionary;
-    let font: Retained<AnyObject> = NSFont::systemFontOfSize(size).into();
+    let font: Retained<AnyObject> = font.into();
     // SAFETY: reading an AppKit constant.
     let key = unsafe { NSFontAttributeName };
     let attributes = NSDictionary::from_retained_objects(&[key], &[font]);
@@ -311,6 +319,19 @@ mod tests {
         }
         put(ns_string!("es"));
         assert_eq!(read(&defaults, &name), Choice::System, "not a list");
+
+        // System Default leaves nothing behind, not even what is no choice.
+        let left = || {
+            let domain = defaults.persistentDomainForName(&name);
+            domain.is_some_and(|domain| domain.objectForKey(&key).is_some())
+        };
+        let malformed: [&AnyObject; 2] = [ns_string!("es"), &languages(&[])];
+        for value in malformed {
+            put(value);
+            assert!(left(), "{value:?}");
+            write(&defaults, &name, Choice::System);
+            assert!(!left(), "{value:?}");
+        }
 
         // Choosing the same keeps the variant; another replaces it.
         put(&languages(&["es-ES"]));

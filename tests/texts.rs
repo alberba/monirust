@@ -45,6 +45,55 @@ const NOT_TRANSLATED: &[&str] = &[
     "Accept: */*",
 ];
 
+/// Single lowercase words that are identifiers, keys or tools. They are still
+/// found where a text is shown (see [`shows_text`]).
+const IDENTIFIERS: &[&str] = &[
+    // Columns, views and toolbar items.
+    "name",
+    "cpu",
+    "threads",
+    "memory",
+    "power",
+    "count",
+    "pid",
+    "all",
+    "disk",
+    "network",
+    "energy",
+    "quit",
+    "views",
+    "update",
+    "search",
+    "filter",
+    // An SF Symbol, tools, a folder and fields of a release.
+    "folder",
+    "curl",
+    "ditto",
+    "xattr",
+    "extract",
+    "body",
+    "draft",
+    "prerelease",
+];
+
+/// Whether `code` gives AppKit a text to show.
+fn shows_text(code: &str) -> bool {
+    [
+        "Title",
+        "Label",
+        "ToolTip",
+        "StringValue",
+        "MessageText",
+        "InformativeText",
+        "PlaceholderString",
+        "labelWithString",
+        "submenu(",
+        "add(",
+    ]
+    .iter()
+    .any(|call| code.contains(call))
+}
+
 /// The string literals of Rust code, without its comments and test module.
 fn literals(code: &str) -> Vec<(usize, String)> {
     let code = code.split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -78,10 +127,12 @@ fn literals(code: &str) -> Vec<(usize, String)> {
     found
 }
 
-/// Whether `text` reads as words: a capital first, or two words in a row.
+/// Whether `text` reads as words: a capital first, a lowercase word on its own,
+/// or two words in a row.
 fn looks_like_text(text: &str) -> bool {
     let word = |word: &str| word.chars().filter(|c| c.is_alphabetic()).count() >= 2;
     text.trim_start().starts_with(char::is_uppercase) && word(text)
+        || text.len() >= 2 && text.chars().all(char::is_lowercase)
         || text.split(' ').filter(|part| word(part)).count() >= 2
 }
 
@@ -104,7 +155,15 @@ fn the_window_has_no_text_of_its_own() {
                 .iter()
                 .any(|call| context.contains(call));
             let apple = text.starts_with("NS") || text.starts_with("CF") || text.starts_with("Sec");
-            let known = NOT_TRANSLATED.contains(&text.as_str());
+            // The call can be on the line above its argument.
+            let above = lines[number.saturating_sub(2)];
+            let call = if above.ends_with('(') {
+                above
+            } else {
+                lines[number - 1]
+            };
+            let known = NOT_TRANSLATED.contains(&text.as_str())
+                || IDENTIFIERS.contains(&text.as_str()) && !shows_text(call);
             if looks_like_text(&text) && !internal && !apple && !known {
                 left.push(format!("{}:{number}: {text}", file.display()));
             }
@@ -119,10 +178,17 @@ fn the_window_has_no_text_of_its_own() {
 
 #[test]
 fn a_text_left_in_the_code_is_found() {
-    for text in ["Quit", "Search the Web", "some processes left", "Ayuda"] {
+    for text in [
+        "Quit",
+        "Search the Web",
+        "some processes left",
+        "Ayuda",
+        "quit",
+        "atrás",
+    ] {
         assert!(looks_like_text(text), "{text}");
     }
-    for text in ["", "quit", "xmark.octagon", "{} {}", "/usr/bin/curl", "—"] {
+    for text in ["", "s", "xmark.octagon", "{} {}", "/usr/bin/curl", "—"] {
         assert!(!looks_like_text(text), "{text}");
     }
     let code =

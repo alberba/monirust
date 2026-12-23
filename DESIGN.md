@@ -121,7 +121,7 @@ Window: 900 × 560 at first launch, minimum 480 × 300; size and position are re
 | Processes | All, CPU, Memory, Disk, Network, Energy | 72 | Right | Highest first |
 | PID | All, CPU, Memory, Disk, Network, Energy | 64 | Right | Highest first |
 
-In Spanish these columns are wider, because their titles are: CPU Time 104, Threads 92, Sent Bytes 98, Received/s 84, Preventing Sleep 160. A width the user has not changed follows the language; a changed one stays. Tests in `src/app/cells.rs` and `src/app/window.rs` check that every title fits its column, that every Spanish table fits the default window, and that the bottom panels do not overlap at the minimum width, in both languages. In the CPU view at the minimum width the Spanish labels leave no room for the graph, which is left out.
+In Spanish these columns are wider, because their titles are: CPU Time 104, Threads 92, Sent Bytes 98, Received/s 84, Preventing Sleep 160. A width the user has not changed follows the language; a changed one stays, even at the default of the other language (it is then saved half a point wider, to tell them apart). Tests in `src/app/cells.rs` and `src/app/window.rs` check that every title fits its column, that every Spanish table fits the default window, and that the bottom panels do not overlap at the minimum width, in both languages. The CPU view keeps its graph at the minimum width in both.
 
 Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none.
 
@@ -339,7 +339,7 @@ The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives
 - `messages!` for one with values, by name, in the order each language needs: `name(app) = "Quit {app}?", "¿Salir de {app}?";`
 - `plurals!` for one with a count, with the singular and plural of each language. Never build a plural or a sentence from pieces.
 
-`cargo test` fails when a text is the same in both languages without being listed in `SAME`, when a placeholder is missing from one, and when a literal in the window's code looks like a text outside the table. Try the window with `target/release/monirust -AppleLanguages "(es)"`, at the default and minimum widths.
+`cargo test` fails when a text is the same in both languages without being listed in `SAME`, when a placeholder is missing from one, and when a literal in the window's code looks like a text outside the table: a capital first, several words, or one lowercase word that is not a listed identifier. No test can judge a meaning; only Quit, Force Quit and Cancel are pinned. Try the window with `target/release/monirust -AppleLanguages "(es)"`, at the default and minimum widths.
 
 **Spanish of Spain,** with the words of the Spanish Activity Monitor and macOS where they exist, and as short as the space needs:
 
