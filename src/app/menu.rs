@@ -123,13 +123,7 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
         "",
         mtm,
     );
-    add(
-        &view,
-        texts::QUIT_ABANDONED_MENU,
-        sel!(quitAbandoned:),
-        "",
-        mtm,
-    );
+    add(&view, texts::CLEAN_UP_MENU, sel!(cleanUp:), "", mtm);
 
     let window = submenu(&bar, texts::WINDOW, mtm);
     add(

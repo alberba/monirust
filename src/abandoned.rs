@@ -16,7 +16,7 @@ use libc::pid_t;
 use crate::bundle;
 use crate::format;
 use crate::group;
-use crate::sys::{self, Identity, SignalError};
+use crate::sys::{self, Identity};
 use crate::texts;
 
 /// What one of stdin, stdout or stderr is connected to.
@@ -191,35 +191,6 @@ pub fn evaluate(pid: pid_t, current_uid: u32, ignored: &Ignored) -> Option<Evide
     })
 }
 
-/// What happened to the processes ticked in the confirmation sheet.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct QuitOutcome {
-    /// Stopped after SIGTERM or, later, SIGKILL.
-    pub quit: usize,
-    /// Already gone when checked again.
-    pub gone: usize,
-    /// No longer abandoned, or the pid named another process.
-    pub skipped: usize,
-    /// Refused by the system or could not be signalled.
-    pub failed: usize,
-}
-
-/// Sentence reported after quitting, e.g. `2 processes quit, 1 was already
-/// gone, 1 was skipped.`
-pub fn outcome_text(outcome: &QuitOutcome) -> String {
-    let mut text = format!(
-        "{}, {}, {}.",
-        texts::outcome_quit(outcome.quit),
-        texts::outcome_gone(outcome.gone),
-        texts::outcome_skipped(outcome.skipped),
-    );
-    if outcome.failed > 0 {
-        text.push(' ');
-        text.push_str(&texts::outcome_failed(outcome.failed));
-    }
-    text
-}
-
 /// Result of checking again, just before signalling, that a process is still
 /// the abandoned process the sheet listed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,60 +225,6 @@ pub fn recheck(pid: pid_t, expected: Identity, current_uid: u32, ignored: &Ignor
         None if sys::identity(pid).is_none() => Recheck::Gone,
         None => Recheck::Skipped,
     }
-}
-
-/// Processes that received SIGTERM, plus the counts known so far.
-#[derive(Debug, Clone, Default)]
-pub struct Stopping {
-    pub outcome: QuitOutcome,
-    /// Still alive when SIGTERM was sent; SIGKILL is due after a grace period.
-    pub terms: Vec<(pid_t, Identity)>,
-}
-
-impl Stopping {
-    pub fn has_terms(&self) -> bool {
-        !self.terms.is_empty()
-    }
-}
-
-/// Rechecks each ticked process and sends SIGTERM to those still abandoned.
-/// Processes whose pid now names another process, or that no longer meet
-/// the conditions, are skipped; those already gone are counted as gone.
-pub fn terminate_abandoned(
-    targets: &[(pid_t, Identity)],
-    current_uid: u32,
-    ignored: &Ignored,
-) -> Stopping {
-    let mut stopping = Stopping::default();
-    for &(pid, identity) in targets {
-        match recheck(pid, identity, current_uid, ignored) {
-            Recheck::Gone => stopping.outcome.gone += 1,
-            Recheck::Skipped => stopping.outcome.skipped += 1,
-            Recheck::Abandoned => match sys::signal(pid, identity, libc::SIGTERM) {
-                Ok(()) => stopping.terms.push((pid, identity)),
-                Err(SignalError::Gone) => stopping.outcome.gone += 1,
-                Err(_) => stopping.outcome.failed += 1,
-            },
-        }
-    }
-    stopping
-}
-
-/// Sends SIGKILL to the processes still alive after the grace period, never
-/// touching a pid that now names another process, and finishes the counts.
-pub fn force_abandoned(terms: &[(pid_t, Identity)], mut outcome: QuitOutcome) -> QuitOutcome {
-    for &(pid, identity) in terms {
-        match sys::identity(pid) {
-            None => outcome.quit += 1,
-            // The original process exited; never touch a reused pid.
-            Some(now) if now != identity => outcome.quit += 1,
-            Some(_) => match sys::signal(pid, identity, libc::SIGKILL) {
-                Ok(()) | Err(SignalError::Gone) => outcome.quit += 1,
-                Err(_) => outcome.failed += 1,
-            },
-        }
-    }
-    outcome
 }
 
 /// What identifies an ignored program: its executable path and arguments.
@@ -483,97 +400,6 @@ mod tests {
     }
 
     #[test]
-    fn terminate_and_force_stop_orphans_and_skip_stale_targets() {
-        use crate::test_support::{self, Stdio};
-
-        let uid = sys::current_uid();
-        let gentle = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
-        let stubborn = test_support::spawn_orphan_with(
-            Some("com.apple.finder"),
-            Stdio::ClosedPipes,
-            "test_support::stubborn_sleeper",
-        );
-        let file = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::FileStdout);
-        let stale = Identity {
-            unique_id: gentle.identity.unique_id.wrapping_add(1),
-            ..gentle.identity
-        };
-        let targets = [
-            (gentle.pid, stale),
-            (gentle.pid, gentle.identity),
-            (stubborn.pid, stubborn.identity),
-            (file.pid, file.identity),
-        ];
-        let stopping = terminate_abandoned(&targets, uid, &Ignored::default());
-        assert_eq!(stopping.terms.len(), 2);
-        assert_eq!(stopping.outcome.gone, 0);
-        assert_eq!(stopping.outcome.skipped, 2, "file and reused pid");
-        assert_eq!(stopping.outcome.failed, 0);
-
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && sys::identity(gentle.pid).is_some() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            sys::identity(gentle.pid).is_none(),
-            "SIGTERM stops the gentle orphan"
-        );
-        assert!(
-            sys::identity(stubborn.pid).is_some(),
-            "stubborn orphan ignores SIGTERM"
-        );
-
-        let outcome = force_abandoned(&stopping.terms, stopping.outcome);
-        assert_eq!(
-            outcome,
-            QuitOutcome {
-                quit: 2,
-                gone: 0,
-                skipped: 2,
-                failed: 0,
-            }
-        );
-        assert_eq!(
-            outcome_text(&outcome),
-            "2 processes quit, 0 were already gone, 2 were skipped."
-        );
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline && sys::identity(stubborn.pid).is_some() {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(
-            sys::identity(stubborn.pid).is_none(),
-            "SIGKILL stops the stubborn orphan"
-        );
-    }
-
-    #[test]
-    fn terminate_reports_processes_already_gone() {
-        use crate::test_support::{self, Stdio};
-
-        let orphan = test_support::spawn_orphan(Some("com.apple.finder"), Stdio::ClosedPipes);
-        let identity = orphan.identity;
-        let pid = orphan.pid;
-        drop(orphan);
-        let stopping =
-            terminate_abandoned(&[(pid, identity)], sys::current_uid(), &Ignored::default());
-        assert!(stopping.terms.is_empty());
-        assert_eq!(
-            stopping.outcome,
-            QuitOutcome {
-                quit: 0,
-                gone: 1,
-                skipped: 0,
-                failed: 0,
-            }
-        );
-        assert_eq!(
-            outcome_text(&stopping.outcome),
-            "0 processes quit, 1 was already gone, 0 were skipped."
-        );
-    }
-
-    #[test]
     fn ignored_keys_toggle_by_path_and_arguments() {
         let mut ignored = Ignored::default();
         let key = IgnoreKey::new("/opt/homebrew/bin/node", ["agent", "1"].map(str::to_owned));
@@ -593,52 +419,7 @@ mod tests {
                 reason("Editor", 3 * 60),
                 "Iniciado por Editor, que ya se ha cerrado; no hay nada conectado a su entrada ni a su salida; en ejecución desde hace 3 min"
             );
-            let outcome = |quit, gone, skipped, failed| {
-                outcome_text(&QuitOutcome {
-                    quit,
-                    gone,
-                    skipped,
-                    failed,
-                })
-            };
-            assert_eq!(
-                outcome(1, 1, 1, 0),
-                "Se ha salido de 1 proceso, 1 ya había terminado, 1 se ha omitido."
-            );
-            assert_eq!(
-                outcome(2, 0, 3, 2),
-                "Se ha salido de 2 procesos, 0 ya habían terminado, 3 se han omitido. No se han podido detener 2 procesos."
-            );
         });
-    }
-
-    #[test]
-    fn outcome_text_reports_all_three_counts() {
-        assert_eq!(
-            outcome_text(&QuitOutcome {
-                quit: 2,
-                gone: 1,
-                skipped: 1,
-                failed: 0,
-            }),
-            "2 processes quit, 1 was already gone, 1 was skipped."
-        );
-        assert_eq!(
-            outcome_text(&QuitOutcome {
-                quit: 1,
-                gone: 0,
-                skipped: 0,
-                failed: 0,
-            }),
-            "1 process quit, 0 were already gone, 0 were skipped."
-        );
-        assert!(
-            outcome_text(&QuitOutcome {
-                failed: 1,
-                ..QuitOutcome::default()
-            })
-            .contains("1 process could not be stopped.")
-        );
     }
 
     #[test]

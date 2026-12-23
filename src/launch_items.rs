@@ -2,9 +2,12 @@
 //! flagging their programs and deciding which ones may be changed.
 
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 
+use crate::lang::Text;
 use crate::signature::Signature;
+use crate::texts;
 use crate::unknown::{self, Reason as UnknownReason};
 
 /// Where a launch item's property list lives.
@@ -103,6 +106,8 @@ pub struct LaunchItem {
     pub program: Option<String>,
     pub arguments: Vec<String>,
     pub disabled_in_plist: bool,
+    /// Tells whether the file has changed since it was read.
+    pub digest: u64,
 }
 
 /// Parses one launchd property list. Returns `None` when the data is not a
@@ -123,7 +128,14 @@ pub fn parse_plist(plist: &str, scope: Scope, data: &[u8]) -> Option<LaunchItem>
         program,
         arguments,
         disabled_in_plist,
+        digest: digest(data),
     })
+}
+
+fn digest(data: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Finds the scope of a property list path, when it is in one of the known
@@ -281,24 +293,22 @@ impl Reason {
         }
     }
 
-    pub fn description(self) -> &'static str {
+    /// Written once for the command line, which is always in English, and
+    /// the window.
+    pub fn text(self) -> Text {
         match self {
-            Reason::MissingProgram => "program is missing",
-            Reason::Unknown(UnknownReason::Unsigned) => "program is not code signed",
-            Reason::Unknown(UnknownReason::AdHoc) => "program is signed ad hoc",
-            Reason::Unknown(UnknownReason::TemporaryDirectory) => {
-                "program runs from a temporary directory"
-            }
-            Reason::Unknown(UnknownReason::DownloadsDirectory) => {
-                "program runs from a Downloads directory"
-            }
-            Reason::Unknown(UnknownReason::HiddenDirectory) => {
-                "program runs from a hidden directory"
-            }
-            Reason::Unknown(UnknownReason::OutsideAppOrSystem) => {
-                "program belongs neither to an app nor to macOS"
-            }
+            Reason::MissingProgram => texts::PROGRAM_MISSING,
+            Reason::Unknown(UnknownReason::Unsigned) => texts::PROGRAM_UNSIGNED,
+            Reason::Unknown(UnknownReason::AdHoc) => texts::PROGRAM_AD_HOC,
+            Reason::Unknown(UnknownReason::TemporaryDirectory) => texts::PROGRAM_TEMPORARY,
+            Reason::Unknown(UnknownReason::DownloadsDirectory) => texts::PROGRAM_DOWNLOADS,
+            Reason::Unknown(UnknownReason::HiddenDirectory) => texts::PROGRAM_HIDDEN,
+            Reason::Unknown(UnknownReason::OutsideAppOrSystem) => texts::PROGRAM_OUTSIDE,
         }
+    }
+
+    pub fn description(self) -> &'static str {
+        self.text().en
     }
 }
 
@@ -324,6 +334,15 @@ pub fn classify_program(
         .collect()
 }
 
+/// Reasons a launch item is marked when its program is not looked at: those its
+/// path alone gives.
+pub fn classify_path(program: &str) -> Vec<Reason> {
+    unknown::location_reasons(program)
+        .into_iter()
+        .map(Reason::Unknown)
+        .collect()
+}
+
 /// Whether a launch item path exists on disk.
 pub fn program_exists(program: &str) -> bool {
     !program.is_empty() && Path::new(program).exists()
@@ -337,6 +356,9 @@ pub enum Refusal {
     MachineWide,
     /// `/System/Library/...`: Apple's own launch items.
     Apple,
+    /// The user's own, but its label is not a plain name, and `launchctl`
+    /// could take it for another item: it reads `X/anything` as `X`.
+    UnsafeLabel,
 }
 
 impl Refusal {
@@ -344,6 +366,7 @@ impl Refusal {
         match self {
             Refusal::MachineWide => "machine_wide",
             Refusal::Apple => "apple",
+            Refusal::UnsafeLabel => "unsafe_label",
         }
     }
 
@@ -351,6 +374,7 @@ impl Refusal {
         match self {
             Refusal::MachineWide => 3,
             Refusal::Apple => 4,
+            Refusal::UnsafeLabel => 5,
         }
     }
 }
@@ -364,6 +388,19 @@ pub fn refusal(scope: Scope) -> Option<Refusal> {
     } else {
         None
     }
+}
+
+/// Whether `launchctl` takes `label` whole, as one component of the target
+/// `gui/<uid>/<label>`.
+fn is_plain_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.contains(|c: char| c == '/' || c.is_whitespace() || c.is_control())
+}
+
+/// Why `item` may not be changed, whatever others there are.
+pub fn item_refusal(item: &LaunchItem) -> Option<Refusal> {
+    refusal(item.scope).or_else(|| (!is_plain_label(&item.label)).then_some(Refusal::UnsafeLabel))
 }
 
 /// What `disable` or `enable` may do with a label.
@@ -404,9 +441,33 @@ pub fn resolve<'a>(items: &'a [LaunchItem], label: &str) -> Resolution<'a> {
         return Resolution::Refused(Refusal::MachineWide, item);
     }
     if let Some(item) = user_agent {
-        return Resolution::Allowed(item);
+        return match item_refusal(item) {
+            Some(refusal) => Resolution::Refused(refusal, item),
+            None => Resolution::Allowed(item),
+        };
     }
     Resolution::NotFound
+}
+
+/// Why the window offers no way to turn a listed item off or on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locked {
+    Refused(Refusal),
+    /// The user's own, but its label also names another item, and `launchctl`
+    /// acts on labels.
+    SharedLabel,
+}
+
+/// Whether [`resolve`] would not take `item` for its label among `items`,
+/// which must cover every scope.
+pub fn locked(items: &[LaunchItem], item: &LaunchItem) -> Option<Locked> {
+    if let Some(refusal) = item_refusal(item) {
+        return Some(Locked::Refused(refusal));
+    }
+    match resolve(items, &item.label) {
+        Resolution::Allowed(found) if found.plist == item.plist => None,
+        _ => Some(Locked::SharedLabel),
+    }
 }
 
 /// Loaded services parsed from `launchctl print` or `launchctl print-disabled`:
@@ -491,6 +552,16 @@ pub fn parse_item_path(output: &str) -> Option<String> {
     None
 }
 
+/// Whether `launchctl print` says that a job has been told to stop and has not
+/// yet: `state = SIGTERMed`, for instance.
+pub fn is_stopping(output: &str) -> bool {
+    // The job's own state comes first; those of its parts are further in.
+    output
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("state = "))
+        .is_some_and(|state| state.starts_with("SIG"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +593,7 @@ mod tests {
             program: Some("/bin/sleep".to_owned()),
             arguments: vec!["/bin/sleep".to_owned()],
             disabled_in_plist: false,
+            digest: 0,
         }
     }
 
@@ -919,5 +991,40 @@ gui/501 = {
         let found = discover_in(home.to_str().unwrap(), &[Scope::UserAgent]);
         assert!(found.is_empty(), "a symlink in the user folder is skipped");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_label_that_launchctl_could_misread_is_refused() {
+        for label in [
+            "a/b", "/a", "a/", "a b", "a\tb", "a\nb", "a\u{0}b", "-k", "",
+        ] {
+            let items = [item(label, Scope::UserAgent)];
+            assert!(
+                matches!(
+                    resolve(&items, label),
+                    Resolution::Refused(Refusal::UnsafeLabel, _)
+                ),
+                "{label:?}"
+            );
+            assert_eq!(
+                locked(&items, &items[0]),
+                Some(Locked::Refused(Refusal::UnsafeLabel)),
+                "{label:?}"
+            );
+        }
+        let items = [item("com.example.tool-2_x", Scope::UserAgent)];
+        assert_eq!(locked(&items, &items[0]), None);
+    }
+
+    #[test]
+    fn a_label_that_something_else_uses_is_locked() {
+        let mut twin = item("shared", Scope::UserAgent);
+        twin.plist = "/elsewhere/second.plist".to_owned();
+        let mine = item("shared", Scope::UserAgent);
+        let items = [mine.clone(), twin.clone()];
+        assert_eq!(locked(&items, &mine), None);
+        assert_eq!(locked(&items, &twin), Some(Locked::SharedLabel));
+        let items = [mine.clone(), item("shared", Scope::LocalDaemon)];
+        assert_eq!(locked(&items, &mine), Some(Locked::SharedLabel));
     }
 }

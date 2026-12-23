@@ -67,6 +67,31 @@ fn stubborn_sleeper() {
     }
 }
 
+static CHANGE_PROGRAM: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn request_program_change(_signal: libc::c_int) {
+    CHANGE_PROGRAM.store(true, Ordering::Relaxed);
+}
+
+/// Like [`sleeper`], but runs another program when sent `SIGTERM`.
+#[test]
+#[ignore = "helper process for orphan tests"]
+fn changing_sleeper() {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the handler only sets an atomic flag.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            request_program_change as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+    while !CHANGE_PROGRAM.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let error = std::process::Command::new("/bin/sleep").arg("300").exec();
+    panic!("exec failed: {error}");
+}
+
 static SWITCH_STDOUT: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn request_stdout_switch(_signal: libc::c_int) {

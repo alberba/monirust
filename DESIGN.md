@@ -94,6 +94,8 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Sheet row gap | 2 | Between field rows |
 | Sheet section gap | 12 | Between the three parts |
 | Sheet max height | 560 | Taller content scrolls inside the sheet |
+| Clean-up sheet | 640 × 500 | 20 pt sides, 16 pt top and bottom |
+| Clean-up row | 40, 54 with a warning or a second line | A 13 pt line and one or two of 11 pt; parts are indented 20 pt more |
 | Notes list width | 400 fixed | Accessory view of What's New and update sheets |
 | Notes bullet indent | 16 | From bullet to title and wrapped lines; sentence aligns with title |
 | Notes item gap | 8 | Between list entries |
@@ -213,9 +215,11 @@ View › Stop Container… or Stop Containers…, and the same in the context me
 
 View › Search the Web for “name” (⇧⌘G), next to Get Info in the row's context menu, and the information sheet's **Search the Web** button. Opens the default browser on a Google search for `"<name>" macOS process`: the executable name of a process row, even when the row shows the script it runs or a branch, whose names can be private, the app name of a group row. Only the name leaves the machine. Disabled, titled "Search the Web", when nothing is selected or the row is the **macOS** group, an area of it, or a project, whose name can be private.
 
-### Quit Abandoned Processes
+### Clean Up
 
-View › Quit Abandoned Processes…, and a toolbar button that appears only while some visible process is abandoned and shows the count next to SF Symbol `xmark.octagon.fill`; processes hidden by the Hide options are neither counted nor listed. Both open the same confirmation sheet. The menu command and button are disabled when there is nothing abandoned or while a quit is in its SIGTERM grace period. The process row's context menu offers **Never Mark as Abandoned** with a checkmark when the choice is on; clicking it again undoes it. The choice is stored in `NSUserDefaults` by executable path and arguments.
+View › Clean Up…, and a toolbar button that appears only while some visible process is abandoned and shows the count next to SF Symbol `xmark.octagon.fill`; processes hidden by the Hide options are neither counted nor listed as abandoned. Both open the clean-up sheet; the button never counts what is only unknown, heavy or set to start by itself. The menu command works with nothing abandoned too. Both are disabled while a sheet is attached or a clean-up is still quitting what was ticked.
+
+The process row's context menu offers **Never Mark as Abandoned** with a checkmark when the choice is on; clicking it again undoes it. The choice is stored in `NSUserDefaults` by executable path and arguments.
 
 ### Confirmation sheet
 
@@ -245,9 +249,24 @@ The action row has **Show in Finder**, **Search the Web**, **Copy** (every field
 
 `NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. The informative text is empty; the body is a non-editable, selectable `NSTextView` accessory view 400 pt wide, its height fitting the content and scrolling only when taller than 60% of the window height. Each note is one list entry: a typographic `•` in `secondaryLabelColor`, the short title in semibold system font, and its sentence in regular system font in `secondaryLabelColor` on the line below, aligned with the title at a 16 pt hanging indent and wrapped the same way, with 8 pt between entries. Generic Markdown release bodies use the same list: `#`/`##` headings become semibold section labels, `*`/`-` bullets keep `**bold**` and clickable `[text](url)` or bare links, and auto-generated GitHub `by @user in <url>` fragments are dropped cleanly; `**Full Changelog**: <url>` becomes a "Full Changelog" link. All colours are semantic, so light, dark and Increase Contrast follow the system. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
 
-### Abandoned processes sheet
+### Clean-up sheet
 
-`NSAlert` as a window sheet, warning style, with a scrollable accessory list. Buttons: **Quit** (default, Return), **Cancel** (Escape). Each row has a checkbox, ticked by default, `name (PID n) — App — memory` as its title, and the reason below in secondary text. Confirming rechecks each ticked process, sends SIGTERM, sends SIGKILL after three seconds to those still alive, and opens a result sheet reporting how many quit, were already gone or were skipped. Processes that no longer meet the conditions or whose PID names another process are skipped and never signalled.
+A sheet of the main window, 640 × 500 pt: title **Clean Up**, a segmented control with **Leftovers**, **Unknown** and **Startup** and how many rows each has, a text that says what the section is, a list, and **Quit Ticked** (default, Return) and **Done** (Escape) at the bottom right with the number ticked at the left. Startup has no Quit Ticked and no count. It opens at once with the abandoned processes. Each list is read once, off the main thread, never on a sample: a small spinner turns while one is being read, and one that is slow or fails says so in its place without holding back the others.
+
+It is written for a person who does not know what a process or a launch agent is. A row has the name the table shows, or one the user knows, and one plain line; no PID, path, label, team identifier or word such as "signed ad hoc". Those are in the details, opened by the `info.circle` button or ⌘I, as selectable text, and in the tooltip. Program arguments are in neither, as they can hold a password; Get Info has them.
+
+- **Leftovers:** the abandoned processes, then what `monirust-cli candidates` finds, one row for each process. A checkbox titled `name — memory`; below, the first of its reasons in plain words. Only the abandoned start ticked, and a second line in their rows says that they are forced to quit if they do not close, and lose unsaved changes.
+- **Unknown:** what `monirust-cli unknown` finds, in the same rows, all unticked. A process that is in both lists is ticked in both; if it is abandoned, its row says so in both.
+- **What cannot be quit** has its checkbox disabled and says why in place of the reason.
+- **Being listed proves nothing,** and the text above both lists says so.
+- **Quit Ticked** acts only on the section on screen: the count beside it is of that section, and it is disabled at zero. It closes the sheet and checks each ticked process again, by the rules of `monirust-cli quit`. It sends SIGTERM, and after three seconds SIGKILL only to the abandoned ones still alive. A result sheet has one line for each process. Nothing else is ever signalled.
+- **Startup:** what `monirust-cli launch-items --all` lists, in two blocks. **Yours** has a small `NSSwitch` in each row. **Installed for the whole Mac** has no control, and its header says why, once.
+  - Items signed by one developer (same team identifier) are one row that opens to show its parts. Its name is that of the only app the developer has in `/Applications` (one level of folders included), with `By <developer>` below, or else the developer's. A group of one does not open. The items of macOS are the last row; who signed each is read only when the user opens it, as there are hundreds.
+  - Any other item is on its own: the outermost `.app` that holds its program, or the file name of the program.
+  - A shell, interpreter or other launcher says nothing about who wrote the item: it is named after the last word of its label and reads "Script; its author cannot be verified". An item that opens an app through `/usr/bin/open` belongs to that app if the app's own signature is valid. A label never joins an item to a developer: anyone can choose one.
+  - Below the name: "On · running now", "On · not running now", "Off", "Partly on". A group for the whole Mac shows only who made it and how many parts it has. A third line appears only for a warning, in plain words. "Its program is no longer on this Mac" needs the disk to have said so; where it cannot be looked at without a macOS prompt, also through a link in any of its folders, nothing is claimed. Neither is anything that is running ever said to do nothing.
+  - A switch asks first, with what will change, that it lasts after a restart and, to turn on, that it may start at once; it goes back if the user cancels or it fails. Nothing changes if the file is no longer the one listed. The list is read again after a change, a sheet says so if the item shown is not the one that changed, and what is still stopping is looked at again every few seconds. Changes go through `launch_control`, as in the command line, which refuses what is not the user's own and labels that `launchctl` could take for another item; such a row has no switch and says why. No file is changed or deleted.
+- **Keyboard:** ↑ ↓ choose a row; Space ticks it, presses its switch, or opens it when it has none; ← → open and close a row of Startup, and otherwise go to another section; ⌘I shows the details.
 
 ### Update notice and sheet
 
@@ -297,9 +316,9 @@ In every view that shows a process count (All's Counts panel and CPU's Processes
 
 ### Menu bar
 
-monirust (About, Check for Updates…, Check for Updates Automatically, Language (System Default, English, Español), Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory, Disk, Network, Energy with ⌘1 to ⌘6; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit and Reopen…; Stop Containers…, only on a row about containers; Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
+monirust (About, Check for Updates…, Check for Updates Automatically, Language (System Default, English, Español), Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory, Disk, Network, Energy with ⌘1 to ⌘6; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit and Reopen…; Stop Containers…, only on a row about containers; Clean Up…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
 
-**Language** checks what is in force: System Default, or the language monirust would use for whatever `AppleLanguages` holds in its own defaults, which is also where System Settings writes its per-app choice (`es-ES` checks Español; a language we do not have checks the one shown instead, English). Choosing a language writes that key and System Default removes it. AppKit reads the key only at launch, so a change applies when monirust opens again: if the language would differ from the one on screen, a sheet offers **Reopen Now** (default) and **Later**. Reopening starts the new copy the way an update does, and the old one quits when the new one has started; the view, its sort and its columns are saved first. Outside an app bundle the sheet only says when the change applies. The submenu is disabled while a sheet is attached, abandoned processes are being quit or an app is quitting to be opened again.
+**Language** checks what is in force: System Default, or the language monirust would use for whatever `AppleLanguages` holds in its own defaults, which is also where System Settings writes its per-app choice (`es-ES` checks Español; a language we do not have checks the one shown instead, English). Choosing a language writes that key and System Default removes it. AppKit reads the key only at launch, so a change applies when monirust opens again: if the language would differ from the one on screen, a sheet offers **Reopen Now** (default) and **Later**. Reopening starts the new copy the way an update does, and the old one quits when the new one has started; the view, its sort and its columns are saved first. Outside an app bundle the sheet only says when the change applies. The submenu is disabled while a sheet is attached, a clean-up is quitting what was ticked or an app is quitting to be opened again.
 
 ## Do and don't
 
@@ -345,7 +364,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Language
 
 ## Surfaces and elevation
 
-From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → information, confirmation, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → information, confirmation, clean-up, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
 
 ## Iconography
 
@@ -354,7 +373,7 @@ From back to front: window background (summary bar) → table rows (alternating)
 - **Area rows:** the SF Symbol `square.grid.2x2`, the same for all.
 - **Container rows:** their projects have the SF Symbol `folder`, like any other; containers and the virtual machine have none.
 - **Process rows:** no icon; indentation marks them.
-- **Toolbar:** SF Symbols only (`xmark.octagon` for Quit, `xmark.octagon.fill` for Quit Abandoned with its count, `line.horizontal.3.decrease.circle` / `.fill` for the filter control, `arrow.down.circle` for Update Available), rendered by the toolbar in the system style.
+- **Toolbar:** SF Symbols only (`xmark.octagon` for Quit, `xmark.octagon.fill` for the clean-up sheet with the abandoned count, `line.horizontal.3.decrease.circle` / `.fill` for the filter control, `arrow.down.circle` for Update Available), rendered by the toolbar in the system style.
 - **Notes lists:** a typographic `•` in `secondaryLabelColor` for each entry; no SF Symbol.
 - **App icon:** `assets/icon.svg`, rendered at bundle time onto Apple's icon grid (the shape fills 824 of 1024 points, transparent margin).
 
@@ -381,6 +400,7 @@ The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives
 | English | Spanish | | English | Spanish |
 | --- | --- | --- | --- | --- |
 | Memory / Disk / Network / Energy | Memoria / Disco / Red / Energía | | Quit / Force Quit / Reopen | Salir / Forzar salida / Volver a abrir |
+| Leftovers / Unknown / Startup | Olvidados / Desconocidos / Inicio automático | | Turn Off / Turn On | Desactivar / Activar |
 | Threads | Subprocesos | | CPU Time | Tiempo de CPU |
 | Compressed Memory | Memoria comprimida | | Preventing Sleep | Impedir entrada en reposo |
 | Get Info | Obtener información | | Show in Finder | Mostrar en el Finder |
@@ -418,7 +438,7 @@ Units are binary (1 GB = 1024 MB), as in Activity Monitor's memory columns. Acti
 | History graph | Data refresh | None | — | One point appended, one redraw per sample; when the window becomes visible again, one redraw shows what was recorded meanwhile |
 | View switch | View selector, menu or shortcut | None | — | Columns and sort change in place; selection, expansion and scroll stay |
 | Disclosure | User click | System | System | Expanding and collapsing groups |
-| Sheet | Get Info and Quit commands, update | System | System | Information, confirmation, error and update sheets |
+| Sheet | Get Info, Quit and Clean Up commands, update | System | System | Information, confirmation, clean-up, error and update sheets |
 | Sheet | Launch after an update, Help › What's New | System | System | What's New sheet |
 
 Everything that moves is drawn by AppKit, which already honours Reduce Motion; the history graph only redraws with the data. Keyboard focus uses the system focus ring.
@@ -449,6 +469,10 @@ Where each part of this reference lives in the code:
 | Texts in every language | `src/lang.rs`, `src/texts.rs` |
 | Language at launch, Language menu and reopening | `src/app/lang.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
+| Clean-up sheet | `src/app/clean_up.rs` |
+| What Leftovers and Unknown list, and quitting what is ticked | `src/cleanup.rs`, with the rules in `src/candidates.rs`, `src/unknown.rs` and `src/terminate.rs` |
+| Names and groups of what starts by itself | `src/startup.rs` |
+| Launch items and turning them off and on, shared with the command line | `src/launch_items.rs`, `src/launch_control.rs` |
 | Process names from what they run | `src/naming.rs` |
 | Projects: the repository of a working folder, its branch, and where not to look | `src/project.rs` |
 | OrbStack's containers: rows, figures and the rest; the engine's socket; its JSON | `src/containers.rs`, `src/containers/engine.rs`, `src/containers/json.rs` |

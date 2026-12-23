@@ -1,6 +1,7 @@
 //! The native window, built on AppKit.
 
 mod cells;
+mod clean_up;
 mod containers;
 mod controller;
 mod graph;

@@ -6,7 +6,7 @@ use libc::pid_t;
 use monirust::group::Kind;
 use monirust::monitor::{GroupId, Monitor, Needs};
 use monirust::sys::{self, SignalError};
-use monirust::terminate;
+use monirust::terminate::{self, Blocked, Refusal, Safety, Sent, group_refusal};
 
 use crate::json::Json;
 use crate::{ProcessRef, SCHEMA_VERSION, token};
@@ -69,108 +69,6 @@ Recommended order for agents:
   unknown --json | candidates --json -> inspect <process> --json ->
   quit --dry-run <process> --json -> quit <token> --json.
 ";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Refusal {
-    OtherUser,
-    Denied,
-    MacOsGroup,
-    SelfProcess,
-    Ancestor,
-    BarePidWithoutDryRun,
-}
-
-impl Refusal {
-    fn id(self) -> &'static str {
-        match self {
-            Refusal::OtherUser => "other_user",
-            Refusal::Denied => "denied",
-            Refusal::MacOsGroup => "macos_group",
-            Refusal::SelfProcess => "self_process",
-            Refusal::Ancestor => "ancestor",
-            Refusal::BarePidWithoutDryRun => "bare_pid_requires_dry_run",
-        }
-    }
-
-    fn exit_code(self) -> i32 {
-        match self {
-            Refusal::OtherUser => 4,
-            Refusal::Denied => 1,
-            Refusal::MacOsGroup => 5,
-            Refusal::SelfProcess => 6,
-            Refusal::Ancestor => 7,
-            Refusal::BarePidWithoutDryRun => 3,
-        }
-    }
-
-    fn message(self, pid: pid_t) -> String {
-        match self {
-            Refusal::OtherUser => {
-                format!("PID {pid} belongs to another user")
-            }
-            Refusal::Denied => {
-                format!("the system denied permission to signal PID {pid}")
-            }
-            Refusal::MacOsGroup => {
-                format!("PID {pid} belongs to the macOS group")
-            }
-            Refusal::SelfProcess => {
-                format!("PID {pid} is monirust-cli itself")
-            }
-            Refusal::Ancestor => {
-                format!("PID {pid} is an ancestor of monirust-cli")
-            }
-            Refusal::BarePidWithoutDryRun => format!(
-                "bare PID {pid} is accepted only with --dry-run; use the token from --json output"
-            ),
-        }
-    }
-}
-
-/// The facts about a process that the refusal rules need.
-struct Subject {
-    pid: pid_t,
-    uid: u32,
-    group_kind: Kind,
-}
-
-/// Who is asking: monirust-cli itself, its user and its ancestors.
-struct Safety {
-    uid: u32,
-    pid: pid_t,
-    ancestors: HashSet<pid_t>,
-}
-
-impl Safety {
-    fn current() -> Self {
-        let pid = std::process::id() as pid_t;
-        let mut ancestors = HashSet::new();
-        let mut next = sys::short_info(pid).map_or(0, |info| info.ppid);
-        while next > 1 && ancestors.insert(next) {
-            next = sys::short_info(next).map_or(0, |info| info.ppid);
-        }
-        Safety {
-            uid: sys::current_uid(),
-            pid,
-            ancestors,
-        }
-    }
-}
-
-/// Returns why `subject` may not be signalled, in precedence order.
-fn refusal(subject: &Subject, safety: &Safety) -> Option<Refusal> {
-    if subject.pid == safety.pid {
-        Some(Refusal::SelfProcess)
-    } else if safety.ancestors.contains(&subject.pid) {
-        Some(Refusal::Ancestor)
-    } else if subject.pid <= 1 || subject.group_kind == Kind::System {
-        Some(Refusal::MacOsGroup)
-    } else if subject.uid != safety.uid {
-        Some(Refusal::OtherUser)
-    } else {
-        None
-    }
-}
 
 fn bare_pid_refusal(target: &ProcessRef, dry_run: bool) -> Option<Refusal> {
     (target.is_bare() && !dry_run).then_some(Refusal::BarePidWithoutDryRun)
@@ -301,7 +199,7 @@ pub fn run(args: &[String]) -> i32 {
         resolve_process(*target, dry_run, force, &safety, &monitor, &mut results);
     }
     for group in &group_targets {
-        if let Some(refusal) = group_refusal(group, &safety) {
+        if let Some(refusal) = group_refusal(&group.members, &safety) {
             results.push(refused_group(group, refusal));
             continue;
         }
@@ -415,20 +313,6 @@ fn resolve_groups(
     Ok(targets)
 }
 
-fn group_refusal(group: &GroupTarget, safety: &Safety) -> Option<Refusal> {
-    if group.members.contains(&safety.pid) {
-        Some(Refusal::SelfProcess)
-    } else if group
-        .members
-        .iter()
-        .any(|pid| safety.ancestors.contains(pid))
-    {
-        Some(Refusal::Ancestor)
-    } else {
-        None
-    }
-}
-
 fn refused_group(group: &GroupTarget, refusal: Refusal) -> ResultEntry {
     let what = match refusal {
         Refusal::SelfProcess => "monirust-cli itself",
@@ -520,36 +404,11 @@ fn check_ready(
     monitor: &Monitor,
     results: &mut Vec<ResultEntry>,
 ) -> Option<Ready> {
-    if sys::identity(pid) != Some(tracked.identity) {
-        results.push(already_gone(
-            pid,
-            token,
-            name,
-            "changed",
-            "process changed state before it could be quit",
-        ));
-        return None;
-    }
     let group_kind = monitor
         .group(tracked.group)
         .map_or(fallback_kind, |group| group.kind());
-    let subject = Subject {
-        pid,
-        uid: info.uid,
-        group_kind,
-    };
-    if let Some(refusal) = refusal(&subject, safety) {
-        results.push(refused(pid, token, name, refusal));
-        return None;
-    }
-    if info.zombie {
-        results.push(already_gone(
-            pid,
-            token,
-            name,
-            "zombie",
-            "zombie process already exited",
-        ));
+    if let Err(blocked) = terminate::check(pid, tracked.identity, info, group_kind, safety) {
+        results.push(blocked_entry(pid, token, name, blocked));
         return None;
     }
     Some(Ready {
@@ -572,27 +431,9 @@ fn act_ready(ready: Ready, dry_run: bool, force: bool, results: &mut Vec<ResultE
         results.push(would_quit(ready.pid, ready.token, ready.name, message));
         return;
     }
-    signal_or_ask(ready, force, results);
-}
-
-fn signal_or_ask(ready: Ready, force: bool, results: &mut Vec<ResultEntry>) {
-    if !force && terminate::ask_app_to_quit(ready.pid, ready.identity) {
-        results.push(asked_to_quit(
-            ready.pid,
-            ready.token,
-            ready.name,
-            "asked to quit (app)",
-        ));
-        return;
+    for sent in terminate::quit_together(&[(ready.pid, ready.identity)], force) {
+        results.push(sent_entry(ready.clone(), sent, force));
     }
-    signal_process(
-        ready.pid,
-        ready.token,
-        ready.name,
-        ready.identity,
-        force,
-        results,
-    );
 }
 
 fn process_group(
@@ -632,36 +473,11 @@ fn process_group(
         };
         let token = info.start_ns.map(|start| token(pid, start));
         let name = Some(tracked.name.clone());
-        if sys::identity(pid) != Some(tracked.identity) {
-            outcomes.push(Member::Done(already_gone(
-                pid,
-                token,
-                name,
-                "changed",
-                "process changed state before it could be quit",
-            )));
-            continue;
-        }
         let group_kind = monitor
             .group(tracked.group)
             .map_or(group.kind, |tracked_group| tracked_group.kind());
-        let subject = Subject {
-            pid,
-            uid: info.uid,
-            group_kind,
-        };
-        if let Some(refusal) = refusal(&subject, safety) {
-            outcomes.push(Member::Done(refused(pid, token, name, refusal)));
-            continue;
-        }
-        if info.zombie {
-            outcomes.push(Member::Done(already_gone(
-                pid,
-                token,
-                name,
-                "zombie",
-                "zombie process already exited",
-            )));
+        if let Err(blocked) = terminate::check(pid, tracked.identity, &info, group_kind, safety) {
+            outcomes.push(Member::Done(blocked_entry(pid, token, name, blocked)));
             continue;
         }
         outcomes.push(Member::Ready(Ready {
@@ -700,65 +516,67 @@ fn process_group(
         return;
     }
 
-    let mut asked = vec![false; outcomes.len()];
-    let mut any_asked = false;
-    if !force {
-        // Ask regular apps first; if one is asked, helpers follow it and no
-        // member gets a raw signal.
-        for (index, outcome) in outcomes.iter().enumerate() {
-            if let Member::Ready(ready) = outcome
-                && terminate::ask_app_to_quit(ready.pid, ready.identity)
-            {
-                asked[index] = true;
-                any_asked = true;
-            }
-        }
-    }
-    for (index, outcome) in outcomes.into_iter().enumerate() {
-        match outcome {
-            Member::Done(entry) => results.push(entry),
+    let targets: Vec<_> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            Member::Done(_) => None,
+            Member::Ready(ready) => Some((ready.pid, ready.identity)),
+        })
+        .collect();
+    let mut sent = terminate::quit_together(&targets, force).into_iter();
+    for outcome in outcomes {
+        results.push(match outcome {
+            Member::Done(entry) => entry,
             Member::Ready(ready) => {
-                if any_asked {
-                    let mut entry =
-                        asked_to_quit(ready.pid, ready.token, ready.name, "asked to quit (app)");
-                    if !asked[index] {
-                        entry.status = Status::FollowsApp;
-                        entry.message = "left to follow the app; it may outlive it".to_owned();
-                    }
-                    results.push(entry);
-                } else {
-                    signal_process(
-                        ready.pid,
-                        ready.token,
-                        ready.name,
-                        ready.identity,
-                        force,
-                        results,
-                    );
-                }
+                let sent = sent.next().expect("one answer for each target");
+                sent_entry(ready, sent, force)
             }
+        });
+    }
+}
+
+fn blocked_entry(
+    pid: pid_t,
+    token: Option<String>,
+    name: Option<String>,
+    blocked: Blocked,
+) -> ResultEntry {
+    match blocked {
+        Blocked::Changed => already_gone(
+            pid,
+            token,
+            name,
+            "changed",
+            "process changed state before it could be quit",
+        ),
+        Blocked::Refused(refusal) => refused(pid, token, name, refusal),
+        Blocked::Zombie => {
+            already_gone(pid, token, name, "zombie", "zombie process already exited")
         }
     }
 }
 
-fn signal_process(
-    pid: pid_t,
-    token: Option<String>,
-    name: Option<String>,
-    identity: sys::Identity,
-    force: bool,
-    results: &mut Vec<ResultEntry>,
-) {
-    let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
-    match sys::signal(pid, identity, signal) {
-        Ok(()) => results.push(quit(pid, token, name, force)),
-        Err(SignalError::Gone) => {
-            results.push(already_gone(pid, token, name, "exited", "process exited"));
+fn sent_entry(ready: Ready, sent: Sent, force: bool) -> ResultEntry {
+    let Ready {
+        pid, token, name, ..
+    } = ready;
+    match sent {
+        Sent::Asked => asked_to_quit(pid, token, name, "asked to quit (app)"),
+        Sent::Follows => ResultEntry {
+            status: Status::FollowsApp,
+            ..asked_to_quit(
+                pid,
+                token,
+                name,
+                "left to follow the app; it may outlive it",
+            )
+        },
+        Sent::Signalled(Ok(())) => quit(pid, token, name, force),
+        Sent::Signalled(Err(SignalError::Gone)) => {
+            already_gone(pid, token, name, "exited", "process exited")
         }
-        Err(SignalError::Denied) => {
-            results.push(refused(pid, token, name, Refusal::Denied));
-        }
-        Err(SignalError::Other(code)) => results.push(ResultEntry {
+        Sent::Signalled(Err(SignalError::Denied)) => refused(pid, token, name, Refusal::Denied),
+        Sent::Signalled(Err(SignalError::Other(code))) => ResultEntry {
             token,
             pid: Some(pid),
             name,
@@ -766,7 +584,7 @@ fn signal_process(
             reason: Some("signal_failed".to_owned()),
             message: format!("refused: could not signal process (error {code})"),
             exit_code: 1,
-        }),
+        },
     }
 }
 
@@ -873,85 +691,6 @@ fn error(json: bool, code: &'static str, message: &str) -> i32 {
 mod tests {
     use super::*;
 
-    fn safety() -> Safety {
-        Safety {
-            uid: 501,
-            pid: 100,
-            ancestors: HashSet::from([200, 300]),
-        }
-    }
-
-    fn subject(pid: pid_t, uid: u32, group_kind: Kind) -> Subject {
-        Subject {
-            pid,
-            uid,
-            group_kind,
-        }
-    }
-
-    #[test]
-    fn refuses_every_forbidden_target() {
-        let safety = safety();
-        assert_eq!(
-            refusal(&subject(100, 501, Kind::Other), &safety),
-            Some(Refusal::SelfProcess)
-        );
-        assert_eq!(
-            refusal(&subject(200, 501, Kind::Other), &safety),
-            Some(Refusal::Ancestor)
-        );
-        assert_eq!(
-            refusal(&subject(300, 501, Kind::App), &safety),
-            Some(Refusal::Ancestor)
-        );
-        assert_eq!(
-            refusal(&subject(400, 501, Kind::System), &safety),
-            Some(Refusal::MacOsGroup)
-        );
-        assert_eq!(
-            refusal(&subject(1, 0, Kind::Other), &safety),
-            Some(Refusal::MacOsGroup)
-        );
-        assert_eq!(
-            refusal(&subject(500, 0, Kind::Other), &safety),
-            Some(Refusal::OtherUser)
-        );
-        // A root process in the macOS group is refused as the macOS group.
-        assert_eq!(
-            refusal(&subject(406, 0, Kind::System), &safety),
-            Some(Refusal::MacOsGroup)
-        );
-        // This user's ordinary app and standalone processes are allowed.
-        assert_eq!(refusal(&subject(600, 501, Kind::App), &safety), None);
-        assert_eq!(refusal(&subject(601, 501, Kind::Other), &safety), None);
-    }
-
-    #[test]
-    fn refusal_exit_codes_are_distinct() {
-        let codes = [
-            Refusal::BarePidWithoutDryRun.exit_code(),
-            Refusal::OtherUser.exit_code(),
-            Refusal::MacOsGroup.exit_code(),
-            Refusal::SelfProcess.exit_code(),
-            Refusal::Ancestor.exit_code(),
-            Refusal::Denied.exit_code(),
-        ];
-        assert_eq!(codes, [3, 4, 5, 6, 7, 1]);
-        let unique: HashSet<_> = codes.into_iter().collect();
-        assert_eq!(unique.len(), codes.len());
-        for refusal in [
-            Refusal::BarePidWithoutDryRun,
-            Refusal::OtherUser,
-            Refusal::MacOsGroup,
-            Refusal::SelfProcess,
-            Refusal::Ancestor,
-            Refusal::Denied,
-        ] {
-            assert!(!refusal.id().is_empty());
-            assert!(refusal.message(42).contains("42"));
-        }
-    }
-
     #[test]
     fn bare_pids_are_only_allowed_in_dry_run() {
         let bare = ProcessRef {
@@ -1055,28 +794,13 @@ mod tests {
     }
 
     #[test]
-    fn groups_containing_self_or_ancestors_are_refused() {
-        let safety = safety();
-        let group = |members: &[pid_t]| GroupTarget {
+    fn a_refused_group_is_named_whole() {
+        let group = GroupTarget {
             name: "Terminal".to_owned(),
             kind: Kind::App,
-            members: members.to_vec(),
+            members: vec![10, 200],
         };
-        assert_eq!(
-            group_refusal(&group(&[10, 100]), &safety),
-            Some(Refusal::SelfProcess)
-        );
-        assert_eq!(
-            group_refusal(&group(&[10, 200]), &safety),
-            Some(Refusal::Ancestor)
-        );
-        assert_eq!(
-            group_refusal(&group(&[200, 100]), &safety),
-            Some(Refusal::SelfProcess)
-        );
-        assert_eq!(group_refusal(&group(&[10, 11]), &safety), None);
-
-        let refused = refused_group(&group(&[10, 200]), Refusal::Ancestor);
+        let refused = refused_group(&group, Refusal::Ancestor);
         assert_eq!(refused.status.id(), "refused");
         assert_eq!(refused.reason.as_deref(), Some("ancestor"));
         assert_eq!(refused.exit_code, 7);

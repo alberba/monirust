@@ -148,11 +148,11 @@ pub fn menu_state(tag: NSInteger) -> NSControlStateValue {
 }
 
 /// Whether the language can be changed now: reopening would cut short an open
-/// sheet, the wait before stopping abandoned processes by force, or the wait
+/// sheet, a clean-up that is still quitting processes, or the wait
 /// for an app that is to be opened again.
 pub fn can_choose(controller: &Controller) -> bool {
     controller.ui().window.attachedSheet().is_none()
-        && !controller.has_pending_abandoned()
+        && !controller.is_cleaning_up()
         && !reopen::is_pending(controller)
 }
 

@@ -1,0 +1,38 @@
+# monirust
+
+A process monitor for macOS: a window (`src/app/`) and `monirust-cli`
+(`src/bin/monirust-cli/`) over one library. It runs on its owner's own Mac,
+next to the copy they use every day.
+
+## The owner's Mac is not a test bench
+
+- **Work only on what you started.** Quit, signal, disable or change only your
+  own throwaway processes, launch agents and app copies. Read the rest.
+- **Try the window in an isolated copy** with its own bundle identifier, so
+  that it has its own preferences and never replaces the running monirust. System settings stay as they are.
+- **Leave nothing behind.** Remove your copies, preferences, agents and scratch
+  files, also when a trial fails, and report whatever could not be removed.
+- **Capture only your own window, showing invented data.** What people publish
+  here (issues, pull requests, tests, captures) is public: use made-up
+  projects, branches, paths and command lines.
+
+## Limits of the app
+
+- **macOS must never ask for access because of monirust.** Clear a path with
+  `project::can_look_at` before any disk access, `stat` included.
+- **A raw argument can hold a password.** It is shown only where someone asks
+  for one process's details: Get Info and `inspect`. Names, lists, JSON, logs
+  and web searches carry the cleaned name.
+- **Being light is a feature.** Read a figure only while something shows it,
+  and measure CPU against `main` when you touch the refresh.
+
+## Where things are
+
+- [DESIGN.md](DESIGN.md): before changing anything on screen. Its
+  implementation map says which file holds each part.
+- [CODING_STANDARDS.md](CODING_STANDARDS.md): before writing or reviewing code.
+- [README.md](README.md#development): the four checks to run before a push.
+- [release-notes/README.md](release-notes/README.md): before writing one.
+
+A screen that does not exist yet starts as a mock-up that the owner approves.
+Code, commits, issues and pull requests are in English; the owner merges.

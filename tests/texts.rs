@@ -11,7 +11,9 @@ const NOT_TRANSLATED: &[&str] = &[
     "{name} (PID {pid})",
     "{} (PID {pid})",
     "PID {pid}",
-    "{} (PID {}) — {} — {memory}",
+    "{} (PID {})",
+    "{name} — {memory}",
+    "{line}. {force}",
     "{name}: {what}",
     "MONIRUST_TEST_ENGINE_HOME",
     // Only for the web search, which is in English.
@@ -78,6 +80,8 @@ const IDENTIFIERS: &[&str] = &[
     "body",
     "draft",
     "prerelease",
+    // A reason that `launch_control` gives.
+    "apple",
 ];
 
 /// Whether `code` gives AppKit a text to show.
