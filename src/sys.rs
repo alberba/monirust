@@ -562,6 +562,26 @@ pub fn working_folder(pid: pid_t) -> Option<String> {
     (!path.is_empty()).then(|| String::from_utf8_lossy(&path).into_owned())
 }
 
+/// `folder` spelled as the kernel spells it in [`working_folder`], which can
+/// differ in case or Unicode form. The folder is not read.
+pub fn path_on_disk(folder: &str) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW)
+        .open(folder)
+        .ok()?;
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the call writes at most `PATH_MAX` bytes, the buffer's size.
+    let status = unsafe { libc::fcntl(folder.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    if status == -1 {
+        return None;
+    }
+    let path = CStr::from_bytes_until_nul(&path).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
 /// Where every volume is mounted, from what the kernel already knows: no
 /// volume is asked, so a network one that does not answer cannot block.
 pub fn mount_points() -> Vec<String> {

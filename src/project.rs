@@ -59,7 +59,7 @@ pub enum Found {
 #[derive(Default)]
 pub struct Finder {
     /// The user's home folder as the user record writes it and as the kernel
-    /// reports it, when a symbolic link makes them differ.
+    /// reports it, when a symbolic link or another spelling makes them differ.
     homes: Vec<String>,
     mounts: Vec<String>,
     /// Sample in which `mounts` was read.
@@ -102,7 +102,8 @@ impl Finder {
     }
 }
 
-/// The spellings of the home folder `home`: as given and without symbolic links.
+/// The spellings of the home folder `home`: as given and as the kernel reports
+/// it.
 fn homes(home: &str, mounts: &[String]) -> Vec<String> {
     let mut homes = vec![without_data_volume(home).to_owned()];
     let real = without_links(home, mounts);
@@ -125,6 +126,8 @@ fn without_links(path: &str, mounts: &[String]) -> String {
         rest = rest.trim_start_matches('/').to_owned();
         let (name, after) = rest.split_once('/').unwrap_or((&rest, ""));
         if name.is_empty() {
+            // A name can be written in more than one Unicode form.
+            let real = sys::path_on_disk(&real).unwrap_or(real);
             return without_data_volume(&real).to_owned();
         }
         let next = resolve(&real, name);
@@ -354,6 +357,16 @@ pub fn labels(repositories: &[&Repository]) -> Vec<String> {
             if twins.is_empty() {
                 return repository.name.clone();
             }
+            // Side by side, as `shop` and a bare `shop.git`, only the whole
+            // name of the folder differs.
+            let (beside, twins): (Vec<&&Repository>, Vec<_>) = twins
+                .into_iter()
+                .partition(|twin| parent(&twin.folder) == parent(&repository.folder));
+            let name = if beside.is_empty() {
+                &repository.name
+            } else {
+                file_name(&repository.folder)
+            };
             let deepest = repository.folder.matches('/').count();
             let depth = (1..deepest)
                 .find(|&depth| {
@@ -363,7 +376,7 @@ pub fn labels(repositories: &[&Repository]) -> Vec<String> {
                 .unwrap_or(deepest);
             let above = above(repository, depth);
             let above = if above.is_empty() { "/" } else { &above };
-            format!("{} ({above})", repository.name)
+            format!("{name} ({above})")
         })
         .collect()
 }
@@ -671,6 +684,18 @@ mod tests {
     }
 
     #[test]
+    fn a_home_in_another_unicode_form_is_still_home() {
+        let root = Folder::new("unicode-home");
+        root.repository("jose\u{301}");
+        root.repository("jose\u{301}/Documents/shop");
+        let homes = homes(&root.path("jos\u{e9}"), &[]);
+        for inside in ["Documents/shop", "code"] {
+            let folder = root.folder(&format!("jose\u{301}/{inside}"));
+            assert_eq!(find(&folder, &homes, &[]), Found::Nothing, "{inside}");
+        }
+    }
+
+    #[test]
     fn links_are_not_read_on_other_volumes_or_in_private_folders() {
         use std::os::unix::fs::symlink;
         let root = Folder::new("links");
@@ -725,6 +750,11 @@ mod tests {
         assert_eq!(labels_of(&all), ["api (acme)", "api (globex)", "shop"]);
         let deep = ["/w/a/src/api", "/w/b/src/api"].map(make);
         assert_eq!(labels_of(&deep), ["api (a/src)", "api (b/src)"]);
+        // A bare repository beside a clone, and another further away.
+        let mut bare = ["/w/x/shop", "/w/x/shop.git", "/w/y/shop"].map(make);
+        bare[1].name = "shop".to_owned();
+        assert_eq!(labels_of(&bare), ["shop (x)", "shop.git (x)", "shop (y)"]);
+        assert_eq!(labels_of(&bare[..2]), ["shop (x)", "shop.git (x)"]);
         let nested = ["/api", "/w/api"].map(make);
         assert_ne!(labels_of(&nested)[0], labels_of(&nested)[1]);
     }
