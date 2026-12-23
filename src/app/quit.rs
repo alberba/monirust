@@ -297,14 +297,14 @@ pub fn confirm_row(controller: &Controller, row: Row) {
             };
         }
     });
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), Some(&handler));
 }
 
 pub fn show_failure(controller: &Controller, message: &NSString) {
     let alert = NSAlert::new(controller.mtm());
     alert.setMessageText(&ns(texts::STILL_RUNNING));
     alert.setInformativeText(message);
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), None);
 }
 
 /// The processes a project's confirmation is about to quit, one per line.

@@ -674,7 +674,7 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
                 unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&start) };
             }
         });
-        alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
+        alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), Some(&handler));
         whats_new::scroll_to_top(&view);
     } else {
         let manual = manual_command_view(mtm);
@@ -691,7 +691,7 @@ fn present_available(controller: &Controller, info: &UpdateInfo) {
         container.addSubview(&manual);
         alert.setAccessoryView(Some(&container));
         alert.addButtonWithTitle(&ns(texts::OK));
-        alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+        alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), None);
         whats_new::scroll_to_top(&notes_view);
     }
 }
@@ -745,7 +745,7 @@ pub fn present_alert(controller: &Controller, style: NSAlertStyle, title: &str, 
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(info));
     alert.addButtonWithTitle(&ns(texts::OK));
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), None);
 }
 
 /// What an update has to wait for, if anything.
@@ -843,8 +843,7 @@ fn present_progress(controller: &Controller, version: &str) {
     content.addSubview(&body);
     sheet.setContentView(Some(&content));
     controller
-        .ui()
-        .window
+        .sheet_window()
         .beginSheet_completionHandler(&sheet, None);
     *controller.updater().progress.borrow_mut() = Some(sheet);
 }

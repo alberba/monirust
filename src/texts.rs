@@ -102,6 +102,7 @@ texts! {
     VIEW = "View", "Visualización";
     HIDE_MACOS = "Hide macOS Processes", "Ocultar procesos de macOS";
     HIDE_APPLE = "Hide Apple Apps", "Ocultar apps de Apple";
+    SHOW_IN_MENU_BAR = "Show in Menu Bar", "Mostrar en la barra de menús";
     GET_INFO = "Get Info", "Obtener información";
     SEARCH_WEB = "Search the Web", "Buscar en internet";
     QUIT_PROCESS_MENU = "Quit Process…", "Salir del proceso…";
@@ -114,6 +115,11 @@ texts! {
     BRING_ALL_TO_FRONT = "Bring All to Front", "Traer todo al frente";
     HELP = "Help", "Ayuda";
     WHATS_NEW = "What's New", "Novedades";
+
+    // --- Menu of the menu bar item ---
+    MOST_CPU = "Using the Most CPU", "Lo que más CPU usa";
+    OPEN_MONIRUST = "Open monirust", "Abrir monirust";
+    REMOVE_FROM_MENU_BAR = "Remove from the Menu Bar", "Quitar de la barra de menús";
 
     // --- Views and columns ---
     SUBTITLE = "All Processes by App", "Procesos por app";
@@ -487,6 +493,7 @@ messages! {
     search_web_for(name) = "Search the Web for “{name}”", "Buscar “{name}” en internet";
     whats_new_in(version) = "What's New in monirust {version}", "Novedades de monirust {version}";
     readable_of(readable, total) = "{readable} of {total}", "{readable} de {total}";
+    amount_of(used, total) = "{used} of {total}", "{used} de {total}";
     point_cpu(percent) = "{percent} % CPU", "{percent} % de CPU";
     /// Of the disk or the network, both ways added up.
     point_total(rate) = "{rate} in total", "{rate} en total";

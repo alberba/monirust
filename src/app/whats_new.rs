@@ -74,7 +74,7 @@ pub fn show_on_update(controller: &Controller, previous_install: bool) {
     }
     if release_notes::should_show_on_launch(seen.as_deref(), previous_install, current) {
         present(
-            &controller.ui().window,
+            controller.sheet_window(),
             controller.mtm(),
             current,
             release_notes::NOTES,
@@ -85,7 +85,7 @@ pub fn show_on_update(controller: &Controller, previous_install: bool) {
 /// Shows the running version's notes from Help › What's New.
 pub fn show(controller: &Controller) {
     present(
-        &controller.ui().window,
+        controller.sheet_window(),
         controller.mtm(),
         release_notes::VERSION,
         release_notes::NOTES,

@@ -48,7 +48,7 @@ impl Memory {
 }
 
 /// CPU usage rounded to one decimal, where 100 is one full core.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Cpu(u64);
 
 impl Cpu {

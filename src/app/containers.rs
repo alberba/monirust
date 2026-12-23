@@ -351,7 +351,7 @@ pub fn confirm(controller: &Controller) {
             stop(&this, project.clone(), names.clone(), targets.clone());
         }
     });
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), Some(&handler));
 }
 
 fn stop(
@@ -445,6 +445,10 @@ pub fn may_quit(controller: &Controller) -> bool {
         }
     });
     *runtime.question.borrow_mut() = Some(alert.window());
+    // Quit can come from the menu bar item, with the window closed.
+    if controller.is_closed() {
+        controller.bring_back();
+    }
     let window = &controller.ui().window;
     window.makeKeyAndOrderFront(None);
     alert.beginSheetModalForWindow_completionHandler(window, Some(&handler));
@@ -463,7 +467,7 @@ fn report(controller: &Controller, result: &Report) {
     }
     alert.setAccessoryView(Some(&line_list(controller, &lines, 420.0)));
     alert.addButtonWithTitle(&ns(texts::OK));
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), None);
 }
 
 fn describe(names: &[String], outcomes: &[Outcome]) -> (String, Vec<String>) {

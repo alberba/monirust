@@ -15,6 +15,7 @@ const NOT_TRANSLATED: &[&str] = &[
     "{name} — {memory}",
     "{line}. {force}",
     "{name}: {what}",
+    "{name}: {figure}",
     "MONIRUST_TEST_ENGINE_HOME",
     // Only for the web search, which is in English.
     "\\\"{name}\\\" macOS process",
@@ -26,6 +27,7 @@ const NOT_TRANSLATED: &[&str] = &[
     "MainWindow",
     // Keys of the defaults.
     "SelectedView",
+    "ShowInMenuBar",
     "ViewSort.Column.{view_key}",
     "ViewSort.Ascending.{view_key}",
     "ViewColumns.{view_key}",

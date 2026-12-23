@@ -31,6 +31,15 @@ pub fn save_selected_view(key: &str) {
     set(&defaults, &value, &NSString::from_str("SelectedView"));
 }
 
+/// Whether the user turned the menu bar item on. It is off until then.
+pub fn shows_menu_bar(defaults: &NSUserDefaults) -> bool {
+    defaults.boolForKey(ns_string!("ShowInMenuBar"))
+}
+
+pub fn save_shows_menu_bar(defaults: &NSUserDefaults, on: bool) {
+    defaults.setBool_forKey(on, ns_string!("ShowInMenuBar"));
+}
+
 pub fn load_sort(view: &View) -> Sort {
     let defaults = NSUserDefaults::standardUserDefaults();
     let column = defaults
@@ -267,6 +276,26 @@ fn set(defaults: &NSUserDefaults, value: &NSString, key: &NSString) {
 mod tests {
     use super::*;
     use objc2_foundation::NSKeyedArchiver;
+
+    #[test]
+    fn the_menu_bar_item_is_off_until_it_is_turned_on() {
+        // Defaults in a file of the test's own: macOS keeps an empty one in the
+        // Preferences folder for every other name.
+        let folder = std::env::temp_dir().join(format!("monirust-prefs-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        let name = NSString::from_str(folder.join("menu-bar").to_str().unwrap());
+        let defaults =
+            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name)).unwrap();
+        let first = shows_menu_bar(&defaults);
+        let saved = [true, false].map(|on| {
+            save_shows_menu_bar(&defaults, on);
+            shows_menu_bar(&defaults)
+        });
+        defaults.removePersistentDomainForName(&name);
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(!first);
+        assert_eq!(saved, [true, false]);
+    }
 
     #[test]
     fn columns_encode_and_decode_in_order() {
