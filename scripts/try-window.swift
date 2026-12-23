@@ -83,7 +83,7 @@ func staysInside(_ target: Target) -> Bool {
             return ["Leftovers", "Olvidados", "Unknown", "Desconocidos", "Startup", "Inicio automático"].contains(plain)
         }
         return role == kAXButtonRole && subrole != kAXSwitchSubrole && (
-            ["OK", "Aceptar", "Cancel", "Cancelar", "Close", "Cerrar", "Done", "Listo", "Later", "Más tarde", "Quit…", "Salir…"]
+            ["OK", "Aceptar", "Cancel", "Cancelar", "Close", "Cerrar", "Done", "Listo", "Later", "Más tarde", "Not Now", "Ahora no", "Quit…", "Salir…"]
                 .contains(name) || name.hasPrefix("Details of “") || name.hasPrefix("Detalles de “"))
     }
     guard holders.contains(kAXToolbarRole) && holders.contains(kAXWindowRole) else { return false }
@@ -102,7 +102,7 @@ if command == "self-test" {
     }
     let button = kAXButtonRole, item = kAXMenuItemRole, box = kAXCheckBoxRole
     let inside = [target(button, "Quit", bar), target(button, "Limpieza (3)", bar), target(kAXRadioButtonRole, "CPU", bar),
-        target(button, "Cancel", sheet), target(button, "Quit…", sheet), target(button, "Details of “x”", sheet),
+        target(button, "Cancel", sheet), target(button, "Ahora no", sheet), target(button, "Quit…", sheet), target(button, "Details of “x”", sheet),
         target(kAXRadioButtonRole, "Startup (7)", sheet), target(item, "CPU", menu, action: "selectView:")]
     let refused = ["Quit", "Force Quit", "Quit and Reopen", "Turn Off", "Quit Ticked", "Salir", "Forzar salida", "Desactivar",
         "Reopen Now", "Update", "Copy", "new"].map { target(button, $0, sheet) } + [
