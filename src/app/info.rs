@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 use block2::RcBlock;
 use libc::pid_t;
+use monirust::containers::{ContainerId, StackId};
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
 use monirust::known::{self, Known};
@@ -102,6 +103,12 @@ enum Target {
     Project {
         id: ProjectId,
     },
+    Container {
+        id: ContainerId,
+    },
+    Stack {
+        id: StackId,
+    },
 }
 
 struct SectionRefs {
@@ -120,6 +127,7 @@ enum LiveField {
     GroupCpu,
     GroupMemory,
     GroupCpuTime,
+    ContainerState,
 }
 
 struct FieldData {
@@ -162,7 +170,9 @@ fn next_id() -> u64 {
 impl Sheet {
     /// Figures the sheet still shows live, or `None` once it shows an exit.
     pub(super) fn live_needs(&self) -> Option<Needs> {
-        sheet_needs(self.exited)
+        // It shows no figures of a container.
+        let figures = !matches!(self.target, Target::Container { .. } | Target::Stack { .. });
+        sheet_needs(self.exited).filter(|_| figures)
     }
 }
 
@@ -269,8 +279,10 @@ fn single_row(outline: &objc2_app_kit::NSOutlineView, index: isize) -> Option<Ro
     Row::from_item(&item)
 }
 
+/// Whether there is something to say of `row`: of what is left of a virtual
+/// machine there is no more than its tooltip.
 fn exists(controller: &Controller, row: Row) -> bool {
-    controller.state().exists(row)
+    !matches!(row, Row::Machine(_)) && controller.state().exists(row)
 }
 
 fn open(controller: &Controller, row: Row) {
@@ -434,6 +446,8 @@ pub fn update(controller: &Controller) {
                 .is_some_and(|process| process.identity == identity),
             Target::Group { id } => state.monitor.group(id).is_some(),
             Target::Project { id } => state.monitor.project(id).is_some(),
+            Target::Container { id } => state.exists(Row::Container(id)),
+            Target::Stack { id } => state.exists(Row::Stack(id)),
         };
         if !alive {
             sheet.exited = true;
@@ -488,8 +502,14 @@ fn live_value(
                 | LiveField::GroupCpu
                 | LiveField::GroupMemory
                 | LiveField::GroupCpuTime => summed_value(state, target, field, decimal),
+                LiveField::ContainerState => MISSING.to_owned(),
             }
         }
+        Target::Container { id } => state.containers.container(*id).map_or_else(
+            || MISSING.to_owned(),
+            |container| container_state(container.reading.paused).to_string(),
+        ),
+        Target::Stack { .. } => MISSING.to_owned(),
         Target::Group { .. } | Target::Project { .. } => {
             summed_value(state, target, field, decimal)
         }
@@ -533,6 +553,7 @@ fn summed_value(
                 process.and_then(|process| state.monitor.group(process.group)),
             )
         }
+        Target::Container { .. } | Target::Stack { .. } => (None, 0, None),
     };
     match field {
         LiveField::Processes => group.map_or_else(
@@ -743,6 +764,58 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 ask_manual: None,
             })
         }
+        Row::Container(id) => {
+            let container = state.containers.container(id)?;
+            let stack = container.stack.and_then(|id| state.containers.stack(id));
+            let reading = &container.reading;
+            let mut fields = vec![
+                field(texts::NAME, reading.name.clone()),
+                field(texts::IMAGE, reading.image.clone()),
+            ];
+            if let Some(stack) = stack {
+                fields.push(field(texts::PROJECT, stack.name.clone()));
+                if let Some(folder) = &stack.compose.folder {
+                    fields.push(field(texts::FOLDER, folder.clone()));
+                }
+            }
+            fields.push(live(texts::STATE, LiveField::ContainerState));
+            Some(Content {
+                title: container.name.clone(),
+                subtitle: texts::CONTAINER.to_string(),
+                sections: vec![SectionData {
+                    title: texts::IDENTITY,
+                    fields,
+                }],
+                target: Target::Container { id },
+                finder_path: None,
+                exit_message: texts::CONTAINER_GONE,
+                ask_manual: None,
+            })
+        }
+        Row::Stack(id) => {
+            let stack = state.containers.stack(id)?;
+            // The name Compose has for it, which the row may not show.
+            let mut fields = vec![
+                field(texts::NAME, stack.name.clone()),
+                field(texts::PROJECT, stack.compose.project.clone()),
+            ];
+            if let Some(folder) = &stack.compose.folder {
+                fields.push(field(texts::FOLDER, folder.clone()));
+            }
+            Some(Content {
+                title: stack.name.clone(),
+                subtitle: texts::PROJECT.to_string(),
+                sections: vec![SectionData {
+                    title: texts::IDENTITY,
+                    fields,
+                }],
+                target: Target::Stack { id },
+                finder_path: None,
+                exit_message: texts::CONTAINERS_GONE,
+                ask_manual: None,
+            })
+        }
+        Row::Machine(_) => None,
         Row::Group(id) => {
             let group = state.monitor.group(id)?;
             let kind = group.kind();
@@ -803,6 +876,14 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 ask_manual: None,
             })
         }
+    }
+}
+
+fn container_state(paused: bool) -> Text {
+    if paused {
+        texts::PAUSED
+    } else {
+        texts::RUNNING
     }
 }
 
@@ -1304,6 +1385,10 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     }
     buttons.push(&copy_button);
     buttons.push(&quit_button);
+    if matches!(row, Row::Container(_) | Row::Stack(_)) {
+        // It has no file to show and is not a process to quit.
+        buttons = vec![&copy_button];
+    }
     for button in buttons {
         button.sizeToFit();
         let width = button.frame().size.width.max(60.0);

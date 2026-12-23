@@ -2253,17 +2253,31 @@ impl Monitor {
         hidden: Hidden,
         out: &mut Vec<GroupId>,
     ) {
+        self.visible_groups_and(None, sort, filter, hidden, out);
+    }
+
+    /// Like [`Self::visible_groups`], with the group `also` even if none of
+    /// its processes pass `filter`: something else in it does.
+    pub fn visible_groups_and(
+        &self,
+        also: Option<GroupId>,
+        sort: Sort,
+        filter: &Filter,
+        hidden: Hidden,
+        out: &mut Vec<GroupId>,
+    ) {
+        let everything = Filter::default();
         let mut visible: Vec<(GroupId, GroupFigures)> = self
             .groups
             .values()
             .filter_map(|group| {
+                let filter = if also == Some(group.id) {
+                    &everything
+                } else {
+                    filter
+                };
                 let shown = self.group_figures(group, filter, hidden).members > 0;
-                shown.then(|| {
-                    (
-                        group.id,
-                        self.group_figures(group, &Filter::default(), hidden),
-                    )
-                })
+                shown.then(|| (group.id, self.group_figures(group, &everything, hidden)))
             })
             .collect();
         visible.sort_by(|(a_id, a), (b_id, b)| {
@@ -2846,7 +2860,7 @@ fn update_usage(
 }
 
 /// CPU time spent over wall time elapsed, in percent of one core.
-fn rate(spent_ns: u64, elapsed_ns: u64) -> f32 {
+pub(crate) fn rate(spent_ns: u64, elapsed_ns: u64) -> f32 {
     if elapsed_ns == 0 {
         return 0.0;
     }
@@ -2892,7 +2906,7 @@ fn detach(groups: &mut HashMap<GroupId, TrackedGroup>, id: GroupId, pid: pid_t) 
 }
 
 /// Case-insensitive name order that does not allocate.
-fn compare_names(a: &str, b: &str) -> Ordering {
+pub(crate) fn compare_names(a: &str, b: &str) -> Ordering {
     a.chars()
         .flat_map(char::to_lowercase)
         .cmp(b.chars().flat_map(char::to_lowercase))
@@ -2904,7 +2918,7 @@ fn compare_shown_names(a: &TrackedProcess, b: &TrackedProcess) -> Ordering {
 }
 
 /// Unreadable figures sort below every readable one.
-fn compare_cpu(a: Option<f32>, b: Option<f32>) -> Ordering {
+pub(crate) fn compare_cpu(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
 }
 
@@ -2919,7 +2933,7 @@ fn compare_power(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.map(Power::new).cmp(&b.map(Power::new))
 }
 
-fn directed(order: Ordering, sort: Sort) -> Ordering {
+pub(crate) fn directed(order: Ordering, sort: Sort) -> Ordering {
     if sort.ascending {
         order
     } else {

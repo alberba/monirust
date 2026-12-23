@@ -118,6 +118,13 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     );
     add(
         &view,
+        texts::STOP_CONTAINERS_MENU,
+        sel!(stopContainers:),
+        "",
+        mtm,
+    );
+    add(
+        &view,
         texts::QUIT_ABANDONED_MENU,
         sel!(quitAbandoned:),
         "",

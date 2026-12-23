@@ -44,8 +44,8 @@ pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
             .group(id)
             .filter(|group| group.kind() != Kind::System)
             .map(|group| group.name.clone()),
-        // A project's name is private: it is never sent.
-        Row::Project(_) => None,
+        // The name of a project or a container is private: it is never sent.
+        Row::Project(_) | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => None,
         Row::Process(pid) | Row::Holder(pid) => state
             .monitor
             .process(pid)

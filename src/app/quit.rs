@@ -88,7 +88,7 @@ impl NamedApp {
         let group = match row {
             Row::Process(pid) | Row::Holder(pid) => state.monitor.process(pid)?.group,
             Row::Group(id) => id,
-            Row::Project(_) => return None,
+            _ => return None,
         };
         let group = state.monitor.group(group)?;
         let bundle = group.key.bundle()?;
@@ -145,6 +145,8 @@ fn user_can_quit(monitor: &Monitor, row: Row, uid: u32) -> bool {
         Row::Group(id) => monitor
             .group(id)
             .is_some_and(|group| group.kind() != Kind::System && group.members.iter().any(owned)),
+        // No process to quit: see `containers` for how they are stopped.
+        Row::Stack(_) | Row::Container(_) | Row::Machine(_) => false,
     }
 }
 
@@ -224,6 +226,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 members,
             }
         }
+        Row::Stack(_) | Row::Container(_) | Row::Machine(_) => return None,
     })
 }
 
@@ -311,18 +314,26 @@ fn process_list(
     controller: &Controller,
     members: &[(pid_t, Identity, String)],
 ) -> objc2::rc::Retained<NSView> {
-    const WIDTH: f64 = 320.0;
-    const LINE_HEIGHT: f64 = 16.0;
-    const MAX_LINES: usize = 10;
-    let mtm = controller.mtm();
     let lines: Vec<String> = members
         .iter()
         .map(|(pid, _, name)| format!("{name} (PID {pid})"))
         .collect();
+    line_list(controller, &lines, 320.0)
+}
+
+/// A list for the inside of an alert, which scrolls when it is long.
+pub(super) fn line_list(
+    controller: &Controller,
+    lines: &[String],
+    width: f64,
+) -> objc2::rc::Retained<NSView> {
+    const LINE_HEIGHT: f64 = 16.0;
+    const MAX_LINES: usize = 10;
+    let mtm = controller.mtm();
     let height = lines.len() as f64 * LINE_HEIGHT;
     let content = NSView::initWithFrame(
         NSView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, height)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, height)),
     );
     for (index, line) in lines.iter().enumerate() {
         let label = NSTextField::labelWithString(&NSString::from_str(line), mtm);
@@ -332,14 +343,15 @@ fn process_list(
         label.setLineBreakMode(NSLineBreakMode::ByTruncatingMiddle);
         label.setFrame(NSRect::new(
             NSPoint::new(0.0, height - (index + 1) as f64 * LINE_HEIGHT),
-            NSSize::new(WIDTH - 16.0, LINE_HEIGHT),
+            NSSize::new(width - 16.0, LINE_HEIGHT),
         ));
+        label.setToolTip(Some(&NSString::from_str(line)));
         content.addSubview(&label);
     }
     let visible = lines.len().min(MAX_LINES) as f64 * LINE_HEIGHT;
     let scroll = NSScrollView::initWithFrame(
         NSScrollView::alloc(mtm),
-        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(WIDTH, visible)),
+        NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(width, visible)),
     );
     scroll.setHasVerticalScroller(lines.len() > MAX_LINES);
     scroll.setDrawsBackground(false);
@@ -690,6 +702,25 @@ mod tests {
             assert!(user_can_quit(&monitor, Row::Process(pid), uid) || pid <= 1);
             assert!(!user_can_quit(&monitor, Row::Project(id), uid));
             assert!(!user_can_quit(&monitor, Row::Group(macos), uid));
+        }
+    }
+
+    #[test]
+    fn nothing_of_a_container_can_be_quit() {
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        // A process and a group of ours with the same numbers can.
+        let own = std::process::id() as pid_t;
+        let uid = sys::current_uid();
+        assert!(user_can_quit(&monitor, Row::Process(own), uid));
+        let group = monitor.process(own).unwrap().group;
+        for row in [
+            Row::Container(own as u64),
+            Row::Stack(own as u64),
+            Row::Machine(group),
+        ] {
+            assert_eq!(row.pid(), None);
+            assert!(!user_can_quit(&monitor, row, uid), "{row:?}");
         }
     }
 

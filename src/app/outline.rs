@@ -49,6 +49,11 @@ impl Tree {
         self.root.contains(&row) || self.children.values().any(|rows| rows.contains(&row))
     }
 
+    /// Whether `row`, one of the top level, is in the table and open.
+    pub fn shows_open(&self, row: Row) -> bool {
+        self.root.contains(&row) && self.open.contains(&row)
+    }
+
     /// Forgets the rows that no longer stand for anything.
     pub fn prune(&mut self, exists: impl Fn(Row) -> bool) {
         self.open.retain(|&row| exists(row));
@@ -402,7 +407,7 @@ fn parents(host: &impl Host, row: Row) -> Vec<Row> {
     // SAFETY: the item is a row of this outline.
     while let Some(parent) = unsafe { host.outline().parentForItem(Some(&item)) } {
         match Row::from_item(&parent) {
-            Some(row @ (Row::Project(_) | Row::Holder(_))) => {
+            Some(row @ (Row::Project(_) | Row::Holder(_) | Row::Stack(_))) => {
                 rows.push(row);
                 item = host.tree().borrow_mut().item(row);
             }
