@@ -5,10 +5,13 @@ use std::time::Duration;
 
 use libc::pid_t;
 use monirust::format::{self, MISSING};
-use monirust::group;
-use monirust::monitor::{Monitor, Needs};
+use monirust::group::{self, Kind};
+use monirust::known;
+use monirust::manual;
+use monirust::monitor::{Monitor, Needs, TrackedProcess};
 use monirust::signature::{self, Signature};
 use monirust::sys;
+use monirust::texts;
 
 use crate::json::Json;
 use crate::{
@@ -21,8 +24,8 @@ Usage: monirust-cli inspect <process> [--json]
 
 Samples the process for one second and prints everything monirust knows:
 identity, ancestors up to launchd, responsible process/app, owning group,
-user, path, arguments, start time, code signature, usage and the launch item
-that started it. <process> may be a token from --json (PID:START_NS) or a bare
+user, path, arguments, start time, code signature, usage, the launch item
+that started it and, for a macOS process, what it does. <process> may be a token from --json (PID:START_NS) or a bare
 PID; a token fails if the PID was reused.
 
 JSON (--json), schema_version 1:
@@ -37,6 +40,10 @@ JSON (--json), schema_version 1:
     ancestors[] token, pid, ppid, name, path, uid, user, start_time, zombie
                 (parent first, up to and including launchd)
     launch_item {label, plist, scope} or null (scope as in launch-items --help)
+    area        what a macOS process works on, as in `list`; null for others
+    explanation {text, source, reference} or null when not known or not of
+                macOS; source is monirust (our words) or manual (quoted from
+                the system manual), reference is where it was read
   On a missing or stale process: error \"not_found\", pid, message.
   On a usage error: schema_version, error \"usage\", message.
 
@@ -148,6 +155,12 @@ pub fn run(args: &[String]) -> i32 {
     };
 
     let path = tracked.path.clone();
+    let area = tracked
+        .project
+        .and_then(|id| monitor.project(id))
+        .and_then(|project| project.area())
+        .map(|area| area.name().to_string());
+    let explanation = explanation(tracked, group.kind());
     let signature: Option<Signature> = path.as_deref().map(|path| {
         let code = group::bundle_path(path).unwrap_or(path);
         signature::classify(code)
@@ -275,6 +288,17 @@ pub fn run(args: &[String]) -> i32 {
                     ])
                 }),
             ),
+            ("area", Json::opt_string(area)),
+            (
+                "explanation",
+                explanation.map_or(Json::Null, |explanation| {
+                    Json::object([
+                        ("text", Json::string(explanation.text)),
+                        ("source", Json::string(explanation.source)),
+                        ("reference", Json::string(explanation.reference)),
+                    ])
+                }),
+            ),
         ]);
         let output = Json::object([
             ("schema_version", Json::UInt(SCHEMA_VERSION)),
@@ -304,6 +328,19 @@ pub fn run(args: &[String]) -> i32 {
             .bundle()
             .map_or_else(String::new, |bundle| format!(" {bundle}")),
     );
+    if let Some(area) = area {
+        println!("Area:        {area}");
+        println!(
+            "Does:        {}",
+            explanation.map_or_else(
+                || "not known".to_owned(),
+                |explanation| match explanation.source {
+                    MANUAL => texts::manual_says(explanation.text, explanation.reference),
+                    _ => explanation.text,
+                }
+            )
+        );
+    }
     println!(
         "Responsible: {}",
         responsible.as_ref().map_or_else(
@@ -363,6 +400,37 @@ pub fn run(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+struct Explanation {
+    text: String,
+    source: &'static str,
+    reference: String,
+}
+
+const MANUAL: &str = "manual";
+
+/// What a process of the macOS group does: our text or, failing that, the
+/// system manual's.
+fn explanation(process: &TrackedProcess, kind: Kind) -> Option<Explanation> {
+    if let Some(known) = process.known {
+        return Some(Explanation {
+            text: known.text.to_string(),
+            source: "monirust",
+            reference: known.source.to_owned(),
+        });
+    }
+    if kind != Kind::System
+        || !known::is_apples(process.pid, &process.name, process.path.as_deref())
+    {
+        return None;
+    }
+    let found = manual::describe(&process.name)?;
+    Some(Explanation {
+        text: found.text,
+        source: MANUAL,
+        reference: found.page,
+    })
 }
 
 fn collect_ancestors(parent: pid_t) -> Vec<Ancestor> {

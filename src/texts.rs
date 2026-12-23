@@ -1,4 +1,5 @@
-//! Every text of the window, in English and Spanish.
+//! Every text of the window, in English and Spanish, except what is said of
+//! macOS's own processes, which is in [`crate::known`].
 //!
 //! Each entry holds both languages, so a missing translation does not
 //! compile, and neither does a placeholder that is not one of the entry's
@@ -176,6 +177,8 @@ texts! {
     FILTER_BOTH = "Filter on: hiding macOS processes and Apple apps",
         "Filtro activado: se ocultan los procesos de macOS y las apps de Apple";
     PROJECT = "Project", "Proyecto";
+    /// What the macOS processes of a row work on.
+    AREA = "Area", "Área";
     ABANDONED_MARK = " — Abandoned", " — Abandonado";
     NETWORK_UNAVAILABLE = "Per-process network figures are unavailable right now.",
         "Los datos de red de cada proceso no están disponibles en este momento.";
@@ -211,6 +214,9 @@ texts! {
     PARENT_PROCESS = "Parent Process", "Proceso principal";
     RESPONSIBLE_PROCESS = "Responsible Process", "Proceso responsable";
     USER = "User", "Usuario";
+    WHAT_IT_DOES = "What It Does", "Qué hace";
+    READING_MANUAL = "Reading the system manual…", "Consultando el manual del sistema…";
+    NOT_KNOWN = "Not known", "No se sabe";
     EXECUTABLE_PATH = "Executable Path", "Ruta ejecutable";
     ARGUMENTS = "Arguments", "Argumentos";
     STARTED = "Started", "Inicio";
@@ -277,6 +283,11 @@ texts! {
 }
 
 messages! {
+    // What the system manual says of a macOS process. The manual is only in
+    // English.
+    manual_says(text, page) = "The system manual says: “{text}” — {page}",
+        "El manual del sistema dice, en inglés: “{text}” — {page}";
+
     search_web_for(name) = "Search the Web for “{name}”", "Buscar “{name}” en internet";
     whats_new_in(version) = "What's New in monirust {version}", "Novedades de monirust {version}";
     readable_of(readable, total) = "{readable} of {total}", "{readable} de {total}";

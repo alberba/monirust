@@ -318,7 +318,7 @@ fn branch_name(head: &str) -> Option<String> {
 /// Whether `c` is a space, a control character or an invisible one, as those
 /// that change the direction of the text. The last ones count as letters,
 /// marks or symbols but are drawn blank or not at all.
-fn is_unseen(c: char) -> bool {
+pub(crate) fn is_unseen(c: char) -> bool {
     c.is_control()
         || c.is_whitespace()
         || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'

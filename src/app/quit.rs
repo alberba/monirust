@@ -74,12 +74,14 @@ pub fn can_quit_row(controller: &Controller, row: Row) -> bool {
             .process(pid)
             .is_some_and(|process| pid > 1 && process.uid == uid),
         Row::Project(id) => state.monitor.project(id).is_some_and(|project| {
-            project.members.iter().any(|&pid| {
-                state
-                    .monitor
-                    .process(pid)
-                    .is_some_and(|process| process.uid == uid)
-            })
+            // An area is a part of the macOS group, which cannot be quit.
+            project.area().is_none()
+                && project.members.iter().any(|&pid| {
+                    state
+                        .monitor
+                        .process(pid)
+                        .is_some_and(|process| process.uid == uid)
+                })
         }),
         Row::Group(id) => state.monitor.group(id).is_some_and(|group| {
             // The macOS group includes loginwindow: quitting it all would
