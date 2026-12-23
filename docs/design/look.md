@@ -13,6 +13,7 @@ No hex values appear in the code. If a future element needs a colour that has no
 
 - **Family:** the system font (SF Pro) everywhere; no bundled fonts.
 - **Figures:** `monospacedDigitSystemFont`, so columns of numbers line up digit by digit.
+- **Sheets:** the information and clean-up sheets share a 15 pt semibold title and 16 pt margins at the top and bottom. A new sheet takes its fonts and margins from `src/app/info.rs`.
 
 Bold is not used inside the table. Groups and processes are told apart by the disclosure triangle, the indentation and the icon.
 
@@ -32,6 +33,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 - **Area rows:** the SF Symbol `square.grid.2x2`, the same for all.
 - **Container rows:** their projects have the SF Symbol `folder`, like any other; containers and the virtual machine have none.
 - **Process rows:** no icon; indentation marks them.
+- **Toolbar:** SF Symbols only.
 
 ## Motion
 
