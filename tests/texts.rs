@@ -203,7 +203,7 @@ fn a_text_left_in_the_code_is_found() {
 
 #[test]
 fn the_bundle_declares_the_languages_we_have() {
-    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/bundle.sh");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/Info.plist");
     let script = std::fs::read_to_string(script).unwrap();
     let list = script
         .split("<key>CFBundleLocalizations</key>")
