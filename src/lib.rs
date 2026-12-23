@@ -22,6 +22,7 @@ pub mod manual;
 pub mod monitor;
 pub mod naming;
 pub mod nstat;
+pub mod peaks;
 pub mod plist;
 pub mod project;
 pub mod release_notes;

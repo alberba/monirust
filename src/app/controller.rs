@@ -27,6 +27,7 @@ use monirust::lang::Text;
 use monirust::monitor::{
     Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary,
 };
+use monirust::peaks::{Moment, Top};
 use monirust::sys::{self, Identity};
 use monirust::texts;
 use monirust::views::{self, Counts, View};
@@ -1977,7 +1978,7 @@ impl Controller {
         else {
             return;
         };
-        self.record_history(&summary);
+        self.record_history(&summary, None);
         if std::env::var_os("MONIRUST_DEBUG").is_some() {
             eprintln!("hidden sample in {:?}", started.elapsed());
         }
@@ -1985,13 +1986,18 @@ impl Controller {
 
     /// Adds `summary` to every graph of the view, over the time since the
     /// last recorded sample. A graph whose source is stale records a gap, so
-    /// the graphs stay column-aligned.
-    fn record_history(&self, summary: &Summary) {
+    /// the graphs stay column-aligned. `monitor` has the apps of this same
+    /// sample; without it, only the machine's counters were read.
+    fn record_history(&self, summary: &Summary, monitor: Option<&Monitor>) {
         let mut timeline = self.ivars().timeline.get();
         let slots = timeline.advance(sys::clock());
         self.ivars().timeline.set(timeline);
         for (kind, graph) in &self.ui().summary.borrow().graphs {
-            graph.record(slots, kind.reading(summary));
+            graph.record(slots, kind.reading(summary), || {
+                monitor.map_or(Moment::Hidden, |monitor| {
+                    Moment::Seen(Top::read(*kind, monitor))
+                })
+            });
         }
     }
 
@@ -2135,7 +2141,7 @@ impl Controller {
         }
         // Only the regular timer adds to the history of the graphs.
         if record_history {
-            self.record_history(&summary);
+            self.record_history(&summary, Some(&state.monitor));
             window::show_graph_history(&bar);
         }
     }

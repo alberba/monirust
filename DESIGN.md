@@ -31,6 +31,8 @@ Only semantic `NSColor`s. They adapt to appearance, contrast settings and select
 | Network graph: sent | `NSColor.systemOrangeColor` | Network history graph, bytes sent per second |
 | Network graph: received | `NSColor.systemBlueColor` | Network history graph, bytes received per second |
 | Power graph | `NSColor.systemGreenColor` | Power history graph, summed power of the readable processes |
+| Graph point | `NSColor.labelColor` | Dashed line on the point picked in a history graph |
+| Point panel | `NSColor.windowBackgroundColor` fill, `NSColor.separatorColor` 1 pt border | Behind what a point of a history graph says |
 | Graph area | `NSColor.quaternaryLabelColor` fill, `NSColor.separatorColor` 1 pt border | Behind the series, so an empty or near-zero graph is still a visible graph |
 
 No hex values appear in the code. If a future element needs a colour that has no semantic equivalent, add it as a named colour asset with light and dark variants and record it here. The graph colours and its area are semantic system colours, so they resolve per appearance and Increase Contrast like the rest; the graphs redraw when the effective appearance changes.
@@ -58,6 +60,7 @@ No hex values appear in the code. If a future element needs a colour that has no
 | Summary label | `systemFont` | Regular | `smallSystemFontSize` (11 pt) | "System:", "Memory Used:", "Data Written:", "Sent/s:"… |
 | Summary value | `monospacedDigitSystemFont` | Regular | 11 pt | The figures next to them |
 | Graph peak label | `systemFont` | Regular | `smallSystemFontSize` (11 pt), `secondaryLabelColor` | Top-left of a `PeakOfHistory` graph |
+| Graph point panel | `monospacedDigitSystemFont`; its note `systemFont` in `secondaryLabelColor` | Regular | 11 pt | Time, value, apps and note of a point |
 | Sheet title | `systemFont` | Semibold | 15 pt | App or process name |
 | Sheet subtitle | `systemFont` | Regular | 12 pt | "Process", "Application"… in secondary text |
 | Sheet section header | `systemFont` | Semibold | 11 pt | Identity and Origin, Signature and Provenance, Usage |
@@ -86,6 +89,7 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 | Graph gap | 16 | Between the figure panels and the graphs, and between two graphs |
 | Graph minimum width | 32 | Narrower graphs are left out, in view order |
 | Graph sample | 1 point wide | One fixed-size ring buffer slot per point of graph width |
+| Graph point panel | 256 wide, 8 inside, 8 from the line and the window's edge, corner radius 6 | Beside the point picked |
 | Search field | 180 preferred | Toolbar search item |
 | Sheet width | 600 | Information sheet |
 | Sheet margin | 24 sides, 16 top and bottom | Around the information sheet content |
@@ -125,7 +129,7 @@ Window: 900 × 560 at first launch, minimum 480 × 300; size and position are re
 
 In Spanish these columns are wider, because their titles are: CPU Time 104, Threads 92, Sent Bytes 98, Received/s 84, Preventing Sleep 160. A width the user has not changed follows the language; a changed one stays, even at the default of the other language (it is then saved half a point wider, to tell them apart). Tests in `src/app/cells.rs` and `src/app/window.rs` check that every title fits its column, that every Spanish table fits the default window, and that the bottom panels do not overlap at the minimum width, in both languages. The CPU view keeps its graph at the minimum width in both.
 
-Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none.
+Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none but the graph point panel's corner and border.
 
 ## Components
 
@@ -311,6 +315,12 @@ Each view lists its graphs, in priority order, in `View::graphs`; they are drawn
 - **Refresh:** one point per timer sample (every 2 s) and at most one `setNeedsDisplay:` per sample, only while the window can be seen (see below for the rest of the time); the initial fill, resume, hide toggles, view switch and delayed refreshes update the figures without adding a point. Nothing is drawn while the window is hidden, minimised or covered. The history is kept when the window becomes visible again, brought up to that moment by one last hidden sample and shown with one redraw. It starts empty after a view switch, and a graph hidden for lack of width starts empty when it returns.
 - **While the window cannot be seen:** (by `occlusionState`, so also when unhidden behind another window) the 2 s timer is replaced by one every 10 s with 5 s of tolerance (never two timers), which reads only the counters behind the current view's graphs (`View::graph_needs`) against its own baselines, so the per-process baselines are untouched and nothing spikes on resume. It never goes through `Monitor::refresh`, touches the table, draws or starts the NetworkStatistics manager. The Energy graph is the one that has to list processes, to read each one's energy counter: a reused pid is told apart by its start time, a process started in between counts from zero and one that exited is left out. An exited process takes its counter with it, so a hidden sample loses up to 10 to 15 s of its energy, where a visible one loses at most 2 s, and never sees one that starts and exits between samples: with many short-lived processes, such as a build, the graph can step at the boundary between visible and hidden time without a change in the load. Switching view while hidden starts that view's graphs from a new baseline.
 - **Time axis:** `Timeline` turns real elapsed time into points of 2 s, for hidden and visible samples alike, carrying the rounding, so a delayed tick neither compresses the axis nor adds a spike (rates divide by the real awake time). The points between two hidden samples are gaps, bridged like any other. Time asleep is never an average across the sleep. `GraphSpec::asleep` says how it shows: the zero baseline for CPU, disk, network and power, with the first figure after it held since the wake, and a gap for memory pressure, a level that sleep does not take to zero. Leading gaps in a full buffer hold the first value back to the left edge; the zero baseline there means no history yet, so it is only for a buffer that is not full. A fill never exceeds the buffer.
+- **Points:** pointing at a graph draws a thin dashed vertical line on the point under the pointer and shows a panel beside it (`src/app/graph_panel.rs`), on its other side near the edge, and above the graph where a narrow window leaves no room on either. It says the time and the value, up to three apps with their figures, largest first, and a note in secondary text.
+  - The apps are the top rows of the table (groups), with their names and sums: projects, areas of macOS and containers count in theirs. Neither the search nor the hide options change them, as the graph is of the whole Mac. An app whose figure would read as zero is left out. Disk and network figures add both ways up.
+  - The note says that only what macOS discloses is counted; for CPU, that 100 % is one core; and for memory pressure, whose value is in words, that the largest apps are not necessarily the cause. "None used any" and "macOS disclosed none" are different notes.
+  - A point recorded with the window out of sight has its value and says that its apps were not saved. One asleep, not measured, or filled in between two readings has "—" for a value and says which it is.
+  - **Keyboard:** Tab goes from the table to the graphs; the newest point is picked first, the arrows move along, and Escape or losing the focus closes the panel. A click never takes the focus from the table. VoiceOver finds an adjustable element whose value is the text of the panel.
+  - **Cost:** the apps are picked in one pass over the groups that the refresh has just read, their names are shared with those groups, and they live in the same slot of the ring buffer as the sample. The hidden sampler adds nothing. The panel exists only while a point is picked; with the pointer elsewhere, or moving within one point, nothing is drawn.
 
 In every view that shows a process count (All's Counts panel and CPU's Processes panel), while a filter hides rows an indented **Hidden:** line appears under the count it belongs to; All's Apps line gains one when whole app groups are hidden. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The panels keep their labels and figures top-aligned as lines are added. The whole-machine figures stay as they are; the counts still total every row.
 
@@ -352,6 +362,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Language
 - Sample disk counters or IOKit block-storage statistics while another view is shown.
 - Present the summed power of the readable processes as the power of the Mac.
 - Let a missing private framework crash or leave stale per-process network figures instead of "—".
+- Say that an app caused a peak in memory pressure, or name apps for a point whose process list was not read.
 - Bold or colour rows to signal state; the table stays uniform.
 - Show a raw argument outside Get Info, or send the name of a script, project or branch to the web.
 - Touch the disk, not even with `stat`, inside a home's Desktop, Documents, Downloads, Movies, Music, Pictures, Trash or Library, or on any volume but the startup disk: macOS would ask the user for access. Nor run `git`. A folder that its path and the mount list cannot clear has no project. The same goes for the `HEAD` of a worktree, whose main repository can be elsewhere. Take what `HEAD` says as untrusted text.
@@ -364,7 +375,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Language
 
 ## Surfaces and elevation
 
-From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → information, confirmation, clean-up, error, What's New and update sheets (system sheets). Only the sheets float with a shadow, drawn by AppKit.
+From back to front: window background (summary bar) → table rows (alternating) → selected row (accent) → toolbar and title bar (system material) → information, confirmation, clean-up, error, What's New and update sheets (system sheets). The panel of a graph's point lies over the table, without a shadow. Only the sheets float with a shadow, drawn by AppKit.
 
 ## Iconography
 
@@ -451,6 +462,8 @@ Where each part of this reference lives in the code:
 | --- | --- |
 | Window, toolbar layout, centred view selector, summary bar | `src/app/window.rs` |
 | History graph drawing (`NSView` with `NSBezierPath`) | `src/app/graph.rs` |
+| Panel of a graph's point | `src/app/graph_panel.rs`, tested with the graph in `tests/graph.rs` |
+| What a graph's point says, and its apps | `src/peaks.rs` |
 | Columns, cell views, row height, fonts | `src/app/cells.rs` |
 | Data source, refresh, search, sort, filters, toolbar items, view switching | `src/app/controller.rs` |
 | Outline rows: their order, expansion, selection and scroll through updates | `src/app/outline.rs`, tested in `tests/outline.rs` |

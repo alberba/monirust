@@ -187,6 +187,18 @@ The first sample after a view switch is a gap instead of a spike. No graph is
 drawn while the window is hidden, minimised or
 covered. Their area stays outlined even with no samples or near-zero load.
 
+**What caused that peak?** Point at a graph and a small panel says the time, the
+value and the three apps that used the most at that moment, by the same names
+and sums as the table's top rows. Tab reaches the graph from the table, the
+left and right arrows move along it, Escape closes the panel, and VoiceOver
+reads the same. The search and the hide options do not change those apps: the
+graph is of the whole Mac. Memory pressure lists the largest apps, which are
+not necessarily its cause. Only what macOS discloses is counted. A point
+recorded with the window out of sight has a value and no apps, and one that was
+asleep, not measured or filled in between two readings says so. The apps come
+from the list each refresh reads anyway, and are kept in memory only, for as
+long as the graph shows them.
+
 ## Light by design
 
 A monitor should not show up in its own list.

@@ -22,3 +22,7 @@ strip = true
 [[test]]
 name = "outline"
 harness = false
+
+[[test]]
+name = "graph"
+harness = false

@@ -615,7 +615,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let process = state.monitor.process(pid)?;
             let identity = process.identity;
             let group = state.monitor.group(process.group);
-            let app_name = group.map_or_else(|| MISSING.to_owned(), |group| group.name.clone());
+            let app_name = group.map_or_else(|| MISSING.to_owned(), |group| group.name.to_string());
             let path = process.path.clone();
             let bundle = path.as_deref().and_then(enclosing_bundle);
             let (bundle_id, version) = bundle.map_or((None, None), bundle_info);
@@ -744,7 +744,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 .map(|repository| repository.folder.clone());
             let mut identity = vec![
                 field(texts::NAME, project.name.clone()),
-                field(texts::APP, app),
+                field(texts::APP, app.to_string()),
             ];
             if let Some(folder) = &folder {
                 identity.push(field(texts::FOLDER, folder.clone()));
@@ -844,7 +844,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 SectionData {
                     title: texts::IDENTITY,
                     fields: vec![
-                        field(texts::NAME, group.name.clone()),
+                        field(texts::NAME, group.name.to_string()),
                         field(
                             texts::BUNDLE_PATH,
                             bundle.unwrap_or_else(|| MISSING.to_owned()),
@@ -872,7 +872,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 _ => texts::PROCESSES_EXITED,
             };
             Some(Content {
-                title: group.name.clone(),
+                title: group.name.to_string(),
                 subtitle: subtitle.to_string(),
                 sections,
                 target,

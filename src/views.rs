@@ -385,6 +385,17 @@ impl GraphKind {
         }
     }
 
+    /// What it is called where it cannot be seen.
+    pub fn title(self) -> Text {
+        match self {
+            GraphKind::Cpu => texts::CPU_GRAPH,
+            GraphKind::Memory => texts::MEMORY_GRAPH,
+            GraphKind::Disk => texts::DISK_GRAPH,
+            GraphKind::Network => texts::NETWORK_GRAPH,
+            GraphKind::Power => texts::POWER_GRAPH,
+        }
+    }
+
     /// One sample of this graph from the current whole-machine summary, as
     /// raw values in the units of the graph's scale. A source without a
     /// fresh reading (for example the first CPU sample after a pause or

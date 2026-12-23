@@ -263,7 +263,7 @@ pub fn find(monitor: &Monitor, thresholds: Thresholds) -> Vec<Candidate> {
             name: process.name.clone(),
             path,
             arguments,
-            group_name: group.name.clone(),
+            group_name: group.name.to_string(),
             group_kind: group.kind(),
             uid: process.uid,
             zombie: info.zombie,

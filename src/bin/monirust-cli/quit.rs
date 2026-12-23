@@ -258,7 +258,7 @@ fn collect_groups(monitor: &Monitor) -> Vec<GroupInfo> {
         .groups()
         .map(|group| GroupInfo {
             id: group.id,
-            name: group.name.clone(),
+            name: group.name.to_string(),
             kind: group.kind(),
             bundle: group.key.bundle().map(str::to_owned),
             members: group.members.clone(),

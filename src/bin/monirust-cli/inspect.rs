@@ -179,7 +179,7 @@ pub fn run(args: &[String]) -> i32 {
         let group_name = monitor
             .process(responsible_pid)
             .and_then(|process| monitor.group(process.group))
-            .map(|group| group.name.clone());
+            .map(|group| group.name.to_string());
         Some((
             responsible_pid,
             responsible_info.start_ns,
@@ -223,7 +223,7 @@ pub fn run(args: &[String]) -> i32 {
             (
                 "group",
                 Json::object([
-                    ("name", Json::string(&group.name)),
+                    ("name", Json::string(&*group.name)),
                     ("kind", Json::string(kind_id(group.kind()))),
                     (
                         "bundle",
