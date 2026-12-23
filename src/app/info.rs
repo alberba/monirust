@@ -13,8 +13,10 @@ use block2::RcBlock;
 use libc::pid_t;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
+use monirust::lang::Text;
 use monirust::monitor::{Filter, GroupId, Needs, ProjectId};
 use monirust::sys::{self, Identity};
+use monirust::texts;
 use objc2::rc::Retained;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
@@ -29,6 +31,7 @@ use objc2_foundation::{
 };
 
 use super::controller::Controller;
+use super::lang::ns;
 use super::quit;
 use super::rows::Row;
 use super::web;
@@ -77,7 +80,7 @@ pub struct Sheet {
     sections: Vec<SectionRefs>,
     finder_path: Option<String>,
     search_name: Option<String>,
-    exit_message: &'static str,
+    exit_message: Text,
     decimal: char,
     exited: bool,
 }
@@ -98,8 +101,8 @@ enum Target {
 }
 
 struct SectionRefs {
-    title: &'static str,
-    fields: Vec<(&'static str, Retained<NSTextField>)>,
+    title: Text,
+    fields: Vec<(Text, Retained<NSTextField>)>,
 }
 
 #[derive(Clone, Copy)]
@@ -116,14 +119,14 @@ enum LiveField {
 }
 
 struct FieldData {
-    label: &'static str,
+    label: Text,
     value: String,
     live: Option<LiveField>,
     numeric: bool,
 }
 
 struct SectionData {
-    title: &'static str,
+    title: Text,
     fields: Vec<FieldData>,
 }
 
@@ -133,7 +136,7 @@ struct Content {
     sections: Vec<SectionData>,
     target: Target,
     finder_path: Option<String>,
-    exit_message: &'static str,
+    exit_message: Text,
 }
 
 thread_local! {
@@ -351,10 +354,10 @@ fn sheet_text(sheet: &Sheet) -> String {
         if index > 0 {
             text.push('\n');
         }
-        text.push_str(section.title);
+        text.push_str(section.title.get());
         text.push('\n');
         for (label, field) in &section.fields {
-            text.push_str(label);
+            text.push_str(label.get());
             text.push_str(": ");
             text.push_str(&field.stringValue().to_string());
             text.push('\n');
@@ -393,7 +396,7 @@ pub fn update(controller: &Controller) {
         if !alive {
             sheet.exited = true;
             let message = sheet.exit_message;
-            sheet.show_exit_status(message);
+            sheet.show_exit_status(message.get());
             sheet.quit_button.setEnabled(false);
             return;
         }
@@ -490,9 +493,9 @@ fn live_value(
                         // Processes; other groups lose Apple-signed members
                         // to Hide Apple Apps.
                         let option = if group.kind() == Kind::System {
-                            "Hide macOS Processes"
+                            texts::HIDE_MACOS
                         } else {
-                            "Hide Apple Apps"
+                            texts::HIDE_APPLE
                         };
                         group_processes_text(members, visible, option)
                     },
@@ -557,52 +560,55 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 .map_or_else(|| MISSING.to_owned(), |project| project.name.clone());
             let sections = vec![
                 SectionData {
-                    title: "Identity and Origin",
+                    title: texts::IDENTITY,
                     fields: vec![
-                        field("Name", process.display_name().to_owned()),
-                        number("PID", pid.to_string()),
-                        field("App", app_name),
-                        field("Project", project),
-                        field("Parent Process", parent),
-                        field("Responsible Process", responsible),
-                        field("User", user),
+                        field(texts::NAME, process.display_name().to_owned()),
+                        number(texts::PID, pid.to_string()),
+                        field(texts::APP, app_name),
+                        field(texts::PROJECT, project),
+                        field(texts::PARENT_PROCESS, parent),
+                        field(texts::RESPONSIBLE_PROCESS, responsible),
+                        field(texts::USER, user),
                         field(
-                            "Executable Path",
+                            texts::EXECUTABLE_PATH,
                             path.clone().unwrap_or_else(|| MISSING.to_owned()),
                         ),
-                        field("Arguments", arguments),
-                        field("Started", started),
-                        live("Running Time", LiveField::RunningTime),
+                        field(texts::ARGUMENTS, arguments),
+                        field(texts::STARTED, started),
+                        live(texts::RUNNING_TIME, LiveField::RunningTime),
                     ],
                 },
                 SectionData {
-                    title: "Signature and Provenance",
+                    title: texts::PROVENANCE,
                     fields: vec![
-                        field("Signature", signature),
+                        field(texts::SIGNATURE, signature),
                         field(
-                            "Bundle Identifier",
+                            texts::BUNDLE_IDENTIFIER,
                             bundle_id.unwrap_or_else(|| MISSING.to_owned()),
                         ),
-                        field("Version", version.unwrap_or_else(|| MISSING.to_owned())),
+                        field(
+                            texts::VERSION,
+                            version.unwrap_or_else(|| MISSING.to_owned()),
+                        ),
                     ],
                 },
                 SectionData {
-                    title: "Usage",
+                    title: texts::USAGE,
                     fields: vec![
-                        live("% CPU", LiveField::Cpu),
-                        live("CPU Time", LiveField::CpuTime),
-                        live("Memory", LiveField::Memory),
-                        live("Threads", LiveField::Threads),
+                        live(texts::CPU_PERCENT, LiveField::Cpu),
+                        live(texts::CPU_TIME, LiveField::CpuTime),
+                        live(texts::MEMORY, LiveField::Memory),
+                        live(texts::THREADS, LiveField::Threads),
                     ],
                 },
             ];
             Some(Content {
                 title: process.display_name().to_owned(),
-                subtitle: "Process".to_owned(),
+                subtitle: texts::PROCESS.to_string(),
                 sections,
                 target,
                 finder_path,
-                exit_message: "This process has exited. Showing the last known information.",
+                exit_message: texts::PROCESS_EXITED,
             })
         }
         Row::Project(id) => {
@@ -611,21 +617,21 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let folder = project.repository.folder.clone();
             Some(Content {
                 title: project.name.clone(),
-                subtitle: "Project".to_owned(),
+                subtitle: texts::PROJECT.to_string(),
                 sections: vec![
                     SectionData {
-                        title: "Identity and Origin",
+                        title: texts::IDENTITY,
                         fields: vec![
-                            field("Name", project.name.clone()),
-                            field("App", app),
-                            field("Folder", folder.clone()),
+                            field(texts::NAME, project.name.clone()),
+                            field(texts::APP, app),
+                            field(texts::FOLDER, folder.clone()),
                         ],
                     },
                     usage_section(),
                 ],
                 target: Target::Project { id },
                 finder_path: Some(folder),
-                exit_message: "These processes have exited. Showing the last known information.",
+                exit_message: texts::PROCESSES_EXITED,
             })
         }
         Row::Group(id) => {
@@ -642,39 +648,45 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 .filter(|path| std::path::Path::new(path).exists())
                 .cloned();
             let subtitle = match kind {
-                Kind::App => "Application",
-                Kind::System => "macOS group",
-                Kind::Other => "Program group",
+                Kind::App => texts::APPLICATION,
+                Kind::System => texts::MACOS_GROUP,
+                Kind::Other => texts::PROGRAM_GROUP,
             };
             let target = Target::Group { id };
             let sections = vec![
                 SectionData {
-                    title: "Identity and Origin",
+                    title: texts::IDENTITY,
                     fields: vec![
-                        field("Name", group.name.clone()),
-                        field("Bundle Path", bundle.unwrap_or_else(|| MISSING.to_owned())),
+                        field(texts::NAME, group.name.clone()),
+                        field(
+                            texts::BUNDLE_PATH,
+                            bundle.unwrap_or_else(|| MISSING.to_owned()),
+                        ),
                     ],
                 },
                 SectionData {
-                    title: "Signature and Provenance",
+                    title: texts::PROVENANCE,
                     fields: vec![
-                        field("Signature", signature),
+                        field(texts::SIGNATURE, signature),
                         field(
-                            "Bundle Identifier",
+                            texts::BUNDLE_IDENTIFIER,
                             bundle_id.unwrap_or_else(|| MISSING.to_owned()),
                         ),
-                        field("Version", version.unwrap_or_else(|| MISSING.to_owned())),
+                        field(
+                            texts::VERSION,
+                            version.unwrap_or_else(|| MISSING.to_owned()),
+                        ),
                     ],
                 },
                 usage_section(),
             ];
             let exit_message = match kind {
-                Kind::App => "This app is no longer running. Showing the last known information.",
-                _ => "These processes have exited. Showing the last known information.",
+                Kind::App => texts::APP_EXITED,
+                _ => texts::PROCESSES_EXITED,
             };
             Some(Content {
                 title: group.name.clone(),
-                subtitle: subtitle.to_owned(),
+                subtitle: subtitle.to_string(),
                 sections,
                 target,
                 finder_path,
@@ -687,17 +699,17 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
 /// Summed usage of a group or project.
 fn usage_section() -> SectionData {
     SectionData {
-        title: "Usage",
+        title: texts::USAGE,
         fields: vec![
-            live("Processes", LiveField::Processes),
-            live("% CPU", LiveField::GroupCpu),
-            live("CPU Time", LiveField::GroupCpuTime),
-            live("Memory", LiveField::GroupMemory),
+            live(texts::PROCESSES, LiveField::Processes),
+            live(texts::CPU_PERCENT, LiveField::GroupCpu),
+            live(texts::CPU_TIME, LiveField::GroupCpuTime),
+            live(texts::MEMORY, LiveField::GroupMemory),
         ],
     }
 }
 
-fn field(label: &'static str, value: String) -> FieldData {
+fn field(label: Text, value: String) -> FieldData {
     FieldData {
         label,
         value,
@@ -706,7 +718,7 @@ fn field(label: &'static str, value: String) -> FieldData {
     }
 }
 
-fn number(label: &'static str, value: String) -> FieldData {
+fn number(label: Text, value: String) -> FieldData {
     FieldData {
         label,
         value,
@@ -715,7 +727,7 @@ fn number(label: &'static str, value: String) -> FieldData {
     }
 }
 
-fn live(label: &'static str, live: LiveField) -> FieldData {
+fn live(label: Text, live: LiveField) -> FieldData {
     FieldData {
         label,
         value: String::new(),
@@ -783,10 +795,10 @@ fn started_text(start_unix_ns: u64) -> String {
 
 /// Group process count as the row reports it, naming the members `option`
 /// leaves out of the summed usage.
-fn group_processes_text(members: usize, visible: usize, option: &str) -> String {
+fn group_processes_text(members: usize, visible: usize, option: Text) -> String {
     let hidden = members.saturating_sub(visible);
     if hidden > 0 {
-        format!("{visible} ({hidden} hidden by {option})")
+        texts::hidden_by(hidden, visible, option)
     } else {
         visible.to_string()
     }
@@ -830,13 +842,13 @@ fn format_duration(seconds: u64) -> String {
     let minutes = seconds % 3_600 / 60;
     let secs = seconds % 60;
     if days > 0 {
-        format!("{days}d {hours}h {minutes}m")
+        texts::days(days, hours, minutes)
     } else if hours > 0 {
-        format!("{hours}h {minutes}m {secs}s")
+        texts::hours(hours, minutes, secs)
     } else if minutes > 0 {
-        format!("{minutes}m {secs}s")
+        texts::minutes(minutes, secs)
     } else {
-        format!("{secs}s")
+        texts::seconds(secs)
     }
 }
 
@@ -954,7 +966,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         if section_index > 0 {
             top += SECTION_GAP - ROW_GAP;
         }
-        let header = label_field(section.title, mtm);
+        let header = label_field(section.title.get(), mtm);
         header.setFont(Some(&system_font(11.0, unsafe { NSFontWeightSemibold })));
         header.setTextColor(Some(&NSColor::secondaryLabelColor()));
         placed.push(Placed {
@@ -973,7 +985,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
             }
             let value = value_field(&data.value, data.live.is_some(), data.numeric, mtm);
             let value_height = text_height(&value, VALUE_WIDTH);
-            let label = label_field(data.label, mtm);
+            let label = label_field(data.label.get(), mtm);
             label.setAlignment(NSTextAlignment::Right);
             label.setFont(Some(&system_font(12.0, unsafe { NSFontWeightRegular })));
             label.setTextColor(Some(&NSColor::secondaryLabelColor()));
@@ -1070,7 +1082,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     let search_name = web::row_name(controller, row);
     let show_button = unsafe {
         NSButton::buttonWithTitle_target_action(
-            ns_string!("Show in Finder"),
+            &ns(texts::SHOW_IN_FINDER),
             Some(controller),
             Some(sel!(showInFinder:)),
             mtm,
@@ -1078,7 +1090,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     };
     let search_button = search_name.as_ref().map(|_| unsafe {
         NSButton::buttonWithTitle_target_action(
-            ns_string!("Search the Web"),
+            &ns(texts::SEARCH_WEB),
             Some(controller),
             Some(sel!(searchWebFromInfo:)),
             mtm,
@@ -1086,7 +1098,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     });
     let copy_button = unsafe {
         NSButton::buttonWithTitle_target_action(
-            ns_string!("Copy"),
+            &ns(texts::COPY),
             Some(controller),
             Some(sel!(copyInfo:)),
             mtm,
@@ -1094,7 +1106,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     };
     let quit_button = unsafe {
         NSButton::buttonWithTitle_target_action(
-            ns_string!("Quit…"),
+            &ns(texts::QUIT_MORE),
             Some(controller),
             Some(sel!(quitFromInfo:)),
             mtm,
@@ -1102,7 +1114,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     };
     let close_button = unsafe {
         NSButton::buttonWithTitle_target_action(
-            ns_string!("Close"),
+            &ns(texts::CLOSE),
             Some(controller),
             Some(sel!(closeInfo:)),
             mtm,
@@ -1242,6 +1254,37 @@ mod tests {
     }
 
     #[test]
+    fn labels_fit_their_column_in_every_language() {
+        for text in [
+            texts::NAME,
+            texts::PID,
+            texts::APP,
+            texts::PROJECT,
+            texts::PARENT_PROCESS,
+            texts::RESPONSIBLE_PROCESS,
+            texts::USER,
+            texts::EXECUTABLE_PATH,
+            texts::ARGUMENTS,
+            texts::STARTED,
+            texts::RUNNING_TIME,
+            texts::SIGNATURE,
+            texts::BUNDLE_IDENTIFIER,
+            texts::BUNDLE_PATH,
+            texts::VERSION,
+            texts::FOLDER,
+            texts::PROCESSES,
+            texts::CPU_TIME,
+            texts::MEMORY,
+            texts::THREADS,
+        ] {
+            for label in [text.en, text.es] {
+                let width = super::super::lang::text_width(label, 12.0);
+                assert!(width + 4.0 <= LABEL_WIDTH, "{label}: {width}");
+            }
+        }
+    }
+
+    #[test]
     fn durations_are_compact_and_readable() {
         assert_eq!(format_duration(0), "0s");
         assert_eq!(format_duration(45), "45s");
@@ -1262,15 +1305,26 @@ mod tests {
 
     #[test]
     fn group_processes_name_hidden_members() {
-        assert_eq!(group_processes_text(6, 6, "Hide Apple Apps"), "6");
+        use monirust::lang::{self, Lang};
+        assert_eq!(group_processes_text(6, 6, texts::HIDE_APPLE), "6");
         assert_eq!(
-            group_processes_text(6, 1, "Hide Apple Apps"),
+            group_processes_text(6, 1, texts::HIDE_APPLE),
             "1 (5 hidden by Hide Apple Apps)"
         );
         assert_eq!(
-            group_processes_text(470, 0, "Hide macOS Processes"),
+            group_processes_text(470, 0, texts::HIDE_MACOS),
             "0 (470 hidden by Hide macOS Processes)"
         );
+        lang::with(Lang::Es, || {
+            assert_eq!(
+                group_processes_text(6, 5, texts::HIDE_APPLE),
+                "5 (1 oculto por “Ocultar apps de Apple”)"
+            );
+            assert_eq!(
+                group_processes_text(6, 1, texts::HIDE_APPLE),
+                "1 (5 ocultos por “Ocultar apps de Apple”)"
+            );
+        });
     }
 
     #[test]

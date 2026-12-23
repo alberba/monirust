@@ -24,10 +24,12 @@ use monirust::expansion::Expansion;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
+use monirust::lang::Text;
 use monirust::monitor::{
     Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, ProjectId, Sort, Summary,
 };
 use monirust::sys::{self, Identity};
+use monirust::texts;
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::{AnyObject, NSObject, NSObjectProtocol, Sel};
@@ -52,6 +54,7 @@ use objc2_foundation::{
 use super::cells::Col;
 use super::ignored;
 use super::info;
+use super::lang::{self, ns};
 use super::prefs;
 use super::quit;
 use super::rows::Row;
@@ -271,16 +274,11 @@ impl State {
             _ => None,
         };
         let note = if self.view().needs().network && !self.monitor.network_available() {
-            Some("Per-process network figures are unavailable right now.".to_owned())
+            Some(texts::NETWORK_UNAVAILABLE.to_string())
         } else {
             self.figures(row)
                 .filter(|figures| figures.unreadable > 0)
-                .map(|figures| {
-                    format!(
-                        "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                        figures.unreadable, figures.members
-                    )
-                })
+                .map(|figures| texts::figures_left_out(figures.unreadable, figures.members))
         };
         match (folder, note) {
             (Some(folder), Some(note)) => Some(format!("{folder}\n{note}")),
@@ -385,7 +383,7 @@ impl State {
                     if let Some(process) = self.monitor.process(pid) {
                         out.push_str(process.display_name());
                         if process.abandoned {
-                            out.push_str(" — Abandoned");
+                            out.push_str(texts::ABANDONED_MARK.get());
                         }
                     }
                 }
@@ -491,7 +489,7 @@ impl State {
                 }
             },
             Col::PreventingSleep => match shown.preventing_sleep {
-                Some(prevents) => out.push_str(if prevents { "Yes" } else { "No" }),
+                Some(prevents) => out.push_str(if prevents { texts::YES } else { texts::NO }.get()),
                 None => {
                     out.push_str(MISSING);
                     return true;
@@ -530,7 +528,7 @@ impl State {
                 }
                 let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
                     ns_string!("folder"),
-                    Some(ns_string!("Project")),
+                    Some(&ns(texts::PROJECT)),
                 )?;
                 self.icons.insert(IconKey::Project, icon.clone());
                 return Some(icon);
@@ -804,6 +802,13 @@ define_class!(
             updater::toggle_automatic(sender);
         }
 
+        #[unsafe(method(chooseLanguage:))]
+        fn choose_language(&self, sender: Option<&AnyObject>) {
+            if let Some(item) = sender.and_then(|sender| sender.downcast_ref::<NSMenuItem>()) {
+                lang::choose(self, item.tag());
+            }
+        }
+
         #[unsafe(method(showUpdate:))]
         fn show_update(&self, _sender: Option<&AnyObject>) {
             updater::show_available(self);
@@ -1044,13 +1049,13 @@ define_class!(
             if identifier.isEqualToString(ns_string!("quit")) {
                 let item =
                     NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
-                item.setLabel(ns_string!("Quit"));
-                item.setPaletteLabel(ns_string!("Quit Process"));
-                item.setToolTip(Some(ns_string!("Quit the selected process or app")));
+                item.setLabel(&ns(texts::QUIT));
+                item.setPaletteLabel(&ns(texts::QUIT_PROCESS));
+                item.setToolTip(Some(&ns(texts::QUIT_TOOLTIP)));
                 item.setImage(
                     NSImage::imageWithSystemSymbolName_accessibilityDescription(
                         ns_string!("xmark.octagon"),
-                        Some(ns_string!("Quit Process")),
+                        Some(&ns(texts::QUIT_PROCESS)),
                     )
                     .as_deref(),
                 );
@@ -1068,9 +1073,11 @@ define_class!(
                 };
                 let item =
                     NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
-                item.setLabel(&NSString::from_str(&format!("Quit Abandoned ({count})")));
-                item.setPaletteLabel(ns_string!("Quit Abandoned Processes"));
-                item.setToolTip(Some(&NSString::from_str(&abandoned_tooltip(count))));
+                item.setLabel(&ns(texts::quit_abandoned_label(count)));
+                item.setPaletteLabel(&ns(texts::QUIT_ABANDONED));
+                item.setToolTip(Some(&NSString::from_str(&texts::quit_abandoned_tooltip(
+                    count,
+                ))));
                 let button = self.make_abandoned_button(count);
                 item.setView(Some(&button));
                 item.setEnabled(!self.has_pending_abandoned());
@@ -1078,10 +1085,8 @@ define_class!(
                 *self.ivars().abandoned_item.borrow_mut() = Some(item.clone());
                 Some(item)
             } else if identifier.isEqualToString(ns_string!("views")) {
-                let titles: Vec<Retained<NSString>> = views::VIEWS
-                    .iter()
-                    .map(|view| NSString::from_str(view.title))
-                    .collect();
+                let titles: Vec<Retained<NSString>> =
+                    views::VIEWS.iter().map(|view| ns(view.title)).collect();
                 let titles = NSArray::from_retained_slice(&titles);
                 // SAFETY: `selectView:` takes the segmented control as its sender.
                 let control = unsafe {
@@ -1095,19 +1100,19 @@ define_class!(
                 };
                 control.setSelectedSegment(self.state().view_index as NSInteger);
                 control.sizeToFit();
-                control.setToolTip(Some(ns_string!("Switch view")));
-                control.setAccessibilityLabel(Some(ns_string!("View")));
+                control.setToolTip(Some(&ns(texts::SWITCH_VIEW)));
+                control.setAccessibilityLabel(Some(&ns(texts::VIEW)));
                 let item =
                     NSToolbarItem::initWithItemIdentifier(NSToolbarItem::alloc(mtm), identifier);
-                item.setLabel(ns_string!("View"));
-                item.setPaletteLabel(ns_string!("View"));
-                item.setToolTip(Some(ns_string!("Switch view")));
+                item.setLabel(&ns(texts::VIEW));
+                item.setPaletteLabel(&ns(texts::VIEW));
+                item.setToolTip(Some(&ns(texts::SWITCH_VIEW)));
                 item.setView(Some(&control));
                 // A plain toolbar item has one menu form for the overflow
                 // menu: a View submenu whose entries carry each view index,
                 // so `selectView:` and menu validation work as in the View
                 // menu.
-                let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), ns_string!("View"));
+                let submenu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns(texts::VIEW));
                 for (index, view) in views::VIEWS.iter().enumerate() {
                     let menu_item = filter_menu_item(mtm, view.title, sel!(selectView:));
                     menu_item.setTag(index as NSInteger);
@@ -1116,7 +1121,7 @@ define_class!(
                     submenu.addItem(&menu_item);
                 }
                 let menu_form = NSMenuItem::new(mtm);
-                menu_form.setTitle(ns_string!("View"));
+                menu_form.setTitle(&ns(texts::VIEW));
                 menu_form.setSubmenu(Some(&submenu));
                 item.setMenuFormRepresentation(Some(&menu_form));
                 let _ = self.ivars().views.set(control);
@@ -1137,7 +1142,7 @@ define_class!(
                     .widthAnchor()
                     .constraintEqualToConstant(SEARCH_WIDTH)
                     .setActive(true);
-                field.setPlaceholderString(Some(ns_string!("Search")));
+                field.setPlaceholderString(Some(&ns(texts::SEARCH)));
                 // SAFETY: `search:` takes the field as its sender.
                 unsafe {
                     field.setTarget(Some(self));
@@ -1151,9 +1156,8 @@ define_class!(
                     identifier,
                 );
                 let menu = NSMenu::new(mtm);
-                let hide_macos =
-                    filter_menu_item(mtm, "Hide macOS Processes", sel!(toggleHideMacOS:));
-                let hide_apple = filter_menu_item(mtm, "Hide Apple Apps", sel!(toggleHideApple:));
+                let hide_macos = filter_menu_item(mtm, texts::HIDE_MACOS, sel!(toggleHideMacOS:));
+                let hide_apple = filter_menu_item(mtm, texts::HIDE_APPLE, sel!(toggleHideApple:));
                 // SAFETY: the controller outlives the toolbar item.
                 unsafe {
                     hide_macos.setTarget(Some(self));
@@ -1163,8 +1167,8 @@ define_class!(
                 menu.addItem(&hide_apple);
                 menu_item.setMenu(&menu);
                 let item: Retained<NSToolbarItem> = Retained::into_super(menu_item);
-                item.setLabel(ns_string!("Filter"));
-                item.setPaletteLabel(ns_string!("Filter"));
+                item.setLabel(&ns(texts::FILTER));
+                item.setPaletteLabel(&ns(texts::FILTER));
                 item.setBordered(true);
                 self.configure_filter_item(&item);
                 let _ = self.ivars().filter_item.set(item.clone());
@@ -1201,6 +1205,10 @@ define_class!(
                     });
                     true
                 }
+                Some(action) if action == sel!(chooseLanguage:) => {
+                    item.setState(lang::menu_state(item.tag()));
+                    lang::can_choose(self)
+                }
                 Some(action) if action == sel!(toggleHideMacOS:) => {
                     let hidden = self.state().hidden.macos;
                     item.setState(if hidden {
@@ -1230,7 +1238,7 @@ define_class!(
                             true
                         }
                         None => {
-                            item.setTitle(ns_string!("Search the Web"));
+                            item.setTitle(&ns(texts::SEARCH_WEB));
                             false
                         }
                     }
@@ -1334,7 +1342,7 @@ impl Controller {
         let get_info = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                ns_string!("Get Info"),
+                &ns(texts::GET_INFO),
                 Some(sel!(getInfoClicked:)),
                 ns_string!(""),
             )
@@ -1343,7 +1351,7 @@ impl Controller {
         let search = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                ns_string!("Search the Web"),
+                &ns(texts::SEARCH_WEB),
                 Some(sel!(searchWeb:)),
                 ns_string!(""),
             )
@@ -1360,7 +1368,7 @@ impl Controller {
         let item = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                ns_string!("Quit Process…"),
+                &ns(texts::QUIT_PROCESS_MENU),
                 Some(sel!(quitProcess:)),
                 ns_string!(""),
             )
@@ -1371,7 +1379,7 @@ impl Controller {
         let never = unsafe {
             NSMenuItem::initWithTitle_action_keyEquivalent(
                 NSMenuItem::alloc(mtm),
-                ns_string!("Never Mark as Abandoned"),
+                &ns(texts::NEVER_ABANDONED),
                 Some(sel!(toggleNeverAbandoned:)),
                 ns_string!(""),
             )
@@ -1490,7 +1498,7 @@ impl Controller {
     fn make_abandoned_button(&self, count: usize) -> Retained<NSButton> {
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             ns_string!("xmark.octagon.fill"),
-            Some(ns_string!("Quit Abandoned Processes")),
+            Some(&ns(texts::QUIT_ABANDONED)),
         )
         .expect("SF Symbol xmark.octagon.fill");
         image.setSize(NSSize::new(16.0, 16.0));
@@ -1511,7 +1519,9 @@ impl Controller {
         button.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(
             size, weight,
         )));
-        button.setToolTip(Some(&NSString::from_str(&abandoned_tooltip(count))));
+        button.setToolTip(Some(&NSString::from_str(&texts::quit_abandoned_tooltip(
+            count,
+        ))));
         button.setEnabled(!self.has_pending_abandoned());
         button.sizeToFit();
         button
@@ -1553,7 +1563,7 @@ impl Controller {
             );
             return;
         }
-        let tooltip = NSString::from_str(&abandoned_tooltip(count));
+        let tooltip = NSString::from_str(&texts::quit_abandoned_tooltip(count));
         if let Some(button) = self.ivars().abandoned_button.borrow().as_ref().cloned() {
             button.setTitle(&NSString::from_str(&count.to_string()));
             button.setToolTip(Some(&tooltip));
@@ -1561,7 +1571,7 @@ impl Controller {
             button.sizeToFit();
         }
         if let Some(item) = self.ivars().abandoned_item.borrow().as_ref().cloned() {
-            item.setLabel(&NSString::from_str(&format!("Quit Abandoned ({count})")));
+            item.setLabel(&ns(texts::quit_abandoned_label(count)));
             item.setToolTip(Some(&tooltip));
             item.setEnabled(!pending);
         }
@@ -1659,31 +1669,31 @@ impl Controller {
         let (symbol, description, tip) = match (hidden.macos, hidden.apple) {
             (false, false) => (
                 "line.horizontal.3.decrease.circle",
-                "Filter",
-                "Hide macOS processes or Apple apps",
+                texts::FILTER,
+                texts::FILTER_OFF,
             ),
             (true, false) => (
                 "line.horizontal.3.decrease.circle.fill",
-                "Filter on: hiding macOS processes",
-                "Filter on: hiding macOS processes",
+                texts::FILTER_MACOS,
+                texts::FILTER_MACOS,
             ),
             (false, true) => (
                 "line.horizontal.3.decrease.circle.fill",
-                "Filter on: hiding Apple apps",
-                "Filter on: hiding Apple apps",
+                texts::FILTER_APPLE,
+                texts::FILTER_APPLE,
             ),
             (true, true) => (
                 "line.horizontal.3.decrease.circle.fill",
-                "Filter on: hiding macOS processes and Apple apps",
-                "Filter on: hiding macOS processes and Apple apps",
+                texts::FILTER_BOTH,
+                texts::FILTER_BOTH,
             ),
         };
         let image = NSImage::imageWithSystemSymbolName_accessibilityDescription(
             &NSString::from_str(symbol),
-            Some(&NSString::from_str(description)),
+            Some(&ns(description)),
         );
         item.setImage(image.as_deref());
-        item.setToolTip(Some(&NSString::from_str(tip)));
+        item.setToolTip(Some(&ns(tip)));
     }
 
     /// Stops sampling the window and leaves only its graphs' counters being
@@ -2234,7 +2244,7 @@ impl Controller {
     }
 
     /// Saves the current view's column widths and order.
-    fn persist_columns(&self) {
+    pub(super) fn persist_columns(&self) {
         if self.ivars().syncing_view.get() {
             return;
         }
@@ -2420,12 +2430,12 @@ fn default_toolbar_items() -> Retained<NSArray<NSString>> {
     ])
 }
 
-fn filter_menu_item(mtm: MainThreadMarker, title: &str, action: Sel) -> Retained<NSMenuItem> {
+fn filter_menu_item(mtm: MainThreadMarker, title: Text, action: Sel) -> Retained<NSMenuItem> {
     // SAFETY: `action` takes a single sender argument.
     unsafe {
         NSMenuItem::initWithTitle_action_keyEquivalent(
             NSMenuItem::alloc(mtm),
-            &NSString::from_str(title),
+            &ns(title),
             Some(action),
             ns_string!(""),
         )
@@ -2459,13 +2469,6 @@ fn shown_age(seconds: u64) -> u64 {
         _ => DAY,
     };
     seconds / unit * unit
-}
-
-fn abandoned_tooltip(count: usize) -> String {
-    format!(
-        "Quit {count} abandoned {}…",
-        if count == 1 { "process" } else { "processes" }
-    )
 }
 
 fn apply<T>(outline: &NSOutlineView, op: Op<T>, parent: Option<&AnyObject>) {

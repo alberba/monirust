@@ -5,6 +5,7 @@ mod controller;
 mod graph;
 mod ignored;
 mod info;
+mod lang;
 mod menu;
 mod prefs;
 mod quit;
@@ -25,6 +26,7 @@ pub fn run() {
     let app = NSApplication::sharedApplication(mtm);
     // Gives a Dock icon and menu bar even when started outside a bundle.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
+    lang::set_at_launch();
     let controller = Controller::new(mtm);
     menu::install(&app, mtm, &controller);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));

@@ -11,6 +11,8 @@ use std::fmt::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::texts;
+
 /// Command shown in the sheet when the app cannot replace itself.
 pub const MANUAL_COMMAND: &str =
     "curl -fsSL https://raw.githubusercontent.com/alberba/monirust/main/install.sh | sh";
@@ -136,7 +138,7 @@ pub fn verify_checksum(data: &[u8], checksum_file: &str) -> Result<(), String> {
     if sha256_hex(data) == expected {
         Ok(())
     } else {
-        Err("The downloaded monirust.zip does not match the SHA-256 checksum published with the release.".to_string())
+        Err(texts::CHECKSUM_MISMATCH.to_string())
     }
 }
 
@@ -204,18 +206,14 @@ pub fn is_app_bundle(path: &Path) -> bool {
 /// bundle is left at `new_app` for the caller to remove.
 pub fn swap_bundle(new_app: &Path, destination: &Path) -> Result<(), String> {
     if !new_app.exists() {
-        return Err("The unpacked app bundle is missing.".to_string());
+        return Err(texts::UNPACKED_MISSING.to_string());
     }
     if destination.exists() {
         swap_existing(new_app, destination)
-            .map_err(|error| format!("Could not replace {}: {error}", destination.display()))
+            .map_err(|error| texts::not_replaced(destination.display(), error))
     } else {
-        std::fs::rename(new_app, destination).map_err(|error| {
-            format!(
-                "Could not move the new app into {}: {error}",
-                destination.display()
-            )
-        })
+        std::fs::rename(new_app, destination)
+            .map_err(|error| texts::not_moved(destination.display(), error))
     }
 }
 

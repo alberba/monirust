@@ -17,6 +17,7 @@ use crate::bundle;
 use crate::format;
 use crate::group;
 use crate::sys::{self, Identity, SignalError};
+use crate::texts;
 
 /// What one of stdin, stdout or stderr is connected to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,10 +103,7 @@ pub fn is_abandoned(check: &Check<'_>) -> bool {
 /// The tooltip and sheet reason, e.g. `Started by T3 Code, which has quit;
 /// nothing is connected to its input or output; running for 23 h`.
 pub fn reason(app: &str, running_secs: u64) -> String {
-    format!(
-        "Started by {app}, which has quit; nothing is connected to its input or output; running for {}",
-        format::age(running_secs)
-    )
+    texts::abandoned_reason(app, format::age(running_secs))
 }
 
 /// What [`evaluate`] found when a process meets every abandoned condition.
@@ -210,28 +208,14 @@ pub struct QuitOutcome {
 /// gone, 1 was skipped.`
 pub fn outcome_text(outcome: &QuitOutcome) -> String {
     let mut text = format!(
-        "{} {} quit, {} {} already gone, {} {} skipped.",
-        outcome.quit,
-        if outcome.quit == 1 {
-            "process"
-        } else {
-            "processes"
-        },
-        outcome.gone,
-        if outcome.gone == 1 { "was" } else { "were" },
-        outcome.skipped,
-        if outcome.skipped == 1 { "was" } else { "were" },
+        "{}, {}, {}.",
+        texts::outcome_quit(outcome.quit),
+        texts::outcome_gone(outcome.gone),
+        texts::outcome_skipped(outcome.skipped),
     );
     if outcome.failed > 0 {
-        text.push_str(&format!(
-            " {} {} could not be stopped.",
-            outcome.failed,
-            if outcome.failed == 1 {
-                "process"
-            } else {
-                "processes"
-            }
-        ));
+        text.push(' ');
+        text.push_str(&texts::outcome_failed(outcome.failed));
     }
     text
 }
@@ -599,6 +583,33 @@ mod tests {
         assert!(!ignored.contains(&other));
         assert!(!ignored.toggle(key.clone()));
         assert!(!ignored.contains(&key));
+    }
+
+    #[test]
+    fn reasons_and_outcomes_in_spanish() {
+        use crate::lang::{Lang, with};
+        with(Lang::Es, || {
+            assert_eq!(
+                reason("Editor", 3 * 60),
+                "Iniciado por Editor, que ya se ha cerrado; no hay nada conectado a su entrada ni a su salida; en ejecución desde hace 3 min"
+            );
+            let outcome = |quit, gone, skipped, failed| {
+                outcome_text(&QuitOutcome {
+                    quit,
+                    gone,
+                    skipped,
+                    failed,
+                })
+            };
+            assert_eq!(
+                outcome(1, 1, 1, 0),
+                "Se ha salido de 1 proceso, 1 ya había terminado, 1 se ha omitido."
+            );
+            assert_eq!(
+                outcome(2, 0, 3, 2),
+                "Se ha salido de 2 procesos, 0 ya habían terminado, 3 se han omitido. No se han podido detener 2 procesos."
+            );
+        });
     }
 
     #[test]

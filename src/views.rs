@@ -8,8 +8,10 @@
 
 use crate::format::{MISSING, Memory, Power, Rate};
 use crate::history::{Asleep, GraphSpec, Ink, Mode, Reading, Scale};
+use crate::lang::{self, Lang, Text};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
 use crate::sys::BatteryState;
+use crate::texts;
 
 /// One panel of the bottom summary bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,27 +37,46 @@ pub enum Panel {
 
 impl Panel {
     /// Labels shown in secondary text, one per line.
-    pub fn labels(self) -> &'static str {
+    pub fn labels(self) -> String {
         match self {
-            Panel::Cpu => "System:\nUser:\nIdle:",
-            Panel::Memory => "Physical Memory:\nMemory Used:\nCached Files:\nSwap Used:",
-            Panel::Counts => "Processes:\nApps:",
-            Panel::Threads => "Threads:",
-            Panel::Processes => "Processes:",
-            Panel::Disk => "Data Read/s:\nData Written/s:\nData Read:\nData Written:",
-            Panel::Network => "Sent/s:\nReceived/s:\nData Sent:\nData Received:",
-            Panel::Energy => "Readable Processes:\nTheir Power:\nBattery Charge:\nTime Remaining:",
+            Panel::Cpu => texts::CPU_LABELS.to_string(),
+            Panel::Memory => texts::MEMORY_LABELS.to_string(),
+            Panel::Counts => format!("{}\n{}", texts::PROCESSES_LABEL, texts::APPS_LABEL),
+            Panel::Threads => texts::THREADS_LABEL.to_string(),
+            Panel::Processes => texts::PROCESSES_LABEL.to_string(),
+            Panel::Disk => texts::DISK_LABELS.to_string(),
+            Panel::Network => texts::NETWORK_LABELS.to_string(),
+            Panel::Energy => format!(
+                "{}\n{}\n{}",
+                texts::POWER_LABELS,
+                texts::BATTERY_CHARGE_LABEL,
+                texts::TIME_REMAINING_LABEL
+            ),
+        }
+    }
+
+    /// Labels that can take the place of one of [`Panel::labels`] later, so
+    /// the panel is made wide enough for them from the start.
+    pub fn other_labels(self) -> &'static [Text] {
+        match self {
+            Panel::Energy => &[texts::TIME_UNTIL_FULL_LABEL, texts::BATTERY_STATUS_LABEL],
+            _ => &[],
         }
     }
 
     /// Width reserved for the figures next to the labels, in points.
     pub fn value_width(self) -> f64 {
         match self {
-            Panel::Cpu => 64.0,
+            // `100.00 %` and five digits, with little to spare: the CPU view
+            // needs the rest for its graph at the minimum window width.
+            Panel::Cpu => 56.0,
+            // Its longer Spanish labels leave less room at the minimum window
+            // width; `1536.00 GB` still fits.
+            Panel::Memory if lang::current() == Lang::Es => 72.0,
             Panel::Memory => 76.0,
             Panel::Counts => 48.0,
-            Panel::Threads => 48.0,
-            Panel::Processes => 48.0,
+            Panel::Threads => 42.0,
+            Panel::Processes => 42.0,
             Panel::Disk => 76.0,
             Panel::Network => 88.0,
             Panel::Energy => 84.0,
@@ -185,7 +206,7 @@ impl Panel {
                 let power = summary.power;
                 let _ = std::fmt::Write::write_fmt(
                     &mut out,
-                    format_args!("{} of {}\n", power.readable, counts.processes),
+                    format_args!("{}\n", texts::readable_of(power.readable, counts.processes)),
                 );
                 match power.watts {
                     Some(watts) => Power::new(watts).write(&mut out, decimal),
@@ -218,56 +239,66 @@ impl Panel {
     ) -> (String, String) {
         match self {
             Panel::Counts => {
-                let mut labels = String::from("Processes:");
+                let mut labels = texts::PROCESSES_LABEL.to_string();
                 let mut values = counts.processes.to_string();
                 if hidden.processes > 0 {
-                    labels.push_str("\n  Hidden:");
+                    labels.push_str(&format!("\n  {}", texts::HIDDEN_PROCESSES_LABEL));
                     values.push_str(&format!("\n{}", hidden.processes));
                 }
-                labels.push_str("\nApps:");
+                labels.push_str(&format!("\n{}", texts::APPS_LABEL));
                 values.push_str(&format!("\n{}", counts.apps));
                 if hidden.apps > 0 {
-                    labels.push_str("\n  Hidden:");
+                    labels.push_str(&format!("\n  {}", texts::HIDDEN_APPS_LABEL));
                     values.push_str(&format!("\n{}", hidden.apps));
                 }
                 (labels, values)
             }
             Panel::Processes => {
-                let mut labels = String::from("Processes:");
+                let mut labels = texts::PROCESSES_LABEL.to_string();
                 let mut values = counts.processes.to_string();
                 if hidden.processes > 0 {
-                    labels.push_str("\n  Hidden:");
+                    labels.push_str(&format!("\n  {}", texts::HIDDEN_PROCESSES_LABEL));
                     values.push_str(&format!("\n{}", hidden.processes));
                 }
                 (labels, values)
             }
             Panel::Energy => {
-                let mut labels = String::from("Readable Processes:\nTheir Power:");
+                let mut labels = texts::POWER_LABELS.to_string();
                 if let Some(battery) = summary.battery {
-                    labels.push_str("\nBattery Charge:\n");
-                    labels.push_str(battery_line(battery.state).0);
+                    labels.push_str(&format!(
+                        "\n{}\n{}",
+                        texts::BATTERY_CHARGE_LABEL,
+                        battery_line(battery.state).0
+                    ));
                 }
                 (labels, self.value(summary, counts, decimal))
             }
-            _ => (
-                self.labels().to_owned(),
-                self.value(summary, counts, decimal),
-            ),
+            _ => (self.labels(), self.value(summary, counts, decimal)),
         }
     }
 }
 
 /// Label and text of the battery's last line. macOS gives a time only while
 /// the battery is charging or running the Mac.
-fn battery_line(state: BatteryState) -> (&'static str, String) {
+fn battery_line(state: BatteryState) -> (Text, String) {
     let time = |minutes: Option<u32>| {
-        minutes.map_or_else(|| "Calculating…".to_owned(), crate::format::hours_minutes)
+        minutes.map_or_else(
+            || texts::CALCULATING.to_string(),
+            crate::format::hours_minutes,
+        )
     };
     match state {
-        BatteryState::Discharging { minutes_left } => ("Time Remaining:", time(minutes_left)),
-        BatteryState::Charging { minutes_to_full } => ("Time Until Full:", time(minutes_to_full)),
-        BatteryState::NotCharging => ("Battery Status:", "Not Charging".to_owned()),
-        BatteryState::Charged => ("Battery Status:", "Fully Charged".to_owned()),
+        BatteryState::Discharging { minutes_left } => {
+            (texts::TIME_REMAINING_LABEL, time(minutes_left))
+        }
+        BatteryState::Charging { minutes_to_full } => {
+            (texts::TIME_UNTIL_FULL_LABEL, time(minutes_to_full))
+        }
+        BatteryState::NotCharging => (texts::BATTERY_STATUS_LABEL, texts::NOT_CHARGING.to_string()),
+        BatteryState::Charged => (
+            texts::BATTERY_STATUS_LABEL,
+            texts::FULLY_CHARGED.to_string(),
+        ),
     }
 }
 
@@ -442,7 +473,7 @@ pub struct View {
     /// Stable key used to remember the view, its sort and its columns.
     pub key: &'static str,
     /// Toolbar segment and View menu item title.
-    pub title: &'static str,
+    pub title: Text,
     /// [] key equivalent without the Command modifier.
     pub shortcut: &'static str,
     /// Columns in their default order.
@@ -531,7 +562,7 @@ impl Column {
 /// Today's window: all processes, sorted by memory.
 pub const ALL: View = View {
     key: "all",
-    title: "All",
+    title: texts::ALL,
     shortcut: "1",
     columns: &[
         Column::Name,
@@ -551,7 +582,7 @@ pub const ALL: View = View {
 /// Processor-focused view with CPU time, threads and machine thread count.
 pub const CPU: View = View {
     key: "cpu",
-    title: "CPU",
+    title: texts::CPU,
     shortcut: "2",
     columns: &[
         Column::Name,
@@ -572,7 +603,7 @@ pub const CPU: View = View {
 /// Memory-focused view with compressed memory and machine memory figures.
 pub const MEMORY: View = View {
     key: "memory",
-    title: "Memory",
+    title: texts::MEMORY,
     shortcut: "3",
     columns: &[
         Column::Name,
@@ -593,7 +624,7 @@ pub const MEMORY: View = View {
 /// and whole-machine block-storage figures.
 pub const DISK: View = View {
     key: "disk",
-    title: "Disk",
+    title: texts::DISK,
     shortcut: "4",
     columns: &[
         Column::Name,
@@ -615,7 +646,7 @@ pub const DISK: View = View {
 /// Network-focused view with per-process and machine network traffic.
 pub const NETWORK: View = View {
     key: "network",
-    title: "Network",
+    title: texts::NETWORK,
     shortcut: "5",
     columns: &[
         Column::Name,
@@ -638,7 +669,7 @@ pub const NETWORK: View = View {
 /// the Mac awake.
 pub const ENERGY: View = View {
     key: "energy",
-    title: "Energy",
+    title: texts::ENERGY,
     shortcut: "6",
     columns: &[
         Column::Name,
@@ -684,15 +715,56 @@ mod tests {
     use crate::sys::{Battery, MemoryStats};
 
     #[test]
+    fn panels_speak_spanish() {
+        lang::with(Lang::Es, || {
+            let mut summary = Summary {
+                battery: Some(Battery {
+                    charge_percent: 80,
+                    state: BatteryState::Charging {
+                        minutes_to_full: Some(65),
+                    },
+                }),
+                ..Summary::default()
+            };
+            summary.power = PowerSummary {
+                watts: Some(5.214),
+                readable: 415,
+            };
+            let counts = Counts {
+                processes: 588,
+                apps: 24,
+            };
+            let hidden = HiddenCounts {
+                processes: 2,
+                apps: 1,
+            };
+            let lines = |panel: Panel| panel.lines(&summary, counts, hidden, ',');
+            assert_eq!(
+                lines(Panel::Counts).0,
+                "Procesos:\n  Ocultos:\nApps:\n  Ocultas:"
+            );
+            let (labels, values) = lines(Panel::Energy);
+            assert_eq!(
+                labels,
+                "Procesos legibles:\nSu potencia:\nCarga restante:\nTiempo para la carga completa:"
+            );
+            assert_eq!(values, "415 de 588\n5,21 W\n80 %\n1:05");
+        });
+        // The keys the defaults store do not change with the language.
+        let keys: Vec<_> = VIEWS.iter().map(|view| view.key).collect();
+        assert_eq!(keys, ["all", "cpu", "memory", "disk", "network", "energy"]);
+    }
+
+    #[test]
     fn views_match_the_six_tables() {
         assert_eq!(VIEWS.len(), 6);
-        assert_eq!(ALL.title, "All");
-        assert_eq!(CPU.title, "CPU");
-        assert_eq!(MEMORY.title, "Memory");
-        assert_eq!(DISK.title, "Disk");
-        assert_eq!(NETWORK.title, "Network");
+        assert_eq!(ALL.title.en, "All");
+        assert_eq!(CPU.title.en, "CPU");
+        assert_eq!(MEMORY.title.en, "Memory");
+        assert_eq!(DISK.title.en, "Disk");
+        assert_eq!(NETWORK.title.en, "Network");
         assert_eq!(NETWORK.shortcut, "5");
-        assert_eq!(ENERGY.title, "Energy");
+        assert_eq!(ENERGY.title.en, "Energy");
         assert_eq!(ENERGY.shortcut, "6");
         assert_eq!(
             ENERGY.columns,
@@ -1108,9 +1180,9 @@ mod tests {
         };
         assert_eq!(ENERGY.needs(), energy);
         for view in VIEWS.iter().filter(|view| view.key != ENERGY.key) {
-            assert!(!view.needs().energy, "{} reads no energy", view.title);
-            assert!(!view.needs().sleep, "{} reads no assertions", view.title);
-            assert!(!view.needs().battery, "{} reads no battery", view.title);
+            assert!(!view.needs().energy, "{} reads no energy", view.key);
+            assert!(!view.needs().sleep, "{} reads no assertions", view.key);
+            assert!(!view.needs().battery, "{} reads no battery", view.key);
             assert!(!view.needs().system_power);
         }
     }

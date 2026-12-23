@@ -121,6 +121,8 @@ Window: 900 × 560 at first launch, minimum 480 × 300; size and position are re
 | Processes | All, CPU, Memory, Disk, Network, Energy | 72 | Right | Highest first |
 | PID | All, CPU, Memory, Disk, Network, Energy | 64 | Right | Highest first |
 
+In Spanish these columns are wider, because their titles are: CPU Time 104, Threads 92, Sent Bytes 98, Received/s 84, Preventing Sleep 160. A width the user has not changed follows the language; a changed one stays, even at the default of the other language (it is then saved half a point wider, to tell them apart). Tests in `src/app/cells.rs` and `src/app/window.rs` check that every title fits its column, that every Spanish table fits the default window, and that the bottom panels do not overlap at the minimum width, in both languages. The CPU view keeps its graph at the minimum width in both.
+
 Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none.
 
 ## Components
@@ -269,7 +271,9 @@ In every view that shows a process count (All's Counts panel and CPU's Processes
 
 ### Menu bar
 
-monirust (About, Check for Updates…, Check for Updates Automatically, Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory, Disk, Network, Energy with ⌘1 to ⌘6; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
+monirust (About, Check for Updates…, Check for Updates Automatically, Language (System Default, English, Español), Services, Hide, Hide Others, Show All, Quit), Edit (Undo, Redo, Cut, Copy, Paste, Select All, Find), View (All, CPU, Memory, Disk, Network, Energy with ⌘1 to ⌘6; separator; Hide macOS Processes, Hide Apple Apps; separator; Get Info (⌘I); Search the Web for “name” (⇧⌘G); separator; Quit Process… (⌥⌘Q); Quit Abandoned Processes…), Window (Minimize, Zoom, Bring All to Front), Help (What's New). Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.
+
+**Language** checks what is in force: System Default, or the language monirust would use for whatever `AppleLanguages` holds in its own defaults, which is also where System Settings writes its per-app choice (`es-ES` checks Español; a language we do not have checks the one shown instead, English). Choosing a language writes that key and System Default removes it. AppKit reads the key only at launch, so a change applies when monirust opens again: if the language would differ from the one on screen, a sheet offers **Reopen Now** (default) and **Later**. Reopening starts the new copy the way an update does, and the old one quits when the new one has started; the view, its sort and its columns are saved first. Outside an app bundle the sheet only says when the change applies. The submenu is disabled while a sheet is attached or abandoned processes are being quit.
 
 ## Do and don't
 
@@ -325,6 +329,31 @@ From back to front: window background (summary bar) → table rows (alternating)
 
 macOS only; no mobile layout. One window, two regions stacked: the outline fills the space below the toolbar and takes all resizing; the summary bar keeps its height at the bottom. The name column absorbs width changes; the numeric columns keep theirs.
 
+## Languages
+
+The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives in `src/texts.rs`, with both languages side by side in the same entry, compiled into the binary: nothing is loaded at launch, it works the same with and without an app bundle, and a missing translation does not compile. macOS chooses the language, by the same matching it applies to a bundle's localisations. `CFBundleLocalizations` in `scripts/bundle.sh` declares both, so what AppKit adds (Services, the Edit menu's own items) follows too.
+
+**To add a text,** add an entry to the table in `src/texts.rs` and use its name:
+
+- `texts!` for a fixed text: `NAME = "English", "Español";`
+- `messages!` for one with values, by name, in the order each language needs: `name(app) = "Quit {app}?", "¿Salir de {app}?";`
+- `plurals!` for one with a count, with the singular and plural of each language. Never build a plural or a sentence from pieces.
+
+`cargo test` fails when a text is the same in both languages without being listed in `SAME`, when a placeholder is missing from one, and when a literal in the window's code looks like a text outside the table: a capital first, several words, or one lowercase word that is not a listed identifier. No test can judge a meaning; only Quit, Force Quit and Cancel are pinned. Try the window with `target/release/monirust -AppleLanguages "(es)"`, at the default and minimum widths.
+
+**Spanish of Spain,** with the words of the Spanish Activity Monitor and macOS where they exist, and as short as the space needs:
+
+| English | Spanish | | English | Spanish |
+| --- | --- | --- | --- | --- |
+| Memory / Disk / Network / Energy | Memoria / Disco / Red / Energía | | Quit / Force Quit | Salir / Forzar salida |
+| Threads | Subprocesos | | CPU Time | Tiempo de CPU |
+| Compressed Memory | Memoria comprimida | | Preventing Sleep | Impedir entrada en reposo |
+| Get Info | Obtener información | | Show in Finder | Mostrar en el Finder |
+
+Buttons and menu commands use the infinitive (Cancelar, Copiar); sentences address the user as «tú». Quotes are “ ” in both languages, as in macOS.
+
+**Not translated:** `monirust-cli` and its JSON, logs, the names of processes, release notes, and anything stored or compared (view keys, column identifiers, defaults), which never depends on the language.
+
 ## Numbers
 
 | Value | Format | Example |
@@ -343,7 +372,7 @@ macOS only; no mobile layout. One window, two regions stacked: the outline fills
 | Counts and PIDs | Integer, no grouping | `619`, `10392` |
 | Undisclosed | Em dash | `—` |
 
-Units are binary (1 GB = 1024 MB), as in Activity Monitor's memory columns. Activity Monitor's Disk tab shows the same block-storage totals in decimal units (1 TB = 1000 GB). The decimal separator follows the user's locale (`12,3` in Spain). All numeric columns are right-aligned.
+Units are binary (1 GB = 1024 MB), as in Activity Monitor's memory columns. Activity Monitor's Disk tab shows the same block-storage totals in decimal units (1 TB = 1000 GB). The decimal separator follows the user's region, not the language of the window (`12,3` in Spain). All numeric columns are right-aligned.
 
 ## Motion
 
@@ -379,6 +408,8 @@ Where each part of this reference lives in the code:
 | Version comparison, checksum and bundle swap | `src/update.rs` |
 | Update check, sheet and in-place install | `src/app/updater.rs` |
 | Menu bar | `src/app/menu.rs` |
+| Texts in every language | `src/lang.rs`, `src/texts.rs` |
+| Language at launch, Language menu and reopening | `src/app/lang.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
 | Process names from what they run | `src/naming.rs` |
 | Projects: the repository of a working folder, and where not to look | `src/project.rs` |

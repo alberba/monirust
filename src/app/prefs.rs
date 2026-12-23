@@ -178,10 +178,17 @@ pub fn parse_sort(view: &View, column: Option<&str>, ascending: bool) -> Sort {
 
 /// Encodes columns as `id=width` entries separated by semicolons. The order
 /// of the entries is the column order.
+///
+/// A default width of another language can only have been chosen: it is saved
+/// half a point wider, so [`layout_columns`] does not take it for a default.
 pub fn encode_columns(columns: &[(Col, f64)]) -> String {
     columns
         .iter()
-        .map(|(column, width)| format!("{}={width}", column.id()))
+        .map(|&(column, width)| {
+            let chosen = column.is_default_width(width) && width != column.width();
+            let width = if chosen { width + 0.5 } else { width };
+            format!("{}={width}", column.id())
+        })
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -219,7 +226,13 @@ pub fn layout_columns(view: &View, saved: &[(Col, f64)]) -> Vec<(Col, f64)> {
             .iter()
             .any(|&view_column| Col::for_column(view_column) == column);
         if in_view && !columns.iter().any(|(seen, _)| *seen == column) {
-            columns.push((column, width.max(column.min_width())));
+            // A width nobody chose follows the title when the language changes.
+            let width = if column.is_default_width(width) {
+                column.width()
+            } else {
+                width.max(column.min_width())
+            };
+            columns.push((column, width));
         }
     }
     for &view_column in view.columns {
@@ -303,6 +316,41 @@ mod tests {
             columns.iter().map(|(col, _)| *col).collect::<Vec<_>>(),
             [Col::Name, Col::Cpu, Col::Memory, Col::Count, Col::Pid,]
         );
+    }
+
+    #[test]
+    fn default_widths_follow_the_language_and_chosen_ones_stay() {
+        use monirust::lang::{Lang, with};
+        let english = with(Lang::En, || layout_columns(&views::ENERGY, &[]));
+        let spanish = with(Lang::Es, || layout_columns(&views::ENERGY, &[]));
+        assert_ne!(english, spanish);
+        with(Lang::Es, || {
+            assert_eq!(layout_columns(&views::ENERGY, &english), spanish);
+            let chosen = [(Col::PreventingSleep, 90.0)];
+            assert_eq!(layout_columns(&views::ENERGY, &chosen)[0], chosen[0]);
+        });
+        assert_eq!(layout_columns(&views::ENERGY, &spanish), english);
+    }
+
+    #[test]
+    fn a_chosen_width_equal_to_another_language_default_stays() {
+        use monirust::lang::{Lang, with};
+        let width = |lang| with(lang, || Col::CpuTime.width());
+        for (lang, other) in [(Lang::En, Lang::Es), (Lang::Es, Lang::En)] {
+            let saved = with(lang, || encode_columns(&[(Col::CpuTime, width(other))]));
+            for next in Lang::ALL {
+                let columns = with(next, || {
+                    layout_columns(&views::CPU, &decode_columns(&saved))
+                });
+                assert_eq!(columns[0], (Col::CpuTime, width(other) + 0.5));
+            }
+            // The default of the language on screen is still a default.
+            let saved = with(lang, || encode_columns(&[(Col::CpuTime, width(lang))]));
+            let columns = with(other, || {
+                layout_columns(&views::CPU, &decode_columns(&saved))
+            });
+            assert_eq!(columns[0], (Col::CpuTime, width(other)));
+        }
     }
 
     #[test]

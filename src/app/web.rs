@@ -7,6 +7,7 @@
 use std::fmt::Write;
 
 use monirust::group::Kind;
+use monirust::texts;
 use objc2_app_kit::NSWorkspace;
 use objc2_foundation::{NSString, NSURL};
 
@@ -29,7 +30,7 @@ pub fn search_url(name: &str) -> String {
 
 /// Menu label for searching `name`.
 pub fn title(name: &str) -> String {
-    format!("Search the Web for “{name}”")
+    texts::search_web_for(name)
 }
 
 /// The name to search for: the app name of a group, the executable name of a

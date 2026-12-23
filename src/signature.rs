@@ -9,6 +9,8 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
+use crate::texts;
+
 /// Who signed the code at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signature {
@@ -47,19 +49,15 @@ impl Signature {
         match self {
             Signature::Apple => "Apple".to_owned(),
             Signature::DeveloperId { name, team } if name.is_empty() => {
-                format!("Developer ID (Team {team})")
+                texts::signed_team("Developer ID", team)
             }
-            Signature::DeveloperId { name, team } => {
-                format!("Developer ID: {name} (Team {team})")
-            }
+            Signature::DeveloperId { name, team } => texts::signed_by("Developer ID", name, team),
             Signature::AppStore { name, team } => match name {
-                Some(name) if !name.is_empty() => {
-                    format!("App Store: {name} (Team {team})")
-                }
-                _ => format!("App Store (Team {team})"),
+                Some(name) if !name.is_empty() => texts::signed_by("App Store", name, team),
+                _ => texts::signed_team("App Store", team),
             },
-            Signature::AdHoc => "Ad hoc".to_owned(),
-            Signature::Unsigned => "Unsigned".to_owned(),
+            Signature::AdHoc => texts::AD_HOC.to_string(),
+            Signature::Unsigned => texts::UNSIGNED.to_string(),
         }
     }
 }

@@ -11,15 +11,17 @@ use monirust::group::{self, Kind};
 use monirust::monitor::{Filter, Sort};
 use monirust::sys::{self, Identity, SignalError};
 use monirust::terminate::{ask_app_to_quit, is_main_process};
+use monirust::texts;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSAlertSecondButtonReturn, NSAlertStyle, NSBorderType,
     NSButton, NSButtonType, NSColor, NSControlStateValueOn, NSFont, NSLineBreakMode,
     NSModalResponse, NSScrollView, NSTextField, NSView,
 };
-use objc2_foundation::{NSObjectNSDelayedPerforming, NSPoint, NSRect, NSSize, NSString, ns_string};
+use objc2_foundation::{NSObjectNSDelayedPerforming, NSPoint, NSRect, NSSize, NSString};
 
 use super::controller::Controller;
+use super::lang::ns;
 use super::rows::Row;
 
 pub enum Target {
@@ -192,10 +194,10 @@ pub fn confirm_row(controller: &Controller, row: Row) {
     if let Target::Project { members, .. } = &target {
         alert.setAccessoryView(Some(&process_list(controller, members)));
     }
-    alert.addButtonWithTitle(ns_string!("Quit"));
-    alert.addButtonWithTitle(ns_string!("Force Quit"));
+    alert.addButtonWithTitle(&ns(texts::QUIT));
+    alert.addButtonWithTitle(&ns(texts::FORCE_QUIT));
     // NSAlert gives a button titled Cancel the Escape key.
-    alert.addButtonWithTitle(ns_string!("Cancel"));
+    alert.addButtonWithTitle(&ns(texts::CANCEL));
 
     let this = controller.retain();
     let handler = RcBlock::new(move |response: NSModalResponse| {
@@ -209,17 +211,7 @@ pub fn confirm_row(controller: &Controller, row: Row) {
         let denied = perform(&target, force);
         this.refresh_soon();
         if denied > 0 {
-            let message = NSString::from_str(&format!(
-                "{denied} {} could not be quit because {} to another user or to the system. \
-                 Quitting {} needs administrator rights, which monirust does not ask for.",
-                plural(denied, "process", "processes"),
-                if denied == 1 {
-                    "it belongs"
-                } else {
-                    "they belong"
-                },
-                if denied == 1 { "it" } else { "them" },
-            ));
+            let message = NSString::from_str(&texts::not_allowed(denied));
             // Wait for this sheet to close before opening the next.
             // SAFETY: `showQuitFailure:` takes one NSString.
             unsafe {
@@ -236,7 +228,7 @@ pub fn confirm_row(controller: &Controller, row: Row) {
 
 pub fn show_failure(controller: &Controller, message: &NSString) {
     let alert = NSAlert::new(controller.mtm());
-    alert.setMessageText(ns_string!("Some processes are still running"));
+    alert.setMessageText(&ns(texts::STILL_RUNNING));
     alert.setInformativeText(message);
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
 }
@@ -288,11 +280,11 @@ fn process_list(
 }
 
 fn describe(target: &Target) -> (String, String) {
-    const LOSS: &str = "Force Quit stops it at once, and any unsaved changes are lost.";
+    let loss = texts::FORCE_QUIT_LOSS;
     match target {
         Target::Process { pid, name, .. } => (
-            format!("Quit “{name}” (PID {pid})?"),
-            format!("Quit asks the process to close as it normally would. {LOSS}"),
+            texts::quit_process_question(name, pid),
+            format!("{} {loss}", texts::QUIT_ASKS_PROCESS),
         ),
         Target::Project {
             name,
@@ -302,11 +294,15 @@ fn describe(target: &Target) -> (String, String) {
             hidden,
         } => {
             let mut info = format!(
-                "Quit asks each process below to close as it normally would. {LOSS} \
-                 “{app}” itself keeps running."
+                "{} {loss} {}",
+                texts::QUIT_ASKS_EACH_BELOW,
+                texts::app_keeps_running(app)
             );
             note_exceptions(&mut info, *others, *hidden);
-            (quit_question(name, members.len() + others), info)
+            (
+                texts::quit_group_question(members.len() + others, name),
+                info,
+            )
         }
         Target::Group {
             name,
@@ -315,10 +311,10 @@ fn describe(target: &Target) -> (String, String) {
             others,
             hidden,
         } => {
-            let message = quit_question(name, members.len() + others);
+            let message = texts::quit_group_question(members.len() + others, name);
             let mut info = match kind {
-                Kind::App => format!("Quit asks the app to close as it normally would. {LOSS}"),
-                _ => format!("Quit asks each process to close as it normally would. {LOSS}"),
+                Kind::App => format!("{} {loss}", texts::QUIT_ASKS_APP),
+                _ => format!("{} {loss}", texts::QUIT_ASKS_EACH),
             };
             note_exceptions(&mut info, *others, *hidden);
             (message, info)
@@ -326,25 +322,14 @@ fn describe(target: &Target) -> (String, String) {
     }
 }
 
-fn quit_question(name: &str, count: usize) -> String {
-    format!(
-        "Quit “{name}” and its {count} {}?",
-        plural(count, "process", "processes")
-    )
-}
-
 fn note_exceptions(info: &mut String, others: usize, hidden: usize) {
     if others > 0 {
-        info.push_str(&format!(
-            " {others} of them {} to another user and will keep running.",
-            if others == 1 { "belongs" } else { "belong" }
-        ));
+        info.push(' ');
+        info.push_str(&texts::others_keep_running(others));
     }
     if hidden > 0 {
-        info.push_str(&format!(
-            " {hidden} of them {} hidden by Hide Apple Apps.",
-            if hidden == 1 { "is" } else { "are" }
-        ));
+        info.push(' ');
+        info.push_str(&texts::hidden_too(hidden, texts::HIDE_APPLE));
     }
 }
 
@@ -433,7 +418,7 @@ fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
             .as_deref()
             .map(group::bundle_name)
             .or(process.bundle_id.as_deref())
-            .unwrap_or("an app")
+            .unwrap_or(texts::AN_APP.get())
             .to_owned();
         entries.push(AbandonedEntry {
             pid: process.pid,
@@ -537,16 +522,11 @@ pub fn confirm_abandoned(controller: &Controller) {
     let mtm = controller.mtm();
     let alert = NSAlert::new(mtm);
     let count = entries.len();
-    alert.setMessageText(&NSString::from_str(&format!(
-        "Quit {count} abandoned {}?",
-        plural(count, "process", "processes")
-    )));
-    alert.setInformativeText(ns_string!(
-        "monirust checks each selected process again, asks it to quit, and stops it by force a few seconds later if it is still running. Unsaved changes in them may be lost."
-    ));
+    alert.setMessageText(&NSString::from_str(&texts::quit_abandoned_question(count)));
+    alert.setInformativeText(&ns(texts::ABANDONED_INFO));
     alert.setAlertStyle(NSAlertStyle::Warning);
-    alert.addButtonWithTitle(ns_string!("Quit"));
-    alert.addButtonWithTitle(ns_string!("Cancel"));
+    alert.addButtonWithTitle(&ns(texts::QUIT));
+    alert.addButtonWithTitle(&ns(texts::CANCEL));
     let list = build_abandoned_list(controller, &entries);
     alert.setAccessoryView(Some(&list.view));
 
@@ -595,13 +575,9 @@ pub fn finish_abandoned(controller: &Controller) {
     controller.refresh_soon();
     let mtm = controller.mtm();
     let alert = NSAlert::new(mtm);
-    alert.setMessageText(ns_string!("Abandoned processes"));
+    alert.setMessageText(&ns(texts::ABANDONED_DONE));
     alert.setInformativeText(&NSString::from_str(&abandoned::outcome_text(&outcome)));
     alert.setAlertStyle(NSAlertStyle::Informational);
-    alert.addButtonWithTitle(ns_string!("OK"));
+    alert.addButtonWithTitle(&ns(texts::OK));
     alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, None);
-}
-
-fn plural<'a>(count: usize, one: &'a str, many: &'a str) -> &'a str {
-    if count == 1 { one } else { many }
 }

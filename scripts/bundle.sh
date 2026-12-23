@@ -60,6 +60,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<string>io.github.alberba.monirust</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleLocalizations</key>
+	<array>
+		<string>en</string>
+		<string>es</string>
+	</array>
 	<key>CFBundleName</key>
 	<string>monirust</string>
 	<key>CFBundlePackageType</key>
