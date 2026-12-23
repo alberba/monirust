@@ -1,6 +1,6 @@
 # Information sheet and web search
 
-A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. Only one sheet is presented at a time: Get Info, the Quit commands and Help › What's New are disabled while any sheet is attached. A double click on a group's disclosure triangle still expands or collapses it.
+A sheet attached to the main window (never a separate window), opened by ⌘I, a double click, or **Get Info** in the View menu and the row's context menu. A double click on a group's disclosure triangle still expands or collapses it.
 
 Three sections of selectable label/value rows, plus an action row:
 

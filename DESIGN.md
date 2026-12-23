@@ -13,6 +13,8 @@ monirust should look like it shipped with macOS. Every colour, font and control 
 
 The second rule is cost. monirust exists to show what other apps spend, so it must spend close to nothing itself: no animation, no table work or drawing while the window cannot be seen, only a slow read of the counters behind the graphs, and the only drawing of its own is the history graph, redrawn once per sample while visible.
 
+Only one sheet is presented at a time: Get Info, the Quit commands and Help › What's New are disabled while any sheet is attached.
+
 ## Do
 
 - Use semantic system colours and system fonts only; let AppKit handle appearance, contrast and selection.
@@ -36,11 +38,13 @@ The second rule is cost. monirust exists to show what other apps spend, so it mu
 
 ## Topics
 
+Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look](docs/design/look.md).
+
 | Topic | What it covers | Files |
 | --- | --- | --- |
-| [look](docs/design/look.md) | Colours, type, spacing, icons, motion | `src/app/cells.rs`, `assets/icon.svg` |
+| [look](docs/design/look.md) | Colours, type, spacing, icons, motion | `src/app/cells.rs`, `src/app/controller.rs`, `assets/icon.svg` |
 | [window](docs/design/window.md) | Window, toolbar, bottom panel, menu bar | `src/app/window.rs`, `src/app/controller.rs`, `src/app/menu.rs`, `src/app/mod.rs` |
-| [views](docs/design/views.md) | Views, columns, number formats | `src/views.rs`, `src/app/cells.rs`, `src/app/prefs.rs`, `src/format.rs` |
+| [views](docs/design/views.md) | Views, columns, number formats | `src/views.rs`, `src/app/controller.rs`, `src/app/cells.rs`, `src/app/prefs.rs`, `src/format.rs` |
 | [figures](docs/design/figures.md) | Where each figure is read | `src/monitor.rs`, `src/sys.rs`, `src/nstat.rs` |
 | [table](docs/design/table.md) | Rows, names, search, filters | `src/monitor.rs`, `src/app/controller.rs`, `src/app/outline.rs`, `src/app/rows.rs`, `src/diff.rs`, `src/group.rs`, `src/bundle.rs`, `src/naming.rs`, `src/signature.rs` |
 | [projects](docs/design/projects.md) | Repositories, branches, guarded folders | `src/project.rs`, `src/monitor.rs` |
