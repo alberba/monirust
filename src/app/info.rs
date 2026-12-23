@@ -210,7 +210,7 @@ pub fn open_double_click(controller: &Controller) {
     let Some(row) = single_row(outline, index) else {
         return;
     };
-    if matches!(row, Row::Group(_) | Row::Project(_))
+    if row.opens()
         && let Some(event) = NSApplication::sharedApplication(controller.mtm()).currentEvent()
         && matches!(
             event.r#type(),
@@ -419,33 +419,19 @@ fn live_value(
     field: LiveField,
     decimal: char,
 ) -> String {
-    let format_cpu = |cpu: Option<f32>| match cpu {
-        Some(cpu) => {
-            let mut out = String::new();
-            Cpu::new(cpu).write(&mut out, decimal);
-            out
-        }
-        None => MISSING.to_owned(),
-    };
-    let format_memory = |memory: Option<u64>| match memory {
-        Some(bytes) => {
-            let mut out = String::new();
-            Memory::new(bytes).write(&mut out, decimal);
-            out
-        }
-        None => MISSING.to_owned(),
-    };
     match target {
         Target::Process {
             pid, start_unix_ns, ..
         } => {
             let process = state.monitor.process(*pid);
             match field {
-                LiveField::Cpu => format_cpu(process.and_then(|process| process.cpu)),
+                LiveField::Cpu => format_cpu(decimal, process.and_then(|process| process.cpu)),
                 LiveField::CpuTime => process
                     .and_then(|process| process.cpu_time)
                     .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
-                LiveField::Memory => format_memory(process.and_then(|process| process.memory)),
+                LiveField::Memory => {
+                    format_memory(decimal, process.and_then(|process| process.memory))
+                }
                 LiveField::Threads => process
                     .and_then(|process| process.threads)
                     .or_else(|| sys::threads(*pid))
@@ -456,69 +442,108 @@ fn live_value(
                             .map(|now| format_duration(now.saturating_sub(start) / 1_000_000_000))
                     })
                     .unwrap_or_else(|| MISSING.to_owned()),
-                _ => MISSING.to_owned(),
+                LiveField::Processes
+                | LiveField::GroupCpu
+                | LiveField::GroupMemory
+                | LiveField::GroupCpuTime => summed_value(state, target, field, decimal),
             }
         }
         Target::Group { .. } | Target::Project { .. } => {
-            let everything = Filter::default();
-            let (figures, members, group) = match target {
-                Target::Project { id } => {
-                    let project = state.monitor.project(*id);
-                    (
-                        state
-                            .monitor
-                            .visible_project_figures(*id, &everything, state.hidden),
-                        project.map_or(0, |project| project.members.len()),
-                        project.and_then(|project| state.monitor.group(project.group)),
-                    )
-                }
-                Target::Group { id } => {
-                    let group = state.monitor.group(*id);
-                    (
-                        state
-                            .monitor
-                            .visible_group_figures(*id, &everything, state.hidden),
-                        group.map_or(0, |group| group.members.len()),
-                        group,
-                    )
-                }
-                Target::Process { .. } => unreachable!("matched above"),
-            };
-            match field {
-                LiveField::Processes => group.map_or_else(
-                    || MISSING.to_owned(),
-                    |group| {
-                        let visible = figures.map_or(0, |figures| figures.members);
-                        // The macOS group is hidden whole by Hide macOS
-                        // Processes; other groups lose Apple-signed members
-                        // to Hide Apple Apps.
-                        let option = if group.kind() == Kind::System {
-                            texts::HIDE_MACOS
-                        } else {
-                            texts::HIDE_APPLE
-                        };
-                        group_processes_text(members, visible, option)
-                    },
-                ),
-                LiveField::GroupCpu => {
-                    format_cpu(figures.and_then(|figures| figures.readable_cpu()))
-                }
-                LiveField::GroupMemory => {
-                    format_memory(figures.and_then(|figures| figures.readable_memory()))
-                }
-                LiveField::GroupCpuTime => figures
-                    .and_then(|figures| figures.readable_cpu_time())
-                    .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
-                _ => MISSING.to_owned(),
-            }
+            summed_value(state, target, field, decimal)
         }
     }
+}
+
+/// A figure of a row that sums others.
+fn summed_value(
+    state: &super::controller::State,
+    target: &Target,
+    field: LiveField,
+    decimal: char,
+) -> String {
+    let everything = Filter::default();
+    let (figures, members, group) = match target {
+        Target::Project { id } => {
+            let project = state.monitor.project(*id);
+            (
+                state
+                    .monitor
+                    .visible_project_figures(*id, &everything, state.hidden),
+                project.map_or(0, |project| project.members.len()),
+                project.and_then(|project| state.monitor.group(project.group)),
+            )
+        }
+        Target::Group { id } => {
+            let group = state.monitor.group(*id);
+            (
+                state
+                    .monitor
+                    .visible_group_figures(*id, &everything, state.hidden),
+                group.map_or(0, |group| group.members.len()),
+                group,
+            )
+        }
+        Target::Process { pid, .. } => {
+            let process = state.monitor.process(*pid);
+            (
+                state.monitor.visible_held_figures(*pid, state.hidden),
+                process.map_or(0, |process| 1 + process.held.len()),
+                process.and_then(|process| state.monitor.group(process.group)),
+            )
+        }
+    };
+    match field {
+        LiveField::Processes => group.map_or_else(
+            || MISSING.to_owned(),
+            |group| {
+                let visible = figures.map_or(0, |figures| figures.members);
+                // The macOS group is hidden whole by Hide macOS
+                // Processes; other groups lose Apple-signed members
+                // to Hide Apple Apps.
+                let option = if group.kind() == Kind::System {
+                    texts::HIDE_MACOS
+                } else {
+                    texts::HIDE_APPLE
+                };
+                group_processes_text(members, visible, option)
+            },
+        ),
+        LiveField::GroupCpu => {
+            format_cpu(decimal, figures.and_then(|figures| figures.readable_cpu()))
+        }
+        LiveField::GroupMemory => format_memory(
+            decimal,
+            figures.and_then(|figures| figures.readable_memory()),
+        ),
+        LiveField::GroupCpuTime => figures
+            .and_then(|figures| figures.readable_cpu_time())
+            .map_or_else(|| MISSING.to_owned(), |time| format_cpu_time(time, decimal)),
+        _ => MISSING.to_owned(),
+    }
+}
+
+fn format_cpu(decimal: char, cpu: Option<f32>) -> String {
+    let mut out = String::new();
+    match cpu {
+        Some(cpu) => Cpu::new(cpu).write(&mut out, decimal),
+        None => out.push_str(MISSING),
+    }
+    out
+}
+
+fn format_memory(decimal: char, bytes: Option<u64>) -> String {
+    let mut out = String::new();
+    match bytes {
+        Some(bytes) => Memory::new(bytes).write(&mut out, decimal),
+        None => out.push_str(MISSING),
+    }
+    out
 }
 
 fn build_content(controller: &Controller, row: Row) -> Option<Content> {
     let state = controller.state();
     match row {
-        Row::Process(pid) => {
+        Row::Process(pid) | Row::Holder(pid) => {
             let process = state.monitor.process(pid)?;
             let identity = process.identity;
             let group = state.monitor.group(process.group);
@@ -558,7 +583,8 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 .project
                 .and_then(|id| state.monitor.project(id))
                 .map_or_else(|| MISSING.to_owned(), |project| project.name.clone());
-            let sections = vec![
+            let holds = matches!(row, Row::Holder(_));
+            let mut sections = vec![
                 SectionData {
                     title: texts::IDENTITY,
                     fields: vec![
@@ -593,7 +619,11 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                     ],
                 },
                 SectionData {
-                    title: texts::USAGE,
+                    title: if holds {
+                        texts::USAGE_OF_PROCESS
+                    } else {
+                        texts::USAGE
+                    },
                     fields: vec![
                         live(texts::CPU_PERCENT, LiveField::Cpu),
                         live(texts::CPU_TIME, LiveField::CpuTime),
@@ -602,6 +632,14 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                     ],
                 },
             ];
+            if let Some(branch) = process.branch() {
+                // After the project.
+                let branch = field(texts::BRANCH, branch.to_owned());
+                sections[0].fields.insert(4, branch);
+            }
+            if holds {
+                sections.push(usage_section(texts::USAGE_WITH_STARTED));
+            }
             Some(Content {
                 title: process.display_name().to_owned(),
                 subtitle: texts::PROCESS.to_string(),
@@ -627,7 +665,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                             field(texts::FOLDER, folder.clone()),
                         ],
                     },
-                    usage_section(),
+                    usage_section(texts::USAGE),
                 ],
                 target: Target::Project { id },
                 finder_path: Some(folder),
@@ -678,7 +716,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                         ),
                     ],
                 },
-                usage_section(),
+                usage_section(texts::USAGE),
             ];
             let exit_message = match kind {
                 Kind::App => texts::APP_EXITED,
@@ -696,10 +734,10 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
     }
 }
 
-/// Summed usage of a group or project.
-fn usage_section() -> SectionData {
+/// Summed usage of a row that holds others.
+fn usage_section(title: Text) -> SectionData {
     SectionData {
-        title: texts::USAGE,
+        title,
         fields: vec![
             live(texts::PROCESSES, LiveField::Processes),
             live(texts::CPU_PERCENT, LiveField::GroupCpu),
@@ -1260,6 +1298,7 @@ mod tests {
             texts::PID,
             texts::APP,
             texts::PROJECT,
+            texts::BRANCH,
             texts::PARENT_PROCESS,
             texts::RESPONSIBLE_PROCESS,
             texts::USER,

@@ -7,6 +7,7 @@ mod ignored;
 mod info;
 mod lang;
 mod menu;
+mod outline;
 mod prefs;
 mod quit;
 mod rows;

@@ -46,7 +46,7 @@ pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
             .map(|group| group.name.clone()),
         // A project's name is private: it is never sent.
         Row::Project(_) => None,
-        Row::Process(pid) => state
+        Row::Process(pid) | Row::Holder(pid) => state
             .monitor
             .process(pid)
             .map(|process| process.web_search_name().to_owned()),

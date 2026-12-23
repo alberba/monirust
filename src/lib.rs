@@ -9,7 +9,6 @@ pub mod background;
 pub mod bundle;
 pub mod candidates;
 pub mod diff;
-pub mod expansion;
 pub mod format;
 pub mod group;
 pub mod history;

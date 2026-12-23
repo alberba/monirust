@@ -204,7 +204,10 @@ texts! {
     IDENTITY = "Identity and Origin", "Identidad y origen";
     PROVENANCE = "Signature and Provenance", "Firma y procedencia";
     USAGE = "Usage", "Uso";
+    USAGE_OF_PROCESS = "Usage of This Process", "Uso de este proceso";
+    USAGE_WITH_STARTED = "Total with the Processes It Started", "Total con los procesos que ha iniciado";
     APP = "App", "App";
+    BRANCH = "Branch", "Rama";
     PARENT_PROCESS = "Parent Process", "Proceso principal";
     RESPONSIBLE_PROCESS = "Responsible Process", "Proceso responsable";
     USER = "User", "Usuario";
@@ -346,6 +349,12 @@ plurals! {
     hidden_too(count, option) {
         one: "{count} of them is hidden by {option}.", "{count} de ellos está oculto por “{option}”.";
         other: "{count} of them are hidden by {option}.", "{count} de ellos están ocultos por “{option}”.";
+    }
+    only_this_process(count) {
+        one: "Only this process is quit, not the {count} process it started.",
+            "Solo se sale de este proceso, no del que ha iniciado.";
+        other: "Only this process is quit, not the {count} processes it started.",
+            "Solo se sale de este proceso, no de los {count} que ha iniciado.";
     }
     not_allowed(count) {
         one: "{count} process could not be quit because it belongs to another user or to the system. Quitting it needs administrator rights, which monirust does not ask for.",

@@ -116,6 +116,25 @@ pub fn is_interpreter(executable: &str) -> bool {
     )
 }
 
+/// Whether `executable` is a command shell, which starts whatever the user
+/// types in it.
+pub fn is_shell(executable: &str) -> bool {
+    matches!(
+        without_version(executable),
+        "sh" | "bash"
+            | "zsh"
+            | "dash"
+            | "ksh"
+            | "csh"
+            | "tcsh"
+            | "fish"
+            | "nu"
+            | "pwsh"
+            | "elvish"
+            | "xonsh"
+    )
+}
+
 /// Whether `argv[0]` still names an interpreter, as `-bash` or a path to
 /// `python3` do. A program that writes a title over it can leave only pieces
 /// of its arguments behind.
@@ -547,6 +566,22 @@ mod tests {
         }
         for executable in ["bun", "deno", "nodemon", "3.12", "ssh", "fish", ""] {
             assert!(!is_interpreter(executable), "{executable}");
+        }
+    }
+
+    #[test]
+    fn a_shell_is_not_always_an_interpreter() {
+        for shell in ["zsh", "fish", "nu", "pwsh", "elvish", "xonsh"] {
+            assert!(is_shell(shell), "{shell}");
+        }
+        for other in ["node", "python3.12", "numbat", "vim"] {
+            assert!(!is_shell(other), "{other}");
+        }
+        // Their arguments are never read as a script's name.
+        for shell in ["nu", "pwsh", "elvish", "xonsh"] {
+            let args = ["/w/deploy.nu".to_owned(), "hunter2".to_owned()];
+            assert!(!is_interpreter(shell), "{shell}");
+            assert_eq!(display_name(shell, shell, &args), None, "{shell}");
         }
     }
 }

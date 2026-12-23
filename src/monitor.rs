@@ -17,7 +17,7 @@ use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
 use crate::naming;
 use crate::nstat::{NetworkStatistics, ProcessTraffic};
-use crate::project::{self, Finder, Found, Repository};
+use crate::project::{self, Finder, Found, Repository, Worktree};
 use crate::signature::{Signature, SignatureCache};
 use crate::sys::{
     self, Battery, CpuTicks, DiskStats, Identity, MemoryPressure, MemoryStats, NetworkTotals,
@@ -33,6 +33,12 @@ pub type ProjectId = u64;
 /// Samples between reads of a process's working folder (~10 s at the
 /// two-second refresh interval), spread so each sample reads a few.
 const FOLDER_RECHECK_SAMPLES: u64 = 5;
+
+/// A repository and one of its worktrees.
+type Work = (Rc<Repository>, Rc<Worktree>);
+
+/// Longest line of ancestors followed.
+const MAX_ANCESTORS: usize = 64;
 
 /// Cumulative per-process traffic from the network manager, keyed by PID and
 /// process identity.
@@ -57,6 +63,10 @@ pub struct TrackedProcess {
     pub group: GroupId,
     /// Project the process works in, inside an app's group.
     pub project: Option<ProjectId>,
+    /// Process of the same project whose row this one is folded in.
+    pub holder: Option<pid_t>,
+    /// Processes folded in this one's row.
+    pub held: Vec<pid_t>,
     pub identity: Identity,
     /// CPU usage over the last interval, where 100 is one full core. `None`
     /// when the kernel denies access or the view does not show it.
@@ -133,8 +143,12 @@ pub struct TrackedProcess {
     /// Identity of the parent when `ppid` was last verified; `None` when its
     /// parent is launchd or was not tracked.
     parent_identity: Option<Identity>,
-    /// Repository containing its own working folder.
-    repository: Option<Rc<Repository>>,
+    /// Repository containing its own working folder, and which of its
+    /// worktrees.
+    repository: Option<Work>,
+    /// What is checked out where it works, by its own folder or an ancestor's.
+    /// Only known when its project spans several worktrees.
+    branch: Option<Rc<str>>,
     /// Whether the working folder was ever asked for.
     folder_read: bool,
     /// Whether the environment and arguments were read for this process.
@@ -162,10 +176,23 @@ impl TrackedProcess {
         self.running.as_deref().unwrap_or(&self.name)
     }
 
+    /// The branch checked out where it works, or the short commit, when others
+    /// of its project work in another worktree. Private, like a script's name.
+    pub fn branch(&self) -> Option<&str> {
+        self.branch.as_deref()
+    }
+
     /// The name to send when searching the web: always the executable's, as a
     /// script's can be private.
     pub fn web_search_name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether it is a shell with no script of its own: it holds nothing, or
+    /// the shell of a terminal tab would hide the tool started from it.
+    fn is_bare_shell(&self) -> bool {
+        // By the name shown: xonsh is itself a script that Python runs.
+        naming::is_shell(self.display_name())
     }
 
     /// Tooltip and sheet reason when this process is abandoned.
@@ -314,6 +341,9 @@ pub struct TrackedProject {
     pub name: String,
     pub repository: Rc<Repository>,
     pub members: Vec<pid_t>,
+    /// The worktrees its processes work in, and who does in each. Told apart
+    /// by their branch when there are several.
+    worktrees: Vec<(Rc<Worktree>, Vec<pid_t>)>,
 }
 
 /// A row directly under a group.
@@ -573,6 +603,7 @@ impl Filter {
     fn matches_process(&self, process: &TrackedProcess) -> bool {
         self.pid == Some(process.pid)
             || self.matches(&process.name)
+            || process.branch().is_some_and(|branch| self.matches(branch))
             || process
                 .running
                 .as_deref()
@@ -1328,7 +1359,10 @@ impl Monitor {
                     path: process.path,
                     group: id,
                     project: None,
+                    holder: None,
+                    held: Vec::new(),
                     repository: None,
+                    branch: None,
                     folder_read: false,
                     identity,
                     cpu: process.cpu,
@@ -1497,7 +1531,7 @@ impl Monitor {
             let repository = match sys::working_folder(process.pid)
                 .map(|folder| self.finder.find(&folder, generation))
             {
-                Some(Found::Repository(repository)) => Some(repository),
+                Some(Found::Repository(repository, worktree)) => Some((repository, worktree)),
                 Some(Found::Nothing) => None,
                 // Its work did not move: keep the last answer.
                 Some(Found::Gone) | None => continue,
@@ -1513,20 +1547,42 @@ impl Monitor {
         if std::mem::take(&mut self.projects_stale) {
             self.assign_projects();
         }
+        self.update_branches();
+    }
+
+    /// Reads the branch of each worktree, only of the projects that show it.
+    /// The finder reuses its answers, so most samples read nothing.
+    fn update_branches(&mut self) {
+        for project in self.projects.values() {
+            let several = project.worktrees.len() > 1;
+            for (worktree, pids) in &project.worktrees {
+                let branch = several
+                    .then(|| self.finder.branch(worktree, self.generation))
+                    .flatten();
+                for pid in pids {
+                    if let Some(process) = self.processes.get_mut(pid)
+                        && process.branch != branch
+                    {
+                        process.branch.clone_from(&branch);
+                    }
+                }
+            }
+        }
     }
 
     fn assign_projects(&mut self) {
         for project in self.projects.values_mut() {
             project.members.clear();
+            project.worktrees.clear();
         }
         let before = self.next_project;
-        let found: Vec<(pid_t, GroupId, Option<Rc<Repository>>)> = self
+        let found: Vec<(pid_t, GroupId, Option<Work>)> = self
             .processes
             .values()
             .map(|process| (process.pid, process.group, self.repository_of(process)))
             .collect();
         for (pid, group, repository) in found {
-            let id = repository.map(|repository| {
+            let id = repository.map(|(repository, worktree)| {
                 let id = *self
                     .project_ids
                     .entry((group, repository.key.clone()))
@@ -1540,12 +1596,21 @@ impl Monitor {
                     name: repository.name.clone(),
                     repository,
                     members: Vec::new(),
+                    worktrees: Vec::new(),
                 });
                 project.members.push(pid);
+                let worktrees = &mut project.worktrees;
+                match worktrees.iter_mut().find(|(known, _)| *known == worktree) {
+                    Some((_, pids)) => pids.push(pid),
+                    None => worktrees.push((worktree, vec![pid])),
+                }
                 id
             });
             if let Some(process) = self.processes.get_mut(&pid) {
                 process.project = id;
+                if id.is_none() {
+                    process.branch = None;
+                }
             }
         }
         let count = self.projects.len();
@@ -1556,20 +1621,77 @@ impl Monitor {
         if self.next_project != before || projects.len() != count {
             self.name_projects();
         }
+        self.assign_holders();
+    }
+
+    /// Folds each process of a project in the outermost one it comes from.
+    fn assign_holders(&mut self) {
+        let mut folded: Vec<(pid_t, pid_t)> = self
+            .projects
+            .values()
+            .flat_map(|project| &project.members)
+            .filter_map(|&pid| Some((pid, self.holder_of(&self.processes[&pid])?)))
+            .collect();
+        folded.sort_unstable();
+        for process in self.processes.values_mut() {
+            process.holder = None;
+            process.held.clear();
+        }
+        for (pid, holder) in folded {
+            if let Some(process) = self.processes.get_mut(&pid) {
+                process.holder = Some(holder);
+            }
+            if let Some(process) = self.processes.get_mut(&holder) {
+                process.held.push(pid);
+            }
+        }
+    }
+
+    /// The outermost ancestor of `process`, bare shells aside, reached
+    /// without leaving its project. That one has no holder itself, so folding
+    /// is one level deep.
+    fn holder_of(&self, process: &TrackedProcess) -> Option<pid_t> {
+        let mut holder = None;
+        let mut current = process;
+        for _ in 0..MAX_ANCESTORS {
+            // A project is of one app, so this compares the app too.
+            let Some(parent) = self
+                .parent(current)
+                .filter(|parent| parent.project == process.project)
+            else {
+                return holder;
+            };
+            if !parent.is_bare_shell() {
+                holder = Some(parent.pid);
+            }
+            current = parent;
+        }
+        // Not a real ancestry: parents read at different times formed a cycle.
+        None
+    }
+
+    /// The process that started `process`, if it is still the one running
+    /// under that pid.
+    fn parent(&self, process: &TrackedProcess) -> Option<&TrackedProcess> {
+        self.processes.get(&process.ppid).filter(|parent| {
+            process.parent_identity == Some(parent.identity)
+                // Set at birth and always rising: a parent is older.
+                && parent.identity.unique_id < process.identity.unique_id
+        })
     }
 
     /// The repository `process` works in: its own folder's or, failing that,
     /// its nearest ancestor's in the same app. The app's own main process has
     /// none, wherever it was started from, so quitting a project never quits
     /// the app.
-    fn repository_of(&self, process: &TrackedProcess) -> Option<Rc<Repository>> {
+    fn repository_of(&self, process: &TrackedProcess) -> Option<Work> {
         let group = self.groups.get(&process.group)?;
         if group.kind() != Kind::App {
             return None;
         }
         let mut current = process;
         // Parents read at different times could form a cycle.
-        for _ in 0..64 {
+        for _ in 0..MAX_ANCESTORS {
             if current.group == process.group {
                 if self.is_app_itself(current, group) {
                     return None;
@@ -2013,6 +2135,19 @@ impl Monitor {
                 .is_some_and(|project| filter.matches(&project.name))
     }
 
+    /// The branch to show next to the name of process `pid`. One folded in the
+    /// row of another says it only if they differ.
+    pub fn shown_branch(&self, pid: pid_t, hidden: Hidden) -> Option<&str> {
+        let process = self.processes.get(&pid)?;
+        let branch = process.branch()?;
+        let holder = self
+            .shown_holder(process, hidden)
+            .and_then(|holder| self.processes.get(&holder));
+        holder
+            .is_none_or(|holder| holder.branch() != Some(branch))
+            .then_some(branch)
+    }
+
     /// Every tracked process, in no particular order.
     pub fn processes(&self) -> impl Iterator<Item = &TrackedProcess> {
         self.processes.values()
@@ -2244,8 +2379,9 @@ impl Monitor {
         (figures(filter).members > 0).then(|| figures(&Filter::default()))
     }
 
-    /// Fills `out` with the processes of project `id` shown under `filter`
-    /// and the visibility options.
+    /// Fills `out` with the rows directly under project `id`: the processes
+    /// shown under `filter` and the visibility options that are folded in no
+    /// other, and those that hold one shown.
     pub fn visible_project_members(
         &self,
         id: ProjectId,
@@ -2255,32 +2391,161 @@ impl Monitor {
         out: &mut Vec<pid_t>,
     ) {
         out.clear();
-        if let Some(project) = self.projects.get(&id) {
-            self.visible_members_with_hidden(project.group, sort, filter, hidden, out);
-            out.retain(|pid| self.processes[pid].project == Some(id));
-        }
+        let Some(project) = self.projects.get(&id) else {
+            return;
+        };
+        let mut pids: Vec<pid_t> = project
+            .members
+            .iter()
+            .filter_map(|pid| self.processes.get(pid))
+            .filter(|process| self.process_shown(process, filter, hidden))
+            .map(|process| self.shown_holder(process, hidden).unwrap_or(process.pid))
+            .collect();
+        pids.sort_unstable();
+        pids.dedup();
+        let mut rows: Vec<(&TrackedProcess, GroupFigures)> = pids
+            .iter()
+            .map(|pid| {
+                let process = &self.processes[pid];
+                (process, self.row_figures(process, hidden))
+            })
+            .collect();
+        rows.sort_by(|(a, a_figures), (b, b_figures)| {
+            let order = compare_figures(
+                a.display_name(),
+                a_figures,
+                b.display_name(),
+                b_figures,
+                sort,
+            );
+            // The rest of `compare_processes`, whose figures are of one
+            // process.
+            let order = match sort.column {
+                Column::Processes => order.then(a.pid.cmp(&b.pid)),
+                Column::Pid => a.pid.cmp(&b.pid),
+                Column::Name => compare_shown_names(a, b),
+                _ => order,
+            };
+            directed(order, sort)
+                .then_with(|| compare_shown_names(a, b))
+                .then(a.pid.cmp(&b.pid))
+        });
+        out.extend(rows.iter().map(|(process, _)| process.pid));
     }
 
-    /// The project that process `pid` has moved into since it was shown in
-    /// `from`, if the table shows the process at all.
-    pub fn moved_into(
+    /// Fills `out` with the processes folded in the row of `pid` that are
+    /// shown under `filter` and the visibility options.
+    pub fn visible_held(
         &self,
         pid: pid_t,
-        from: Option<ProjectId>,
+        sort: Sort,
         filter: &Filter,
         hidden: Hidden,
-    ) -> Option<ProjectId> {
-        let id = self.processes.get(&pid)?.project?;
-        if from == Some(id) {
-            return None;
+        out: &mut Vec<pid_t>,
+    ) {
+        out.clear();
+        let Some(holder) = self.processes.get(&pid) else {
+            return;
+        };
+        if holder.held.is_empty() || self.process_hidden(holder, hidden) {
+            return;
         }
-        let mut shown = Vec::new();
-        self.visible_project_members(id, Sort::default(), filter, hidden, &mut shown);
-        shown.contains(&pid).then_some(id)
+        out.extend(holder.held.iter().copied().filter(|pid| {
+            self.processes
+                .get(pid)
+                .is_some_and(|process| self.process_shown(process, filter, hidden))
+        }));
+        out.sort_by(|a, b| compare_processes(&self.processes[a], &self.processes[b], sort));
     }
 
-    /// Fills `out` with the rows directly under group `id`: its projects and
-    /// the processes without one, sorted together.
+    /// Whether the row of `pid` holds others the visibility options leave in.
+    /// A search does not count: it hides what a row holds, not that it does.
+    pub fn holds_others(&self, pid: pid_t, hidden: Hidden) -> bool {
+        self.processes.get(&pid).is_some_and(|holder| {
+            !holder.held.is_empty()
+                && !self.process_hidden(holder, hidden)
+                && holder.held.iter().any(|pid| {
+                    self.processes
+                        .get(pid)
+                        .is_some_and(|process| !self.process_hidden(process, hidden))
+                })
+        })
+    }
+
+    /// Figures of process `pid` and those folded in its row that the options
+    /// leave visible. Like a group's, they ignore the search.
+    pub fn visible_held_figures(&self, pid: pid_t, hidden: Hidden) -> Option<GroupFigures> {
+        let process = self.processes.get(&pid)?;
+        Some(self.row_figures(process, hidden))
+    }
+
+    fn row_figures(&self, process: &TrackedProcess, hidden: Hidden) -> GroupFigures {
+        let mut figures = GroupFigures::empty();
+        if self.process_hidden(process, hidden) {
+            return figures;
+        }
+        figures.add(process, self.reads_network_last);
+        for held in process
+            .held
+            .iter()
+            .filter_map(|pid| self.processes.get(pid))
+        {
+            if !self.process_hidden(held, hidden) {
+                figures.add(held, self.reads_network_last);
+            }
+        }
+        figures
+    }
+
+    /// The process whose row `process` is folded in, unless the options hide
+    /// that row: it then has one of its own.
+    fn shown_holder(&self, process: &TrackedProcess, hidden: Hidden) -> Option<pid_t> {
+        process.holder.filter(|holder| {
+            self.processes
+                .get(holder)
+                .is_some_and(|holder| !self.process_hidden(holder, hidden))
+        })
+    }
+
+    /// Whether the table shows `process`, in a row of its own or folded.
+    fn process_shown(&self, process: &TrackedProcess, filter: &Filter, hidden: Hidden) -> bool {
+        !self.process_hidden(process, hidden)
+            && (self.process_name_matches(process.pid, filter)
+                || self
+                    .shown_holder(process, hidden)
+                    .is_some_and(|holder| self.process_name_matches(holder, filter)))
+    }
+
+    /// Whether `filter` finds process `pid` by itself or by its project or
+    /// app, as opposed to only by some of the processes folded in it.
+    pub fn process_name_matches(&self, pid: pid_t, filter: &Filter) -> bool {
+        self.processes.get(&pid).is_some_and(|process| {
+            self.member_matches(process, filter) || self.group_name_matches(process.group, filter)
+        })
+    }
+
+    /// Where the table shows process `pid` inside a project: the project and
+    /// the process whose row it is folded in.
+    pub fn place(
+        &self,
+        pid: pid_t,
+        filter: &Filter,
+        hidden: Hidden,
+    ) -> Option<(ProjectId, Option<pid_t>)> {
+        let process = self.processes.get(&pid)?;
+        let project = process.project?;
+        let shown = self.process_shown(process, filter, hidden)
+            || process
+                .held
+                .iter()
+                .filter_map(|pid| self.processes.get(pid))
+                .any(|held| self.process_shown(held, filter, hidden));
+        (shown && !self.process_hidden(process, hidden))
+            .then(|| (project, self.shown_holder(process, hidden)))
+    }
+
+    /// Fills `out` with the rows directly under group `id`: its projects, then
+    /// the processes without one, each block in `sort` order.
     pub fn visible_children(
         &self,
         id: GroupId,
@@ -2298,35 +2563,28 @@ impl Monitor {
             .collect();
         projects.sort_unstable();
         projects.dedup();
-        if projects.is_empty() {
-            out.extend(members.into_iter().map(Member::Process));
-            return;
-        }
-        let mut rows: Vec<(Member, &str, GroupFigures)> = Vec::new();
-        for id in projects {
-            if let Some(figures) = self.visible_project_figures(id, filter, hidden) {
-                rows.push((Member::Project(id), &self.projects[&id].name, figures));
-            }
-        }
-        for pid in members {
-            let process = &self.processes[&pid];
-            if process.project.is_none() {
-                let mut figures = GroupFigures::empty();
-                figures.add(process, self.reads_network_last);
-                rows.push((Member::Process(pid), process.display_name(), figures));
-            }
-        }
-        rows.sort_by(|(_, a_name, a), (_, b_name, b)| {
-            let mut order = compare_figures(a_name, a, b_name, b, sort);
-            if sort.column == Column::Processes {
-                // Processes sort by pid in this column.
-                order = order.then(a.lowest_pid.cmp(&b.lowest_pid));
-            }
-            directed(order, sort)
-                .then_with(|| compare_names(a_name, b_name))
-                .then(a.lowest_pid.cmp(&b.lowest_pid))
+        let mut rows: Vec<(&TrackedProject, GroupFigures)> = projects
+            .iter()
+            .filter_map(|&id| {
+                let figures = self.visible_project_figures(id, filter, hidden)?;
+                Some((&self.projects[&id], figures))
+            })
+            .collect();
+        rows.sort_by(|(a, a_figures), (b, b_figures)| {
+            directed(
+                compare_figures(&a.name, a_figures, &b.name, b_figures, sort),
+                sort,
+            )
+            .then_with(|| compare_names(&a.name, &b.name))
+            .then(a.id.cmp(&b.id))
         });
-        out.extend(rows.into_iter().map(|(member, ..)| member));
+        out.extend(rows.iter().map(|(project, _)| Member::Project(project.id)));
+        out.extend(
+            members
+                .into_iter()
+                .filter(|pid| self.processes[pid].project.is_none())
+                .map(Member::Process),
+        );
     }
 }
 
@@ -2563,6 +2821,11 @@ fn compare_names(a: &str, b: &str) -> Ordering {
         .cmp(b.chars().flat_map(char::to_lowercase))
 }
 
+/// Order of two processes by name and, for equal ones, by branch.
+fn compare_shown_names(a: &TrackedProcess, b: &TrackedProcess) -> Ordering {
+    compare_names(a.display_name(), b.display_name()).then_with(|| a.branch().cmp(&b.branch()))
+}
+
 /// Unreadable figures sort below every readable one.
 fn compare_cpu(a: Option<f32>, b: Option<f32>) -> Ordering {
     a.unwrap_or(-1.0).total_cmp(&b.unwrap_or(-1.0))
@@ -2661,7 +2924,7 @@ fn compare_figures(
 
 fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Ordering {
     let order = match sort.column {
-        Column::Name => compare_names(a.display_name(), b.display_name()),
+        Column::Name => compare_shown_names(a, b),
         Column::Cpu => compare_cpu(a.cpu, b.cpu),
         Column::CpuTime => a.cpu_time.cmp(&b.cpu_time),
         Column::Threads => a.threads.cmp(&b.threads),
@@ -2680,7 +2943,7 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
-        .then_with(|| compare_names(a.display_name(), b.display_name()))
+        .then_with(|| compare_shown_names(a, b))
         .then(a.pid.cmp(&b.pid))
 }
 
@@ -4045,7 +4308,10 @@ mod tests {
                 path: Some(path.to_owned()),
                 group,
                 project: None,
+                holder: None,
+                held: Vec::new(),
                 repository: None,
+                branch: None,
                 folder_read: false,
                 identity: Identity {
                     unique_id: pid as u64,
@@ -4592,11 +4858,14 @@ mod tests {
     }
 
     fn work_in(monitor: &mut Monitor, pid: pid_t, folder: &str) {
-        monitor.processes.get_mut(&pid).unwrap().repository = Some(Rc::new(Repository {
+        let repository = Repository {
             key: format!("{folder}/.git"),
             folder: folder.to_owned(),
             name: folder.rsplit('/').next().unwrap().to_owned(),
-        }));
+        };
+        let worktree = Worktree::new(folder, Some(repository.key.clone()));
+        let work = (Rc::new(repository), Rc::new(worktree));
+        monitor.processes.get_mut(&pid).unwrap().repository = Some(work);
     }
 
     fn project_of(monitor: &Monitor, pid: pid_t) -> Option<&str> {
@@ -4681,7 +4950,7 @@ mod tests {
     }
 
     #[test]
-    fn project_rows_add_up_and_sort_among_processes() {
+    fn project_rows_add_up_and_come_first() {
         let mut monitor = project_monitor();
         let shop = monitor.process(6).unwrap().project.unwrap();
         let none = Hidden::default();
@@ -4703,30 +4972,86 @@ mod tests {
         assert_eq!((group.members, group.cpu), (4, 15.0));
         assert_eq!(group.memory, project.memory + 100 + 200);
 
-        let by_name = Sort {
-            column: Column::Name,
-            ascending: true,
-        };
-        assert_eq!(
-            children(&monitor, by_name, "", none),
-            [
-                Member::Project(shop),
-                Member::Process(4),
-                Member::Process(5)
-            ]
-        );
-        // Undisclosed figures sort last and show nothing, as for a group.
+        // Undisclosed figures show nothing, as for a group.
         for pid in [6, 7] {
             monitor.processes.get_mut(&pid).unwrap().cpu = None;
         }
-        assert_eq!(
-            children(&monitor, HIGHEST_CPU, "", none).last(),
-            Some(&Member::Project(shop))
-        );
         let project = monitor
             .visible_project_figures(shop, &everything, none)
             .unwrap();
         assert_eq!(project.readable_cpu(), None);
+    }
+
+    const EVERY_COLUMN: [Column; 18] = [
+        Column::Name,
+        Column::Cpu,
+        Column::CpuTime,
+        Column::Threads,
+        Column::Memory,
+        Column::CompressedMemory,
+        Column::BytesWritten,
+        Column::BytesRead,
+        Column::WriteRate,
+        Column::ReadRate,
+        Column::SentBytes,
+        Column::ReceivedBytes,
+        Column::SentRate,
+        Column::ReceivedRate,
+        Column::Power,
+        Column::PreventingSleep,
+        Column::Processes,
+        Column::Pid,
+    ];
+
+    #[test]
+    fn projects_come_first_in_every_order() {
+        // `shop` holds cargo (8 % CPU) and `blog` tool (4 %).
+        let mut monitor = project_monitor();
+        work_in(&mut monitor, 6, "/w/blog");
+        work_in(&mut monitor, 7, "/w/shop");
+        monitor.assign_projects();
+        let shop = Member::Project(monitor.process(7).unwrap().project.unwrap());
+        let blog = Member::Project(monitor.process(6).unwrap().project.unwrap());
+        for column in EVERY_COLUMN {
+            for ascending in [true, false] {
+                let sort = Sort { column, ascending };
+                let rows = children(&monitor, sort, "", Hidden::default());
+                assert_eq!(rows.len(), 4, "{sort:?}");
+                let projects = rows
+                    .iter()
+                    .take_while(|row| matches!(row, Member::Project(_)))
+                    .count();
+                assert_eq!(projects, 2, "{sort:?}");
+            }
+        }
+        // Reversing the sort reverses each block.
+        let (terminal, zsh) = (Member::Process(4), Member::Process(5));
+        for (column, highest, lowest) in [
+            (
+                Column::Cpu,
+                [shop, blog, zsh, terminal],
+                [blog, shop, terminal, zsh],
+            ),
+            (
+                Column::Name,
+                [shop, blog, zsh, terminal],
+                [blog, shop, terminal, zsh],
+            ),
+            (
+                Column::Pid,
+                [shop, blog, zsh, terminal],
+                [blog, shop, terminal, zsh],
+            ),
+        ] {
+            for (ascending, wanted) in [(false, highest), (true, lowest)] {
+                let sort = Sort { column, ascending };
+                assert_eq!(
+                    children(&monitor, sort, "", Hidden::default()),
+                    wanted,
+                    "{sort:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -4790,18 +5115,266 @@ mod tests {
     }
 
     #[test]
-    fn a_process_is_followed_into_its_new_project() {
-        let monitor = project_monitor();
+    fn a_process_can_be_found_where_the_table_shows_it() {
+        let mut monitor = folding_monitor();
         let shop = monitor.process(6).unwrap().project.unwrap();
-        let everything = Filter::default();
         let none = Hidden::default();
-        let moved = |from, filter: &Filter| monitor.moved_into(6, from, filter, none);
-        assert_eq!(moved(None, &everything), Some(shop));
-        assert_eq!(moved(Some(shop + 1), &everything), Some(shop));
-        // It did not move, or a search hides it and not the project.
-        assert_eq!(moved(Some(shop), &everything), None);
-        assert_eq!(moved(None, &Filter::new("cargo")), None);
-        assert_eq!(monitor.moved_into(5, None, &everything, none), None);
+        let place = |monitor: &Monitor, pid, text| monitor.place(pid, &Filter::new(text), none);
+        assert_eq!(place(&monitor, 6, ""), Some((shop, None)));
+        assert_eq!(place(&monitor, 12, ""), Some((shop, Some(6))));
+        assert_eq!(place(&monitor, 4, ""), None, "outside projects");
+        // Hidden by a search, or shown for what it holds.
+        assert_eq!(place(&monitor, 13, "cargo"), None);
+        assert_eq!(place(&monitor, 6, "cargo"), Some((shop, None)));
+        monitor.processes.get_mut(&7).unwrap().parent_identity = None;
+        monitor.assign_projects();
+        assert_eq!(place(&monitor, 7, ""), Some((shop, None)));
+    }
+
+    /// Makes `parent` the verified parent of `pid`.
+    fn start_from(monitor: &mut Monitor, pid: pid_t, parent: pid_t) {
+        let identity = monitor.processes[&parent].identity;
+        let process = monitor.processes.get_mut(&pid).unwrap();
+        process.ppid = parent;
+        process.parent_identity = Some(identity);
+    }
+
+    /// Terminal (4) started zsh (5), which started tool (6), all but the first
+    /// in `shop`. The tool started cargo (7) and a shell (12), and that one git
+    /// (13).
+    fn folding_monitor() -> Monitor {
+        let mut monitor = fake_monitor();
+        for (pid, path, cpu) in [
+            (12, "/bin/bash", Some(0.5)),
+            (13, "/opt/homebrew/bin/git", None),
+        ] {
+            add_process(&mut monitor, pid, 2, path, cpu, cpu.map(|_| 10));
+            monitor.groups.get_mut(&2).unwrap().members.push(pid);
+        }
+        for (pid, parent) in [(5, 4), (6, 5), (7, 6), (12, 6), (13, 12)] {
+            start_from(&mut monitor, pid, parent);
+        }
+        for pid in [5, 6, 7, 12, 13] {
+            work_in(&mut monitor, pid, "/w/shop");
+        }
+        monitor.assign_projects();
+        monitor
+    }
+
+    /// The rows of the project of process 6, each with those folded in it,
+    /// the busiest first.
+    fn rows_of(monitor: &Monitor, filter: &str, hidden: Hidden) -> Vec<(pid_t, Vec<pid_t>)> {
+        let filter = Filter::new(filter);
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        let mut rows = Vec::new();
+        monitor.visible_project_members(shop, HIGHEST_CPU, &filter, hidden, &mut rows);
+        rows.into_iter()
+            .map(|pid| {
+                let mut held = Vec::new();
+                monitor.visible_held(pid, HIGHEST_CPU, &filter, hidden, &mut held);
+                (pid, held)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_tool_holds_all_it_started_and_a_shell_nothing() {
+        let mut monitor = folding_monitor();
+        let none = Hidden::default();
+        // The shell above the tool stands beside it; the one below is held,
+        // with what it started.
+        let folded = vec![(6, vec![7, 12, 13]), (5, vec![])];
+        assert_eq!(rows_of(&monitor, "", none), folded);
+        assert!(monitor.holds_others(6, none) && !monitor.holds_others(5, none));
+        // So does any other shell, also one that is itself a script.
+        for (name, running) in [("nu", None), ("python3.12", Some("xonsh"))] {
+            let shell = monitor.processes.get_mut(&5).unwrap();
+            (shell.name, shell.running) = (name.to_owned(), running.map(str::to_owned));
+            monitor.assign_projects();
+            assert_eq!(rows_of(&monitor, "", none), folded, "{name}");
+        }
+        // A shell that runs a script is a tool like any other.
+        monitor.processes.get_mut(&5).unwrap().running = Some("dev.sh".to_owned());
+        monitor.assign_projects();
+        assert_eq!(rows_of(&monitor, "", none), [(5, vec![7, 6, 12, 13])]);
+    }
+
+    #[test]
+    fn a_row_adds_up_what_it_holds() {
+        let mut monitor = folding_monitor();
+        let none = Hidden::default();
+        let everything = Filter::default();
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        let row = monitor.visible_held_figures(6, none).unwrap();
+        // git's figures are not disclosed.
+        assert_eq!((row.members, row.unreadable), (4, 1));
+        assert_eq!((row.cpu, row.memory), (12.5, 1210));
+        let project = monitor.visible_project_figures(shop, &everything, none);
+        let project = project.unwrap();
+        assert_eq!((project.members, project.cpu), (5, 14.5));
+        for pid in [6, 7, 12] {
+            monitor.processes.get_mut(&pid).unwrap().cpu = None;
+        }
+        let row = monitor.visible_held_figures(6, none).unwrap();
+        assert_eq!(row.readable_cpu(), None);
+        assert_eq!(row.readable_memory(), Some(1210));
+    }
+
+    #[test]
+    fn rows_that_hold_others_sort_by_their_total() {
+        let mut monitor = folding_monitor();
+        // Alone the shell is busier than the tool, but not than its total.
+        monitor.processes.get_mut(&5).unwrap().cpu = Some(5.0);
+        let shop = monitor.process(6).unwrap().project.unwrap();
+        for (column, wanted) in [
+            (Column::Cpu, [6, 5]),
+            (Column::Processes, [6, 5]),
+            (Column::Pid, [6, 5]),
+            (Column::Name, [5, 6]),
+        ] {
+            for ascending in [false, true] {
+                let mut rows = Vec::new();
+                let sort = Sort { column, ascending };
+                let everything = Filter::default();
+                let none = Hidden::default();
+                monitor.visible_project_members(shop, sort, &everything, none, &mut rows);
+                if ascending {
+                    rows.reverse();
+                }
+                assert_eq!(rows, wanted, "{sort:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn what_an_exited_parent_held_gets_its_own_rows() {
+        let mut monitor = folding_monitor();
+        for process in monitor.processes.values_mut() {
+            process.seen = u64::from(process.pid != 6);
+        }
+        monitor.generation = 1;
+        monitor.drop_exited();
+        // As the kernel reports it, launchd takes them.
+        for pid in [7, 12] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            (process.ppid, process.parent_identity) = (1, None);
+        }
+        monitor.assign_projects();
+        assert!(
+            [7, 12, 13]
+                .iter()
+                .all(|pid| monitor.processes[pid].holder.is_none())
+        );
+        assert_eq!(monitor.process(7).unwrap().held, []);
+    }
+
+    #[test]
+    fn a_reused_pid_holds_nothing_of_the_process_before() {
+        let none = Hidden::default();
+        let mut monitor = folding_monitor();
+        // Another program under the pid of the tool.
+        monitor.processes.get_mut(&6).unwrap().identity.unique_id = 99;
+        monitor.assign_projects();
+        assert_eq!(
+            rows_of(&monitor, "", none),
+            [
+                (7, vec![]),
+                (6, vec![]),
+                (5, vec![]),
+                (12, vec![]),
+                (13, vec![])
+            ]
+        );
+        // Read too late, the newcomer passes for the parent; but it is younger.
+        let identity = monitor.processes[&6].identity;
+        monitor.processes.get_mut(&7).unwrap().parent_identity = Some(identity);
+        monitor.assign_projects();
+        assert_eq!(monitor.process(7).unwrap().holder, None);
+    }
+
+    #[test]
+    fn a_parent_in_another_project_holds_nothing_here() {
+        let mut monitor = folding_monitor();
+        work_in(&mut monitor, 12, "/w/blog");
+        monitor.assign_projects();
+        // git is in `shop`, but reached only through `blog`.
+        assert_eq!(monitor.process(12).unwrap().holder, None);
+        assert_eq!(monitor.process(13).unwrap().holder, None);
+        assert_eq!(
+            rows_of(&monitor, "", Hidden::default()),
+            [(6, vec![7]), (5, vec![]), (13, vec![])]
+        );
+    }
+
+    #[test]
+    fn processes_outside_projects_are_never_folded() {
+        let mut monitor = folding_monitor();
+        for process in monitor.processes.values_mut() {
+            process.repository = None;
+        }
+        monitor.assign_projects();
+        let folded =
+            |process: &TrackedProcess| process.holder.is_some() || !process.held.is_empty();
+        assert!(!monitor.processes().any(folded));
+        assert_eq!(
+            children(&monitor, HIGHEST_CPU, "", Hidden::default()).len(),
+            6
+        );
+    }
+
+    #[test]
+    fn a_cycle_of_parents_loses_no_process() {
+        let mut monitor = folding_monitor();
+        for (pid, parent) in [(6, 13), (13, 12), (12, 6)] {
+            start_from(&mut monitor, pid, parent);
+        }
+        monitor.assign_projects();
+        let rows = rows_of(&monitor, "", Hidden::default());
+        let mut shown: Vec<pid_t> = rows
+            .into_iter()
+            .flat_map(|(pid, held)| [vec![pid], held].concat())
+            .collect();
+        shown.sort_unstable();
+        assert_eq!(shown, [5, 6, 7, 12, 13]);
+    }
+
+    #[test]
+    fn a_search_reaches_folded_processes() {
+        let monitor = folding_monitor();
+        let none = Hidden::default();
+        // The tool is there only for what it holds, and is to be opened.
+        assert_eq!(rows_of(&monitor, "cargo", none), [(6, vec![7])]);
+        assert!(!monitor.process_name_matches(6, &Filter::new("cargo")));
+        // Found by its own name, it brings all it holds.
+        assert_eq!(rows_of(&monitor, "tool", none), [(6, vec![7, 12, 13])]);
+        assert!(monitor.process_name_matches(6, &Filter::new("tool")));
+        assert_eq!(rows_of(&monitor, "shop", none).len(), 2);
+        // Its total does not depend on the search.
+        assert_eq!(monitor.visible_held_figures(6, none).unwrap().members, 4);
+    }
+
+    #[test]
+    fn hiding_a_row_does_not_hide_what_it_holds() {
+        let monitor = folding_monitor();
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        for path in ["/bin/bash", "/opt/homebrew/bin/git"] {
+            let signature = match path {
+                "/bin/bash" => Signature::Apple,
+                _ => Signature::Unsigned,
+            };
+            monitor.signatures.borrow_mut().insert(path, signature);
+        }
+        assert_eq!(rows_of(&monitor, "", apple), [(6, vec![7, 13])]);
+        let tool = "/Users/me/build/tool";
+        monitor
+            .signatures
+            .borrow_mut()
+            .insert(tool, Signature::Apple);
+        assert_eq!(rows_of(&monitor, "", apple), [(7, vec![]), (13, vec![])]);
+        assert!(!monitor.holds_others(6, apple));
     }
 
     #[test]
@@ -4925,5 +5498,80 @@ mod tests {
             monitor.signature(&own_path).is_apple(),
             "kept the answer for a path still in use"
         );
+    }
+
+    #[test]
+    fn a_branch_shows_only_beside_another_worktree() {
+        let root = std::env::temp_dir().join(format!("monirust-branch-{}", std::process::id()));
+        let root = {
+            std::fs::create_dir_all(&root).unwrap();
+            root.canonicalize().unwrap()
+        };
+        let mut monitor = folding_monitor();
+        monitor.generation = 1;
+        let checked_out = |name: &str, branch: &str| {
+            let git_dir = root.join(name);
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+            let git_dir = Some(git_dir.to_str().unwrap().to_owned());
+            Rc::new(Worktree::new(&format!("/w/{name}"), git_dir))
+        };
+        let (one, two) = (checked_out("one", "main"), checked_out("two", "fix"));
+        let settle = |monitor: &mut Monitor, places: &[(pid_t, &Rc<Worktree>)]| {
+            for (pid, worktree) in places {
+                let process = monitor.processes.get_mut(pid).unwrap();
+                process.repository.as_mut().unwrap().1 = Rc::clone(worktree);
+            }
+            monitor.assign_projects();
+            monitor.update_branches();
+        };
+        let none = Hidden::default();
+        settle(
+            &mut monitor,
+            &[(5, &one), (6, &one), (7, &one), (12, &one), (13, &one)],
+        );
+        assert!(
+            monitor
+                .processes()
+                .all(|process| process.branch().is_none())
+        );
+
+        // The tool and what it started work in another; git in the first.
+        settle(&mut monitor, &[(6, &two), (7, &two), (12, &two)]);
+        let shown = |monitor: &Monitor| {
+            [4, 5, 6, 7, 13].map(|pid| monitor.shown_branch(pid, none).map(str::to_owned))
+        };
+        let (main, fix) = (Some("main".to_owned()), Some("fix".to_owned()));
+        assert_eq!(shown(&monitor), [None, main.clone(), fix, None, main]);
+        // A search finds it, and never goes to the web with it.
+        assert_eq!(rows_of(&monitor, "fix", none), [(6, vec![7, 12, 13])]);
+        assert_eq!(
+            rows_of(&monitor, "main", none),
+            [(6, vec![13]), (5, vec![])]
+        );
+        assert_eq!(monitor.process(6).unwrap().web_search_name(), "tool");
+
+        settle(&mut monitor, &[(6, &one), (7, &one), (12, &one)]);
+        assert_eq!(shown(&monitor), [const { None }; 5]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn equal_names_sort_by_branch() {
+        let mut monitor = folding_monitor();
+        for (pid, branch) in [(5, "b"), (12, "a")] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            (process.name, process.branch) = ("zsh".to_owned(), Some(branch.into()));
+        }
+        let by_name = |ascending| {
+            let sort = Sort {
+                column: Column::Name,
+                ascending,
+            };
+            let (a, b) = (&monitor.processes[&12], &monitor.processes[&5]);
+            compare_processes(a, b, sort)
+        };
+        assert_eq!(by_name(true), Ordering::Less);
+        assert_eq!(by_name(false), Ordering::Greater);
     }
 }
