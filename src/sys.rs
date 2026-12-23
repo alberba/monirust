@@ -1320,15 +1320,19 @@ fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
 /// Assertion types that keep the system from sleeping, as `pmset -g
 /// assertions` names them. The display ones count too: "while the display is
 /// prevented from dimming, the system cannot go into idle sleep"
-/// (`<IOKit/pwr_mgt/IOPMLib.h>`). The last two are the old names of the
-/// first two.
-const SLEEP_ASSERTIONS: [&str; 6] = [
+/// (`<IOKit/pwr_mgt/IOPMLib.h>`). `NoIdleSleepAssertion` and
+/// `NoDisplaySleepAssertion` are the old names of the first two. The last two
+/// are not in the public header, but `pmset -g` counts them as preventing
+/// sleep.
+const SLEEP_ASSERTIONS: [&str; 8] = [
     "PreventUserIdleSystemSleep",
     "PreventUserIdleDisplaySleep",
     "PreventSystemSleep",
     "NetworkClientActive",
     "NoIdleSleepAssertion",
     "NoDisplaySleepAssertion",
+    "InternalPreventSleep",
+    "DenySystemSleep",
 ];
 
 /// Fills `out` with the processes that own an active power assertion
@@ -1801,6 +1805,9 @@ mod tests {
         for kind in SLEEP_ASSERTIONS {
             assert!(assertion_prevents_sleep(kind, 255), "{kind}");
             assert!(!assertion_prevents_sleep(kind, 0), "{kind} turned off");
+        }
+        for kind in ["InternalPreventSleep", "DenySystemSleep"] {
+            assert!(assertion_prevents_sleep(kind, 255), "{kind}");
         }
         for kind in ["UserIsActive", "BackgroundTask", "PreventDiskIdle", ""] {
             assert!(!assertion_prevents_sleep(kind, 255), "{kind}");
