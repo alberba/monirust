@@ -14,9 +14,15 @@
 
 use std::collections::HashMap;
 
+use std::time::Duration;
+
 use libc::pid_t;
 
 use crate::group::Kind;
+use crate::lang::Text;
+use crate::monitor::{Monitor, Needs};
+use crate::sys;
+use crate::texts;
 
 /// Default memory floor for "holds much memory" (512 MB).
 pub const HEAVY_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
@@ -57,17 +63,19 @@ impl Reason {
         }
     }
 
-    pub fn description(self) -> &'static str {
+    /// Written once for the command line, which is always in English, and
+    /// the window.
+    pub fn text(self) -> Text {
         match self {
-            Reason::Zombie => "zombie process waiting to be reaped",
-            Reason::ParentExited => {
-                "parent app or terminal exited and its responsible process is gone"
-            }
-            Reason::IdenticalGroup => "group of identical leftover processes",
-            Reason::HighMemoryIdle => {
-                "standalone process holding much memory with no CPU over the sample"
-            }
+            Reason::Zombie => texts::CANDIDATE_ZOMBIE,
+            Reason::ParentExited => texts::CANDIDATE_PARENT_EXITED,
+            Reason::IdenticalGroup => texts::CANDIDATE_IDENTICAL,
+            Reason::HighMemoryIdle => texts::CANDIDATE_MEMORY,
         }
+    }
+
+    pub fn description(self) -> &'static str {
+        self.text().en
     }
 }
 
@@ -209,6 +217,62 @@ pub fn detect(
             .then_with(|| target_key(&a.target).cmp(&target_key(&b.target)))
     });
     candidates
+}
+
+/// Samples the machine for one second, for [`find`].
+pub fn sample(monitor: &mut Monitor) {
+    let needs = Needs {
+        cpu: true,
+        memory: true,
+        ..Needs::NONE
+    };
+    monitor.refresh(needs);
+    std::thread::sleep(Duration::from_secs(1));
+    monitor.refresh(needs);
+}
+
+/// The clean-up candidates among the processes of a [`sample`]d monitor.
+pub fn find(monitor: &Monitor, thresholds: Thresholds) -> Vec<Candidate> {
+    let uid = sys::current_uid();
+    let mut facts = Vec::new();
+    for process in monitor.processes() {
+        let Some(group) = monitor.group(process.group) else {
+            continue;
+        };
+        let Some(info) = sys::short_info(process.pid) else {
+            continue;
+        };
+        let Some(start_ns) = info.start_ns else {
+            continue;
+        };
+        let standalone = process.uid == uid && group.kind() == Kind::Other && process.pid > 1;
+        let (path, arguments) = if standalone && !info.zombie {
+            (process.path.clone(), sys::arguments(process.pid))
+        } else {
+            (None, None)
+        };
+        let responsible_alive = if standalone && info.ppid == 1 {
+            sys::responsible_alive(process.pid)
+        } else {
+            true
+        };
+        facts.push(ProcessFacts {
+            pid: process.pid,
+            start_ns,
+            ppid: info.ppid,
+            name: process.name.clone(),
+            path,
+            arguments,
+            group_name: group.name.clone(),
+            group_kind: group.kind(),
+            uid: process.uid,
+            zombie: info.zombie,
+            responsible_alive,
+            cpu_percent: process.cpu,
+            memory_bytes: process.memory,
+        });
+    }
+    detect(&facts, uid, thresholds)
 }
 
 fn sum_memory(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {

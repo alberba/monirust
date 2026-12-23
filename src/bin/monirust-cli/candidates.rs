@@ -1,12 +1,8 @@
 //! `candidates`: processes that could be cleaned up.
 
-use std::time::Duration;
-
 use monirust::candidates as rules;
 use monirust::format;
-use monirust::group::Kind;
-use monirust::monitor::{Monitor, Needs};
-use monirust::sys;
+use monirust::monitor::Monitor;
 
 use crate::json::Json;
 use crate::{SCHEMA_VERSION, token};
@@ -79,57 +75,9 @@ pub fn run(args: &[String]) -> i32 {
     }
 
     let mut monitor = Monitor::new();
-    let needs = Needs {
-        cpu: true,
-        memory: true,
-        ..Needs::NONE
-    };
-    monitor.refresh(needs);
-    std::thread::sleep(Duration::from_secs(1));
-    monitor.refresh(needs);
-
-    let uid = sys::current_uid();
-    let mut facts = Vec::new();
-    for process in monitor.processes() {
-        let Some(group) = monitor.group(process.group) else {
-            continue;
-        };
-        let Some(info) = sys::short_info(process.pid) else {
-            continue;
-        };
-        let Some(start_ns) = info.start_ns else {
-            continue;
-        };
-        let standalone = process.uid == uid && group.kind() == Kind::Other && process.pid > 1;
-        let (path, arguments) = if standalone && !info.zombie {
-            (process.path.clone(), sys::arguments(process.pid))
-        } else {
-            (None, None)
-        };
-        let responsible_alive = if standalone && info.ppid == 1 {
-            sys::responsible_alive(process.pid)
-        } else {
-            true
-        };
-        facts.push(rules::ProcessFacts {
-            pid: process.pid,
-            start_ns,
-            ppid: info.ppid,
-            name: process.name.clone(),
-            path,
-            arguments,
-            group_name: group.name.clone(),
-            group_kind: group.kind(),
-            uid: process.uid,
-            zombie: info.zombie,
-            responsible_alive,
-            cpu_percent: process.cpu,
-            memory_bytes: process.memory,
-        });
-    }
-
+    rules::sample(&mut monitor);
     let thresholds = rules::Thresholds::default();
-    let candidates = rules::detect(&facts, uid, thresholds);
+    let candidates = rules::find(&monitor, thresholds);
 
     if json {
         let items = candidates

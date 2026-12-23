@@ -4,8 +4,14 @@
 //! suspicious when it is unsigned, signed ad hoc, or runs from a temporary
 //! folder, a Downloads folder or a hidden directory.
 
+use libc::pid_t;
+
 use crate::group::Kind;
+use crate::lang::Text;
+use crate::monitor::{Monitor, Needs, TrackedGroup};
 use crate::signature::Signature;
+use crate::sys::{self, Identity};
+use crate::texts;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -36,15 +42,33 @@ impl Reason {
         }
     }
 
-    pub fn description(self) -> &'static str {
+    /// Written once for the command line, which is always in English, and
+    /// the window.
+    pub fn text(self) -> Text {
         match self {
-            Reason::OutsideAppOrSystem => "belongs neither to an app nor to macOS",
-            Reason::Unsigned => "app is not code signed",
-            Reason::AdHoc => "app is signed ad hoc",
-            Reason::TemporaryDirectory => "runs from a temporary directory",
-            Reason::DownloadsDirectory => "runs from a Downloads directory",
-            Reason::HiddenDirectory => "runs from a hidden directory",
+            Reason::OutsideAppOrSystem => texts::UNKNOWN_OUTSIDE,
+            Reason::Unsigned => texts::UNKNOWN_UNSIGNED,
+            Reason::AdHoc => texts::UNKNOWN_AD_HOC,
+            Reason::TemporaryDirectory => texts::UNKNOWN_TEMPORARY,
+            Reason::DownloadsDirectory => texts::UNKNOWN_DOWNLOADS,
+            Reason::HiddenDirectory => texts::UNKNOWN_HIDDEN,
         }
+    }
+
+    /// The same for a person who does not know what a signature is.
+    pub fn plain(self) -> Text {
+        match self {
+            Reason::OutsideAppOrSystem => texts::NOT_IN_AN_APP,
+            Reason::Unsigned => texts::WARN_UNSIGNED,
+            Reason::AdHoc => texts::WARN_AD_HOC,
+            Reason::TemporaryDirectory => texts::WARN_TEMPORARY,
+            Reason::DownloadsDirectory => texts::WARN_DOWNLOADS,
+            Reason::HiddenDirectory => texts::WARN_HIDDEN,
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        self.text().en
     }
 }
 
@@ -58,12 +82,22 @@ pub fn process_reasons(kind: Kind) -> Vec<Reason> {
 
 /// Reasons an application bundle is flagged as unknown.
 pub fn app_reasons(bundle: &str, signature: &Signature) -> Vec<Reason> {
-    let mut reasons = Vec::new();
+    let mut reasons = signature_reasons(signature);
+    reasons.extend(location_reasons(bundle));
+    reasons
+}
+
+fn signature_reasons(signature: &Signature) -> Vec<Reason> {
     match signature {
-        Signature::Unsigned => reasons.push(Reason::Unsigned),
-        Signature::AdHoc => reasons.push(Reason::AdHoc),
-        Signature::Apple | Signature::DeveloperId { .. } | Signature::AppStore { .. } => {}
+        Signature::Unsigned => vec![Reason::Unsigned],
+        Signature::AdHoc => vec![Reason::AdHoc],
+        Signature::Apple | Signature::DeveloperId { .. } | Signature::AppStore { .. } => Vec::new(),
     }
+}
+
+/// The reasons that need only the path.
+pub fn location_reasons(bundle: &str) -> Vec<Reason> {
+    let mut reasons = Vec::new();
     if is_temporary(bundle) {
         reasons.push(Reason::TemporaryDirectory);
     }
@@ -98,6 +132,113 @@ fn is_downloads(path: &str) -> bool {
 fn is_hidden(path: &str) -> bool {
     path.split('/')
         .any(|part| part.len() > 1 && part.starts_with('.'))
+}
+
+/// One process of a finding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    pub pid: pid_t,
+    pub identity: Identity,
+    /// File name of the executable.
+    pub name: String,
+    /// What the window calls it.
+    pub display_name: String,
+    /// Unix nanoseconds.
+    pub start_ns: Option<u64>,
+    pub memory: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessFinding {
+    pub process: Member,
+    pub path: Option<String>,
+    pub group: String,
+    pub reasons: Vec<Reason>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppFinding {
+    pub name: String,
+    pub bundle: String,
+    /// `None` when it was not read.
+    pub signature: Option<Signature>,
+    pub memory: Option<u64>,
+    pub reasons: Vec<Reason>,
+    pub members: Vec<Member>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Finding {
+    Process(ProcessFinding),
+    App(AppFinding),
+}
+
+/// The figures [`find`] needs sampled.
+pub const NEEDS: Needs = Needs {
+    memory: true,
+    ..Needs::NONE
+};
+
+/// Every unknown process, by pid, and then every suspicious app, by name.
+/// `signature` reads an app's; an app whose signature it does not give is
+/// judged by its path.
+pub fn find(
+    monitor: &Monitor,
+    mut signature: impl FnMut(&str, &TrackedGroup) -> Option<Signature>,
+) -> Vec<Finding> {
+    let member = |pid: pid_t| {
+        let process = monitor.process(pid)?;
+        Some(Member {
+            pid,
+            identity: process.identity,
+            name: process.name.clone(),
+            display_name: process.display_name().to_owned(),
+            start_ns: sys::short_info(pid).and_then(|info| info.start_ns),
+            memory: process.memory,
+        })
+    };
+    let mut processes = Vec::new();
+    let mut apps = Vec::new();
+    for group in monitor.groups() {
+        let Some(bundle) = group.key.bundle().filter(|_| group.kind() == Kind::App) else {
+            let reasons = process_reasons(group.kind());
+            if !reasons.is_empty() {
+                processes.extend(group.members.iter().filter_map(|&pid| {
+                    Some(ProcessFinding {
+                        process: member(pid)?,
+                        path: monitor.process(pid)?.path.clone(),
+                        group: group.name.clone(),
+                        reasons: reasons.clone(),
+                    })
+                }));
+            }
+            continue;
+        };
+        let signature = signature(bundle, group);
+        let reasons = match &signature {
+            Some(signature) => app_reasons(bundle, signature),
+            None => location_reasons(bundle),
+        };
+        if reasons.is_empty() {
+            continue;
+        }
+        let mut pids = group.members.clone();
+        pids.sort_unstable();
+        apps.push(AppFinding {
+            name: group.name.clone(),
+            bundle: bundle.to_owned(),
+            signature,
+            memory: group.readable_memory(),
+            reasons,
+            members: pids.into_iter().filter_map(member).collect(),
+        });
+    }
+    processes.sort_by_key(|finding| finding.process.pid);
+    apps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.bundle.cmp(&b.bundle)));
+    let processes = processes.into_iter().map(Finding::Process);
+    processes
+        .chain(apps.into_iter().map(Finding::App))
+        .collect()
 }
 
 #[cfg(test)]

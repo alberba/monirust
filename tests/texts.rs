@@ -11,7 +11,9 @@ const NOT_TRANSLATED: &[&str] = &[
     "{name} (PID {pid})",
     "{} (PID {pid})",
     "PID {pid}",
-    "{} (PID {}) — {} — {memory}",
+    "{} (PID {})",
+    "{name} — {owner} — {memory}",
+    "{name} — {memory}",
     // Only for the web search, which is in English.
     "\\\"{name}\\\" macOS process",
     // Sentences of `texts` put one after another.
@@ -74,6 +76,8 @@ const IDENTIFIERS: &[&str] = &[
     "body",
     "draft",
     "prerelease",
+    // A reason that `launch_control` gives.
+    "apple",
 ];
 
 /// Whether `code` gives AppKit a text to show.

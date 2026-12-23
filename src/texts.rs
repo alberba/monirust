@@ -104,7 +104,7 @@ texts! {
     SEARCH_WEB = "Search the Web", "Buscar en internet";
     QUIT_PROCESS_MENU = "Quit Process…", "Salir del proceso…";
     QUIT_AND_REOPEN_MENU = "Quit and Reopen…", "Salir y volver a abrir…";
-    QUIT_ABANDONED_MENU = "Quit Abandoned Processes…", "Salir de los procesos abandonados…";
+    CLEAN_UP_MENU = "Clean Up…", "Limpiar…";
     NEVER_ABANDONED = "Never Mark as Abandoned", "No marcar nunca como abandonado";
     WINDOW = "Window", "Ventana";
     MINIMIZE = "Minimize", "Minimizar";
@@ -197,9 +197,118 @@ texts! {
     FORCE_QUIT_LOSS = "Force Quit stops it at once, and any unsaved changes are lost.",
         "Forzar salida detiene su ejecución al instante, y los cambios sin guardar se pierden.";
     AN_APP = "an app", "una app";
-    ABANDONED_INFO = "monirust checks each selected process again, asks it to quit, and stops it by force a few seconds later if it is still running. Unsaved changes in them may be lost.",
-        "monirust vuelve a comprobar cada proceso seleccionado, le pide que se cierre y, si unos segundos después sigue en ejecución, fuerza su salida. Los cambios sin guardar pueden perderse.";
-    ABANDONED_DONE = "Abandoned processes", "Procesos abandonados";
+
+    // --- Clean-up sheet ---
+    CLEAN_UP = "Clean Up", "Limpieza";
+    LEFTOVERS = "Leftovers", "Olvidados";
+    UNKNOWN = "Unknown", "Desconocidos";
+    STARTUP = "Startup", "Inicio automático";
+    LEFTOVERS_INFO = "Programs still running after the app that opened them quit, or using a lot of memory without doing anything. Being here does not mean you should quit them. Only the abandoned ones start ticked: if they have not closed after a few seconds they are forced to, and unsaved changes are lost.",
+        "Programas que siguen en marcha aunque se cerró la app que los abrió, o que ocupan mucha memoria sin hacer nada. Que algo esté aquí no significa que debas cerrarlo. Solo los abandonados aparecen marcados: si no se cierran en unos segundos, se fuerza su salida y se pierden los cambios sin guardar.";
+    UNKNOWN_INFO = "Programs that are not part of any app or of macOS, or that have something unusual about them. Many are tools you use yourself: being here does not mean you should quit them.",
+        "Programas que no forman parte de ninguna app ni de macOS, o que tienen algo poco habitual. Muchos son herramientas que usas tú: que algo esté aquí no significa que debas cerrarlo.";
+    STARTUP_INFO = "Things that start by themselves when the Mac starts up or when you log in.",
+        "Lo que se pone en marcha por su cuenta al encender el Mac o al iniciar sesión.";
+    QUIT_TICKED = "Quit Ticked", "Cerrar los marcados";
+    DONE = "Done", "Listo";
+    CLEAN_UP_LOOKING = "Looking…", "Buscando…";
+    NO_LEFTOVERS = "Nothing was left running", "No hay nada olvidado en marcha";
+    NO_UNKNOWN = "Nothing unknown found", "No se ha encontrado nada desconocido";
+    NO_STARTUP = "Nothing starts by itself", "Nada se pone en marcha por su cuenta";
+    CLEAN_UP_NOT_READ = "This list could not be read.", "No se ha podido leer esta lista.";
+    HOME_UNAVAILABLE = "Your home folder could not be found, so what is yours cannot be told apart from the rest.",
+        "No se ha encontrado tu carpeta de inicio, así que no se puede distinguir lo tuyo de lo demás.";
+    HOME_UNTRUSTED = "Your LaunchAgents folder leads to one shared by the whole Mac, so nothing in it is treated as yours.",
+        "Tu carpeta LaunchAgents lleva a otra que comparte todo el Mac, así que nada de lo que contiene se trata como tuyo.";
+    BLOCKED_OTHER_USER = "Cannot be quit: it belongs to another user", "No se puede cerrar: es de otro usuario";
+    BLOCKED_MACOS = "Cannot be quit: it is part of macOS", "No se puede cerrar: forma parte de macOS";
+    BLOCKED_SELF = "Cannot be quit from here: it is monirust itself", "No se puede cerrar desde aquí: es el propio monirust";
+    BLOCKED_ANCESTOR = "Cannot be quit from here: monirust was opened from it", "No se puede cerrar desde aquí: monirust se ha abierto desde él";
+    BLOCKED_ZOMBIE = "It has already finished: there is nothing to quit", "Ya ha terminado: no hay nada que cerrar";
+    BLOCKED_GONE = "It has closed since this list was read", "Se ha cerrado después de leer esta lista";
+    CLEAN_UP_DONE = "Clean-up finished", "Limpieza terminada";
+    CLEAN_UP_CUT_SHORT = "monirust could not finish. Look in the table for what is still running.",
+        "monirust no ha podido terminar. Consulta en la tabla qué sigue en marcha.";
+    OUTCOME_QUIT = "quit", "se ha cerrado";
+    OUTCOME_GONE = "already gone", "ya había terminado";
+    OUTCOME_SKIPPED = "left alone, as it is no longer what was listed", "no se ha tocado, porque ya no es lo que aparecía en la lista";
+    OUTCOME_STILL_RUNNING = "asked to quit, still running", "se le ha pedido que se cierre, pero sigue en marcha";
+    OUTCOME_FAILED = "could not be stopped", "no se ha podido detener";
+    OUTCOME_DENIED = "macOS did not allow it", "macOS no lo ha permitido";
+
+    // Why something is listed. The English is also what `monirust-cli` prints.
+    CANDIDATE_ZOMBIE = "zombie process waiting to be reaped", "proceso zombi que espera a que lo recoja el que lo inició";
+    CANDIDATE_PARENT_EXITED = "parent app or terminal exited and its responsible process is gone",
+        "la app o el terminal que lo inició se ha cerrado y su proceso responsable ya no existe";
+    CANDIDATE_IDENTICAL = "group of identical leftover processes", "grupo de restos idénticos";
+    CANDIDATE_MEMORY = "standalone process holding much memory with no CPU over the sample",
+        "proceso independiente que ocupa mucha memoria sin usar la CPU durante la muestra";
+    UNKNOWN_OUTSIDE = "belongs neither to an app nor to macOS", "no pertenece a ninguna app ni a macOS";
+    UNKNOWN_UNSIGNED = "app is not code signed", "la app no está firmada";
+    UNKNOWN_AD_HOC = "app is signed ad hoc", "la app tiene una firma ad hoc";
+    UNKNOWN_TEMPORARY = "runs from a temporary directory", "se ejecuta desde una carpeta temporal";
+    UNKNOWN_DOWNLOADS = "runs from a Downloads directory", "se ejecuta desde una carpeta Descargas";
+    UNKNOWN_HIDDEN = "runs from a hidden directory", "se ejecuta desde una carpeta oculta";
+    PROGRAM_MISSING = "program is missing", "falta el programa";
+    PROGRAM_UNSIGNED = "program is not code signed", "el programa no está firmado";
+    PROGRAM_AD_HOC = "program is signed ad hoc", "el programa tiene una firma ad hoc";
+    PROGRAM_TEMPORARY = "program runs from a temporary directory", "el programa se ejecuta desde una carpeta temporal";
+    PROGRAM_DOWNLOADS = "program runs from a Downloads directory", "el programa se ejecuta desde una carpeta Descargas";
+    PROGRAM_HIDDEN = "program runs from a hidden directory", "el programa se ejecuta desde una carpeta oculta";
+    PROGRAM_OUTSIDE = "program belongs neither to an app nor to macOS", "el programa no pertenece a ninguna app ni a macOS";
+    PROGRAM_NOT_CHECKED = "program not checked because of its folder", "programa sin comprobar por su carpeta";
+
+    // The same in plain words, one for each row.
+    LEFT_RUNNING = "The app that opened it has quit", "La app que lo abrió se ha cerrado";
+    LEFT_USING_MEMORY = "Uses a lot of memory and seems to be doing nothing", "Ocupa mucha memoria y parece que no hace nada";
+    NOT_IN_AN_APP = "Not part of any app or of macOS", "No forma parte de ninguna app ni de macOS";
+    WARN_UNSIGNED = "Unsigned: there is no way to know who made it", "Sin firmar: no se puede saber quién lo ha hecho";
+    WARN_AD_HOC = "Signed without a name: there is no way to know who made it", "Firmado sin nombre: no se puede saber quién lo ha hecho";
+    WARN_TEMPORARY = "Kept in a temporary folder, which is unusual for a program", "Está en una carpeta temporal, algo raro en un programa";
+    WARN_DOWNLOADS = "Kept in a Downloads folder, which is unusual for a program", "Está en una carpeta de descargas, algo raro en un programa";
+    WARN_HIDDEN = "Kept in a hidden folder, which is unusual for a program", "Está en una carpeta oculta, algo raro en un programa";
+    WARN_SCRIPT = "Script; its author cannot be verified", "Script; no se puede verificar quién lo ha escrito";
+    WARN_GONE = "Its program is no longer on this Mac: it does nothing", "Su programa ya no está en el Mac: no hace nada";
+    WARN_NO_PROGRAM = "It does not say which program to start: it does nothing", "No indica qué programa abrir: no hace nada";
+
+    // What starts by itself.
+    STARTUP_MINE = "Yours", "Tuyos";
+    STARTUP_MINE_INFO = "They start only for you. You can turn them off and on again.", "Solo se ponen en marcha para ti. Puedes desactivarlos y volver a activarlos.";
+    STARTUP_NONE_MINE = "There are none.", "No hay ninguno.";
+    STARTUP_MAC = "Installed for the whole Mac", "Instalados para todo el Mac";
+    STARTUP_MAC_INFO = "They cannot be changed here, because they affect every user of this Mac or are part of macOS.",
+        "No se pueden cambiar aquí, porque afectan a todos los usuarios de este Mac o forman parte de macOS.";
+    PART_OF_MACOS = "Part of macOS", "Forma parte de macOS";
+    STATE_RUNNING = "On · running now", "Activado · en marcha ahora";
+    STATE_WAITING = "On · not running now", "Activado · ahora parado";
+    STATE_OFF = "Off", "Desactivado";
+    STATE_OFF_RUNNING = "Off · still running for now", "Desactivado · aún en marcha";
+    STATE_PARTLY = "Partly on", "Activado en parte";
+    STATE_NOT_KNOWN = "macOS did not say whether it is on", "macOS no ha indicado si está activado";
+    MORE_DETAILS = "Details", "Detalles";
+    DETAILS_WHY = "Why it is listed", "Por qué aparece";
+    DETAILS_MARKS = "Remarks", "Observaciones";
+    DETAILS_LABEL = "Identifier", "Identificador";
+    DETAILS_FILE = "File", "Archivo";
+    DETAILS_PROGRAM = "Program", "Programa";
+    DETAILS_PID = "Process number (PID)", "Número de proceso (PID)";
+    DETAILS_STATE = "State", "Estado";
+    TURN_OFF = "Turn Off", "Desactivar";
+    TURN_ON = "Turn On", "Activar";
+    TURN_OFF_INFO = "If it is running, it stops now. It will not start by itself again, not even after a restart, until you turn it back on here. Nothing is deleted.",
+        "Si está en marcha, se detiene ahora. No volverá a ponerse en marcha por su cuenta, ni siquiera al reiniciar el Mac, hasta que lo actives aquí. No se borra nada.";
+    TURN_ON_INFO = "It can start by itself again from now on, also after a restart.",
+        "Podrá volver a ponerse en marcha por su cuenta desde ahora, también al reiniciar el Mac.";
+    ITEM_SHARED_LABEL = "Cannot be changed here: something else on this Mac uses the same identifier",
+        "No se puede cambiar aquí: otra cosa de este Mac usa el mismo identificador";
+    ITEM_MISMATCH = "What macOS has running under this identifier comes from another file, so nothing was changed.",
+        "Lo que macOS tiene en marcha con este identificador viene de otro archivo, así que no se ha cambiado nada.";
+    ITEM_GONE = "It is no longer there, so nothing was changed.", "Ya no está, así que no se ha cambiado nada.";
+    ITEM_NOT_CHANGED = "Nothing was changed.", "No se ha cambiado nada.";
+    ITEM_HALF_OFF = "It will not start by itself again after you log out or restart, but it could not be stopped now.",
+        "No volverá a ponerse en marcha por su cuenta cuando cierres sesión o reinicies, pero no se ha podido detener ahora.";
+    ITEM_HALF_ON = "It can start by itself again the next time you log in, but not until then.",
+        "Podrá volver a ponerse en marcha por su cuenta la próxima vez que inicies sesión, pero no antes.";
 
     // --- Quit and Reopen ---
     QUIT_AND_REOPEN = "Quit and Reopen", "Salir y volver a abrir";
@@ -302,6 +411,21 @@ messages! {
     quit_process_question(name, pid) = "Quit “{name}” (PID {pid})?", "¿Quieres salir de “{name}” (PID {pid})?";
     app_keeps_running(app) = "“{app}” itself keeps running.", "“{app}” sigue en ejecución.";
 
+    made_by(developer) = "By {developer}", "De {developer}";
+    show_parts(name) = "Parts of “{name}”", "Partes de “{name}”";
+    details_of(name) = "Details of “{name}”", "Detalles de “{name}”";
+    left_by(app) = "{app} opened it and has since quit", "Lo abrió {app}, que ya se ha cerrado";
+    turn_off_question(label) = "Turn off “{label}”?", "¿Quieres desactivar “{label}”?";
+    turn_on_question(label) = "Turn on “{label}”?", "¿Quieres activar “{label}”?";
+    not_turned_off(label) = "“{label}” could not be turned off", "No se ha podido desactivar “{label}”";
+    not_turned_on(label) = "“{label}” could not be turned on", "No se ha podido activar “{label}”";
+    /// One line of the result of a clean-up: what it was about and what happened.
+    outcome_line(what, outcome) = "{what}: {outcome}", "{what}: {outcome}";
+    /// A line of the details of a row.
+    fact(what, value) = "{what}: {value}", "{what}: {value}";
+    /// A section of the clean-up sheet, once read.
+    section_count(section, count) = "{section} ({count})", "{section} ({count})";
+
     signed_team(kind, team) = "{kind} (Team {team})", "{kind} (equipo {team})";
     signed_by(kind, name, team) = "{kind}: {name} (Team {team})", "{kind}: {name} (equipo {team})";
 
@@ -389,9 +513,29 @@ plurals! {
         other: "{count} processes could not be quit because they belong to another user or to the system. Quitting them needs administrator rights, which monirust does not ask for.",
             "No se ha podido salir de {count} procesos porque pertenecen a otro usuario o al sistema. Para salir de ellos se necesitan derechos de administrador, que monirust no solicita.";
     }
-    quit_abandoned_question(count) {
-        one: "Quit {count} abandoned process?", "¿Quieres salir de {count} proceso abandonado?";
-        other: "Quit {count} abandoned processes?", "¿Quieres salir de {count} procesos abandonados?";
+    ticked(count) {
+        one: "{count} ticked", "{count} marcado";
+        other: "{count} ticked", "{count} marcados";
+    }
+    parts_count(count) {
+        one: "{count} part", "{count} parte";
+        other: "{count} parts", "{count} partes";
+    }
+    all_parts_change(count) {
+        one: "This changes {count} part.", "Esto cambia {count} parte.";
+        other: "This changes its {count} parts.", "Esto cambia sus {count} partes.";
+    }
+    left_identical(count) {
+        one: "{count} left running", "Ha quedado {count} en marcha";
+        other: "One of {count} identical ones left running", "Uno de {count} iguales que han quedado en marcha";
+    }
+    processes_count(count) {
+        one: "{count} process", "{count} proceso";
+        other: "{count} processes", "{count} procesos";
+    }
+    identical_processes(count) {
+        one: "{count} identical leftover process", "{count} resto idéntico";
+        other: "one of {count} identical leftover processes", "uno de {count} restos idénticos";
     }
     quit_abandoned_tooltip(count) {
         one: "Quit {count} abandoned process…", "Salir de {count} proceso abandonado…";
@@ -405,27 +549,10 @@ plurals! {
             "{count} de {members} procesos pertenecen a otro usuario; sus datos necesitan derechos de administrador y no se incluyen.";
     }
 
-    // Joined with commas into one sentence by `abandoned::outcome_text`.
-    outcome_quit(count) {
-        one: "{count} process quit", "Se ha salido de {count} proceso";
-        other: "{count} processes quit", "Se ha salido de {count} procesos";
-    }
-    outcome_gone(count) {
-        one: "{count} was already gone", "{count} ya había terminado";
-        other: "{count} were already gone", "{count} ya habían terminado";
-    }
-    outcome_skipped(count) {
-        one: "{count} was skipped", "{count} se ha omitido";
-        other: "{count} were skipped", "{count} se han omitido";
-    }
     /// A count that leaves `count` hidden members out.
     hidden_by(count, visible, option) {
         one: "{visible} ({count} hidden by {option})", "{visible} ({count} oculto por “{option}”)";
         other: "{visible} ({count} hidden by {option})", "{visible} ({count} ocultos por “{option}”)";
-    }
-    outcome_failed(count) {
-        one: "{count} process could not be stopped.", "No se ha podido detener {count} proceso.";
-        other: "{count} processes could not be stopped.", "No se han podido detener {count} procesos.";
     }
 }
 
@@ -443,7 +570,7 @@ mod tests {
     use crate::lang::with;
 
     /// Texts that are the same word in both languages.
-    const SAME: [&str; 8] = [
+    const SAME: [&str; 11] = [
         "ZOOM",
         "CPU",
         "CPU_PERCENT",
@@ -452,6 +579,9 @@ mod tests {
         "APPS_LABEL",
         "APP",
         "AD_HOC",
+        "outcome_line",
+        "section_count",
+        "fact",
     ];
 
     fn entries() -> impl Iterator<Item = &'static Entry> {
@@ -558,8 +688,8 @@ mod tests {
                 "¿Quieres salir de “Safari” y de sus 12 procesos?"
             );
             assert_eq!(
-                quit_abandoned_question(0),
-                "¿Quieres salir de 0 procesos abandonados?"
+                quit_abandoned_tooltip(0),
+                "Salir de 0 procesos abandonados…"
             );
         });
     }

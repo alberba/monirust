@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use crate::lang::Text;
 use crate::signature::Signature;
+use crate::texts;
 use crate::unknown::{self, Reason as UnknownReason};
 
 /// Where a launch item's property list lives.
@@ -281,24 +283,22 @@ impl Reason {
         }
     }
 
-    pub fn description(self) -> &'static str {
+    /// Written once for the command line, which is always in English, and
+    /// the window.
+    pub fn text(self) -> Text {
         match self {
-            Reason::MissingProgram => "program is missing",
-            Reason::Unknown(UnknownReason::Unsigned) => "program is not code signed",
-            Reason::Unknown(UnknownReason::AdHoc) => "program is signed ad hoc",
-            Reason::Unknown(UnknownReason::TemporaryDirectory) => {
-                "program runs from a temporary directory"
-            }
-            Reason::Unknown(UnknownReason::DownloadsDirectory) => {
-                "program runs from a Downloads directory"
-            }
-            Reason::Unknown(UnknownReason::HiddenDirectory) => {
-                "program runs from a hidden directory"
-            }
-            Reason::Unknown(UnknownReason::OutsideAppOrSystem) => {
-                "program belongs neither to an app nor to macOS"
-            }
+            Reason::MissingProgram => texts::PROGRAM_MISSING,
+            Reason::Unknown(UnknownReason::Unsigned) => texts::PROGRAM_UNSIGNED,
+            Reason::Unknown(UnknownReason::AdHoc) => texts::PROGRAM_AD_HOC,
+            Reason::Unknown(UnknownReason::TemporaryDirectory) => texts::PROGRAM_TEMPORARY,
+            Reason::Unknown(UnknownReason::DownloadsDirectory) => texts::PROGRAM_DOWNLOADS,
+            Reason::Unknown(UnknownReason::HiddenDirectory) => texts::PROGRAM_HIDDEN,
+            Reason::Unknown(UnknownReason::OutsideAppOrSystem) => texts::PROGRAM_OUTSIDE,
         }
+    }
+
+    pub fn description(self) -> &'static str {
+        self.text().en
     }
 }
 
@@ -319,6 +319,15 @@ pub fn classify_program(
         return Vec::new();
     };
     unknown::app_reasons(program, signature)
+        .into_iter()
+        .map(Reason::Unknown)
+        .collect()
+}
+
+/// Reasons a launch item is marked when its program is not looked at: those its
+/// path alone gives.
+pub fn classify_path(program: &str) -> Vec<Reason> {
+    unknown::location_reasons(program)
         .into_iter()
         .map(Reason::Unknown)
         .collect()
@@ -407,6 +416,27 @@ pub fn resolve<'a>(items: &'a [LaunchItem], label: &str) -> Resolution<'a> {
         return Resolution::Allowed(item);
     }
     Resolution::NotFound
+}
+
+/// Why the window offers no way to turn a listed item off or on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Locked {
+    Refused(Refusal),
+    /// The user's own, but its label also names another item, and `launchctl`
+    /// acts on labels.
+    SharedLabel,
+}
+
+/// Whether [`resolve`] would not take `item` for its label among `items`,
+/// which must cover every scope.
+pub fn locked(items: &[LaunchItem], item: &LaunchItem) -> Option<Locked> {
+    if let Some(refusal) = refusal(item.scope) {
+        return Some(Locked::Refused(refusal));
+    }
+    match resolve(items, &item.label) {
+        Resolution::Allowed(found) if found.plist == item.plist => None,
+        _ => Some(Locked::SharedLabel),
+    }
 }
 
 /// Loaded services parsed from `launchctl print` or `launchctl print-disabled`:

@@ -61,7 +61,8 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   by name or PID.
 - **Spot what does not belong.** Anything that is not part of an app or of
   macOS gets a row of its own, named after its executable. Processes an app
-  left running after it quit are marked **Abandoned** and can be quit together.
+  left running after it quit are marked **Abandoned** and can be quit together,
+  and **Clean Up** shows what is unknown and what starts by itself.
 - **See which project it is for.** Inside a terminal or an editor, the
   processes working in the same Git repository share a row of their own, with
   their total, each tool with the helpers it started folded into its row. [How
@@ -323,7 +324,8 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Turn automatic checks off | monirust › Check for Updates Automatically |
 | Change the language | monirust › Language › System Default / English / Español |
 | See what changed | Help › What's New |
-| Quit processes left behind by closed apps | The toolbar button showing how many, or View › Quit Abandoned Processes… |
+| Quit processes left behind by closed apps | The toolbar button showing how many, or View › Clean Up… |
+| See what is unknown or starts by itself, and turn it off | View › Clean Up… |
 | Never mark a program as abandoned | Right-click the process row → Never Mark as Abandoned; click again to undo |
 
 **Hide macOS Processes** leaves out the **macOS** group. **Hide Apple Apps**
@@ -401,19 +403,36 @@ A process writing to a file (`nohup`), a terminal or `/dev/null` is never
 marked. Hover over a marked row for the reason and how long it has been
 running.
 
-**Quit Abandoned Processes…** in the View menu, or the toolbar button that
-appears with their count, lists each visible one with its name, app, reason
-and memory (processes hidden by Hide macOS Processes or Hide Apple Apps are
-neither counted nor listed). Every process starts ticked. On confirmation
-monirust checks each ticked process again, skips any that no longer meets the
-conditions or whose
-PID now names another process, sends SIGTERM, then SIGKILL after a few seconds
-to those still running, and reports how many quit, were already gone or were
-skipped. Nothing is quit without the confirmation sheet.
+The toolbar button that appears with their count opens the clean-up sheet,
+where they start ticked (processes hidden by Hide macOS Processes or Hide
+Apple Apps are neither counted nor listed as abandoned).
 
 To stop a program from ever being marked, right-click its process row and
 choose **Never Mark as Abandoned**. The choice is stored by executable path
 and arguments, survives restarts, and can be undone from the same menu.
+
+### Clean up
+
+View › **Clean Up…** gathers in one sheet what may be worth a look. Being
+listed is no proof that something should be quit.
+
+- **Leftovers:** the abandoned processes, and other programs left running or
+  holding much memory without doing anything.
+- **Unknown:** programs that belong neither to an app nor to macOS, and apps
+  that are unsigned or in an unusual folder.
+- **Startup:** what starts by itself with the Mac or when you log in, gathered
+  by who made it. A switch turns what is yours off, also after a restart, and
+  on again; monirust asks first. What is installed for the whole Mac or part of
+  macOS is listed but cannot be changed. The apps you open at login from System
+  Settings are not listed.
+
+Only the abandoned processes start ticked, and nothing is quit until you click
+**Quit Ticked**. monirust then checks each ticked process again, skips any that
+is no longer the one listed, asks the rest to quit, and says what happened to
+each. Only an abandoned one is stopped by force, if it has not closed after a
+few seconds. The button with an *i* in each row (⌘I) shows the technical
+details. No file is ever changed or deleted. The lists are those of
+`monirust-cli candidates`, `unknown` and `launch-items`.
 
 ### Command line
 
