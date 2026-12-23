@@ -435,6 +435,10 @@ impl Column {
                 energy: true,
                 ..Needs::NONE
             },
+            Column::PreventingSleep => Needs {
+                sleep: true,
+                ..Needs::NONE
+            },
         }
     }
 }
@@ -545,12 +549,19 @@ pub const NETWORK: View = View {
     graphs: &[GraphKind::Network],
 };
 
-/// Energy-focused view with each process's average power.
+/// Energy-focused view with each process's average power and whether it keeps
+/// the Mac awake.
 pub const ENERGY: View = View {
     key: "energy",
     title: "Energy",
     shortcut: "6",
-    columns: &[Column::Name, Column::Power, Column::Processes, Column::Pid],
+    columns: &[
+        Column::Name,
+        Column::Power,
+        Column::PreventingSleep,
+        Column::Processes,
+        Column::Pid,
+    ],
     default_sort: Sort {
         column: Column::Power,
         ascending: false,
@@ -600,7 +611,13 @@ mod tests {
         assert_eq!(ENERGY.shortcut, "6");
         assert_eq!(
             ENERGY.columns,
-            &[Column::Name, Column::Power, Column::Processes, Column::Pid,]
+            &[
+                Column::Name,
+                Column::Power,
+                Column::PreventingSleep,
+                Column::Processes,
+                Column::Pid
+            ]
         );
         assert_eq!(
             ENERGY.default_sort,
@@ -985,11 +1002,13 @@ mod tests {
 
         let energy = Needs {
             energy: true,
+            sleep: true,
             ..Needs::NONE
         };
         assert_eq!(ENERGY.needs(), energy);
         for view in VIEWS.iter().filter(|view| view.key != ENERGY.key) {
             assert!(!view.needs().energy, "{} reads no energy", view.title);
+            assert!(!view.needs().sleep, "{} reads no assertions", view.title);
         }
     }
 

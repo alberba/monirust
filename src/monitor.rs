@@ -85,6 +85,10 @@ pub struct TrackedProcess {
     /// not disclose the energy counter, the view does not show it, or there
     /// is no earlier reading of this process to measure from.
     pub power: Option<f32>,
+    /// Whether the process holds a power assertion that prevents system
+    /// sleep, known for every process whoever owns it. `None` when the view
+    /// does not show it or macOS does not answer.
+    pub preventing_sleep: Option<bool>,
     /// Whether per-process network figures are disclosed for this process
     /// (the current user's processes, or one the framework reported). Used
     /// for the group unreadable count while the Network view is shown.
@@ -164,6 +168,8 @@ pub struct TrackedGroup {
     pub network_received_rate: f32,
     /// Average power in watts.
     pub power: f32,
+    /// Whether any member prevents system sleep.
+    pub preventing_sleep: Option<bool>,
     /// Members whose usage the kernel would not disclose.
     pub unreadable: usize,
     /// Members with a CPU figure for the last interval.
@@ -342,6 +348,8 @@ pub struct Needs {
     /// Per-process average power (from the usage read, with the flavor that
     /// carries the energy counter).
     pub energy: bool,
+    /// Which processes prevent system sleep (one IOKit call per sample).
+    pub sleep: bool,
 }
 
 impl Needs {
@@ -359,6 +367,7 @@ impl Needs {
         network: false,
         system_network: false,
         energy: false,
+        sleep: false,
     };
 
     pub const fn union(self, other: Self) -> Self {
@@ -376,6 +385,7 @@ impl Needs {
             network: self.network || other.network,
             system_network: self.system_network || other.system_network,
             energy: self.energy || other.energy,
+            sleep: self.sleep || other.sleep,
         }
     }
 
@@ -399,6 +409,7 @@ impl Needs {
             && (!required.network || self.network)
             && (!required.system_network || self.system_network)
             && (!required.energy || self.energy)
+            && (!required.sleep || self.sleep)
     }
 }
 
@@ -419,6 +430,7 @@ pub enum Column {
     SentRate,
     ReceivedRate,
     Power,
+    PreventingSleep,
     Processes,
     Pid,
 }
@@ -518,6 +530,8 @@ pub struct GroupFigures {
     pub network_received_rate: f32,
     /// Average power in watts.
     pub power: f32,
+    /// Whether any member prevents system sleep.
+    pub preventing_sleep: Option<bool>,
     measured: usize,
     memory_readable: usize,
     cpu_time_readable: usize,
@@ -661,6 +675,8 @@ pub struct Monitor {
     network_totals: Option<NetworkTotals>,
     /// Whether the previous sample read machine network counters.
     network_sampled_last: bool,
+    /// Processes preventing sleep at the last sample; a reused buffer.
+    sleep_pids: HashSet<pid_t>,
     /// Refreshes left before retrying the network manager after a timeout.
     network_backoff: u32,
     summary: Summary,
@@ -874,11 +890,20 @@ impl Monitor {
             now,
             self.sampled_at,
         );
+        self.sample_sleep(needs.sleep);
         self.add_up();
         self.summary.fresh = Needs::NONE;
         self.sample_system(now, baseline, needs, keep_rates);
         self.sampled_at = now;
         self.retain_signatures();
+    }
+
+    /// Marks which processes prevent system sleep, if the view shows it.
+    fn sample_sleep(&mut self, wanted: bool) {
+        let known = wanted && sys::processes_preventing_sleep(&mut self.sleep_pids);
+        for process in self.processes.values_mut() {
+            process.preventing_sleep = known.then(|| self.sleep_pids.contains(&process.pid));
+        }
     }
 
     /// Drops cached signatures for paths no live group or process uses, so
@@ -1088,6 +1113,7 @@ impl Monitor {
                             network_sent_rate: 0.0,
                             network_received_rate: 0.0,
                             power: 0.0,
+                            preventing_sleep: None,
                             unreadable: 0,
                             measured: 0,
                             memory_readable: 0,
@@ -1145,6 +1171,7 @@ impl Monitor {
                     disk_bytes_read,
                     disk_bytes_written,
                     power: None,
+                    preventing_sleep: None,
                     energy_nj,
                     readable,
                     seen: self.generation,
@@ -1279,6 +1306,7 @@ impl Monitor {
             group.network_sent_rate = 0.0;
             group.network_received_rate = 0.0;
             group.power = 0.0;
+            group.preventing_sleep = None;
             group.unreadable = 0;
             group.measured = 0;
             group.memory_readable = 0;
@@ -1358,6 +1386,7 @@ impl Monitor {
                 group.power += power;
                 group.power_measured += 1;
             }
+            group.preventing_sleep = group.preventing_sleep.max(process.preventing_sleep);
             group.lowest_pid = group.lowest_pid.min(process.pid);
         }
     }
@@ -1830,6 +1859,8 @@ impl Monitor {
                 figures.power += power;
                 figures.power_measured += 1;
             }
+            // `None` < `Some(false)` < `Some(true)`: yes if any member does.
+            figures.preventing_sleep = figures.preventing_sleep.max(process.preventing_sleep);
             figures.lowest_pid = figures.lowest_pid.min(pid);
         }
         figures
@@ -2167,6 +2198,7 @@ fn compare_groups(
             b_figures.readable_network_received_rate(),
         ),
         Column::Power => compare_power(a_figures.readable_power(), b_figures.readable_power()),
+        Column::PreventingSleep => a_figures.preventing_sleep.cmp(&b_figures.preventing_sleep),
         Column::Processes => a_figures.members.cmp(&b_figures.members),
         Column::Pid => a_figures.lowest_pid.cmp(&b_figures.lowest_pid),
     };
@@ -2193,6 +2225,7 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
         Column::SentRate => compare_rate(a.network_sent_rate, b.network_sent_rate),
         Column::ReceivedRate => compare_rate(a.network_received_rate, b.network_received_rate),
         Column::Power => compare_power(a.power, b.power),
+        Column::PreventingSleep => a.preventing_sleep.cmp(&b.preventing_sleep),
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
@@ -3231,6 +3264,65 @@ mod tests {
     }
 
     #[test]
+    fn a_group_prevents_sleep_if_any_visible_member_does() {
+        let mut monitor = fake_monitor();
+        for process in monitor.processes.values_mut() {
+            process.preventing_sleep = Some(false);
+        }
+        // Terminal's Apple member 4 and Brave Browser's 9 hold assertions.
+        for pid in [4, 9] {
+            monitor.processes.get_mut(&pid).unwrap().preventing_sleep = Some(true);
+        }
+        monitor.add_up();
+        assert_eq!(monitor.group(2).unwrap().preventing_sleep, Some(true));
+        assert_eq!(monitor.group(3).unwrap().preventing_sleep, Some(false));
+        let group = |id, hidden| {
+            monitor
+                .visible_group_figures(id, &Filter::default(), hidden)
+                .unwrap()
+                .preventing_sleep
+        };
+        assert_eq!(group(2, Hidden::default()), Some(true));
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        assert_eq!(group(2, apple), Some(false), "its holder is hidden");
+
+        let sort = Sort {
+            column: Column::PreventingSleep,
+            ascending: false,
+        };
+        let mut ids = Vec::new();
+        monitor.visible_groups(sort, &Filter::default(), Hidden::default(), &mut ids);
+        ids.truncate(2);
+        ids.sort_unstable();
+        assert_eq!(ids, [2, 4], "the ones preventing sleep come first");
+        let mut members = Vec::new();
+        monitor.visible_members(2, sort, &Filter::default(), &mut members);
+        assert_eq!(members[0], 4);
+
+        // Not read for a view that does not show it.
+        monitor.sample_sleep(false);
+        monitor.add_up();
+        assert_eq!(monitor.process(4).unwrap().preventing_sleep, None);
+        assert_eq!(monitor.group(2).unwrap().preventing_sleep, None);
+    }
+
+    #[test]
+    fn sleep_is_known_for_processes_of_every_user() {
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs {
+            sleep: true,
+            ..Needs::NONE
+        });
+        let me = std::process::id() as pid_t;
+        assert_eq!(monitor.process(me).unwrap().preventing_sleep, Some(false));
+        // launchd belongs to root and never holds one itself.
+        assert_eq!(monitor.process(1).unwrap().preventing_sleep, Some(false));
+    }
+
+    #[test]
     fn keeping_rates_keeps_cpu_figures_and_machine_shares() {
         let mut monitor = Monitor::new();
         let pid = std::process::id() as pid_t;
@@ -3401,6 +3493,7 @@ mod tests {
                 network_sent_rate: 0.0,
                 network_received_rate: 0.0,
                 power: 0.0,
+                preventing_sleep: None,
                 unreadable: 0,
                 measured: 0,
                 memory_readable: 0,
@@ -3466,6 +3559,7 @@ mod tests {
                 disk_bytes_read: 0,
                 disk_bytes_written: 0,
                 power: None,
+                preventing_sleep: None,
                 energy_nj: None,
                 readable: memory.is_some(),
                 seen: 0,

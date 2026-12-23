@@ -4,6 +4,7 @@
 //! Everything here works without root. For processes owned by another user
 //! the kernel refuses [`usage`], so callers must treat it as optional.
 
+use std::collections::HashSet;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::mem::{MaybeUninit, size_of};
 use std::ptr;
@@ -1313,27 +1314,129 @@ fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
     let key = cf_string(key)?;
     // SAFETY: `dictionary` is a CFDictionary and `key.0` is a CFString.
     let value = unsafe { CFDictionaryGetValue(dictionary, key.0) };
-    if value.is_null() {
+    u64::try_from(cf_i64(value)?).ok()
+}
+
+/// Assertion types that keep the system from sleeping, as `pmset -g
+/// assertions` names them. The display ones count too: "while the display is
+/// prevented from dimming, the system cannot go into idle sleep"
+/// (`<IOKit/pwr_mgt/IOPMLib.h>`). `NoIdleSleepAssertion` and
+/// `NoDisplaySleepAssertion` are the old names of the first two. The last two
+/// are not in the public header, but `pmset -g` counts them as preventing
+/// sleep.
+const SLEEP_ASSERTIONS: [&str; 8] = [
+    "PreventUserIdleSystemSleep",
+    "PreventUserIdleDisplaySleep",
+    "PreventSystemSleep",
+    "NetworkClientActive",
+    "NoIdleSleepAssertion",
+    "NoDisplaySleepAssertion",
+    "InternalPreventSleep",
+    "DenySystemSleep",
+];
+
+/// Fills `out` with the processes that own an active power assertion
+/// preventing system sleep, whoever owns the process. Returns false when
+/// macOS does not answer.
+pub fn processes_preventing_sleep(out: &mut HashSet<pid_t>) -> bool {
+    out.clear();
+    let mut raw: CFDictionaryRef = ptr::null();
+    // SAFETY: `raw` is a valid out-pointer; on success it holds a +1
+    // dictionary, or stays null when there are no assertions.
+    if unsafe { IOPMCopyAssertionsByProcess(&mut raw) } != 0 {
+        return false;
+    }
+    if raw.is_null() {
+        return true;
+    }
+    let by_process = Owned(raw);
+    let (Some(type_key), Some(level_key)) = (cf_string("AssertType"), cf_string("AssertLevel"))
+    else {
+        return false;
+    };
+    // SAFETY: the call returns a CFDictionary.
+    let count = usize::try_from(unsafe { CFDictionaryGetCount(by_process.0) }).unwrap_or(0);
+    let mut pids: Vec<CFTypeRef> = vec![ptr::null(); count];
+    let mut lists: Vec<CFTypeRef> = vec![ptr::null(); count];
+    // SAFETY: both buffers hold `count` pointers.
+    unsafe {
+        CFDictionaryGetKeysAndValues(by_process.0, pids.as_mut_ptr(), lists.as_mut_ptr());
+    }
+    for (pid, list) in pids.into_iter().zip(lists) {
+        // SAFETY: `list` is a live CoreFoundation object of the dictionary.
+        if list.is_null() || unsafe { CFGetTypeID(list) != CFArrayGetTypeID() } {
+            continue;
+        }
+        let Some(pid) = cf_i64(pid).and_then(|pid| pid_t::try_from(pid).ok()) else {
+            continue;
+        };
+        // SAFETY: `list` is a CFArray and the indices are within its count.
+        let prevents = (0..unsafe { CFArrayGetCount(list) }).any(|index| {
+            let assertion = unsafe { CFArrayGetValueAtIndex(list, index) };
+            // SAFETY: `assertion` is a live object of the array.
+            if assertion.is_null() || unsafe { CFGetTypeID(assertion) != CFDictionaryGetTypeID() } {
+                return false;
+            }
+            // SAFETY: `assertion` is a CFDictionary and the keys CFStrings.
+            let (kind, level) = unsafe {
+                (
+                    CFDictionaryGetValue(assertion, type_key.0),
+                    CFDictionaryGetValue(assertion, level_key.0),
+                )
+            };
+            cf_text(kind)
+                .is_some_and(|kind| assertion_prevents_sleep(&kind, cf_i64(level).unwrap_or(0)))
+        });
+        if prevents {
+            out.insert(pid);
+        }
+    }
+    true
+}
+
+/// Whether an assertion of this type and level keeps the system awake; level
+/// 0 is an assertion turned off.
+fn assertion_prevents_sleep(kind: &str, level: i64) -> bool {
+    level != 0 && SLEEP_ASSERTIONS.contains(&kind)
+}
+
+/// The text of a CFString, or `None` for null and other types.
+fn cf_text(value: CFTypeRef) -> Option<String> {
+    // SAFETY: a non-null `value` is a live CoreFoundation object.
+    if value.is_null() || unsafe { CFGetTypeID(value) != CFStringGetTypeID() } {
         return None;
     }
-    // SAFETY: both are plain CoreFoundation type IDs.
-    if unsafe { CFGetTypeID(value) } != unsafe { CFNumberGetTypeID() } {
+    let mut buffer = [0u8; 128];
+    // SAFETY: `value` is a CFString and `buffer` is writable for its length.
+    let copied = unsafe {
+        CFStringGetCString(
+            value,
+            buffer.as_mut_ptr().cast::<c_char>(),
+            buffer.len() as isize,
+            UTF8,
+        )
+    };
+    let text = CStr::from_bytes_until_nul(&buffer).ok()?;
+    (copied != 0).then(|| text.to_string_lossy().into_owned())
+}
+
+/// The value of a CFNumber, or `None` for null and other types.
+fn cf_i64(value: CFTypeRef) -> Option<i64> {
+    // SAFETY: a non-null `value` is a live CoreFoundation object.
+    if value.is_null() || unsafe { CFGetTypeID(value) != CFNumberGetTypeID() } {
         return None;
     }
     let mut number = 0i64;
-    // SAFETY: `value` is a CFNumber and `number` is writable for the
-    // 64-bit signed integer type requested.
-    let ok = unsafe {
+    // SAFETY: `value` is a CFNumber and `number` is writable for the 64-bit
+    // signed integer type requested.
+    let read = unsafe {
         CFNumberGetValue(
             value,
             K_CF_NUMBER_SINT64_TYPE,
             (&raw mut number).cast::<c_void>(),
         )
     };
-    if ok == 0 || number < 0 {
-        return None;
-    }
-    u64::try_from(number).ok()
+    (read != 0).then_some(number)
 }
 
 type CFTypeRef = *const c_void;
@@ -1381,6 +1484,7 @@ unsafe extern "C" {
         options: u32,
     ) -> CFTypeRef;
     fn IOObjectRelease(object: IOObject) -> c_int;
+    fn IOPMCopyAssertionsByProcess(assertions: *mut CFDictionaryRef) -> c_int;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -1391,6 +1495,22 @@ unsafe extern "C" {
         encoding: CFStringEncoding,
     ) -> CFStringRef;
     fn CFDictionaryGetValue(dictionary: CFDictionaryRef, key: CFStringRef) -> CFTypeRef;
+    fn CFDictionaryGetCount(dictionary: CFDictionaryRef) -> isize;
+    fn CFDictionaryGetKeysAndValues(
+        dictionary: CFDictionaryRef,
+        keys: *mut CFTypeRef,
+        values: *mut CFTypeRef,
+    );
+    fn CFArrayGetTypeID() -> usize;
+    fn CFArrayGetCount(array: CFTypeRef) -> isize;
+    fn CFArrayGetValueAtIndex(array: CFTypeRef, index: isize) -> CFTypeRef;
+    fn CFStringGetTypeID() -> usize;
+    fn CFStringGetCString(
+        string: CFStringRef,
+        buffer: *mut c_char,
+        size: isize,
+        encoding: CFStringEncoding,
+    ) -> u8;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFDictionaryGetTypeID() -> usize;
     fn CFNumberGetTypeID() -> usize;
@@ -1677,6 +1797,49 @@ mod tests {
             assert!(usage.disk.is_some());
             assert_eq!(usage.energy_nj, None);
             assert!(rejected.load(Ordering::Relaxed), "not tried again");
+        }
+    }
+
+    #[test]
+    fn only_active_sleep_assertions_count() {
+        for kind in SLEEP_ASSERTIONS {
+            assert!(assertion_prevents_sleep(kind, 255), "{kind}");
+            assert!(!assertion_prevents_sleep(kind, 0), "{kind} turned off");
+        }
+        for kind in ["InternalPreventSleep", "DenySystemSleep"] {
+            assert!(assertion_prevents_sleep(kind, 255), "{kind}");
+        }
+        for kind in ["UserIsActive", "BackgroundTask", "PreventDiskIdle", ""] {
+            assert!(!assertion_prevents_sleep(kind, 255), "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_process_prevents_sleep_while_it_holds_an_assertion() {
+        // `caffeinate -i` takes an idle sleep assertion and `-d` a display
+        // one; both end with the process, at the latest after five seconds.
+        for flag in ["-i", "-d"] {
+            let mut child = {
+                // Keep parallel orphan tests from inheriting a pipe end.
+                let _guard = crate::test_support::spawn_lock();
+                std::process::Command::new("/usr/bin/caffeinate")
+                    .args([flag, "-t", "5"])
+                    .spawn()
+                    .expect("spawn caffeinate")
+            };
+            let pid = child.id() as pid_t;
+            let mut pids = HashSet::new();
+            let mut listed = |expected: bool| {
+                (0..100).any(|_| {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    processes_preventing_sleep(&mut pids) && pids.contains(&pid) == expected
+                })
+            };
+            let held = listed(true);
+            let _ = child.kill();
+            let _ = child.wait();
+            assert!(held, "caffeinate {flag} is listed");
+            assert!(listed(false), "caffeinate {flag} is gone");
         }
     }
 

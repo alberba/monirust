@@ -50,9 +50,9 @@ No hex values appear in the code. If a future element needs a colour that has no
 | Role | Font | Weight | Size | Where |
 | --- | --- | --- | --- | --- |
 | Window title and subtitle | System (title bar) | System | System | "monirust" / "All Processes by App" |
-| Column header | System (header cell) | Regular | System | Name, % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Processes, PID |
+| Column header | System (header cell) | Regular | System | Name, % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep, Processes, PID |
 | Row name | `systemFont` | Regular | `systemFontSize` (13 pt) | Group and process names |
-| Row figure | `monospacedDigitSystemFont` | Regular | 13 pt | % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Processes, PID |
+| Row figure | `monospacedDigitSystemFont` | Regular | 13 pt | % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep, Processes, PID |
 | View selector | System segmented control | System | System | All, CPU, Memory, Disk, Network, Energy in the toolbar |
 | Summary label | `systemFont` | Regular | `smallSystemFontSize` (11 pt) | "System:", "Memory Used:", "Data Written:", "Sent/s:"… |
 | Summary value | `monospacedDigitSystemFont` | Regular | 11 pt | The figures next to them |
@@ -116,6 +116,7 @@ Window: 900 × 560 at first launch, minimum 480 × 300; size and position are re
 | Sent/s | Network | 72 | Right | Highest first |
 | Received/s | Network | 80 | Right | Highest first |
 | Power | Energy | 80 | Right | Highest first |
+| Preventing Sleep | Energy | 120 | Right | Yes first |
 | Processes | All, CPU, Memory, Disk, Network, Energy | 72 | Right | Highest first |
 | PID | All, CPU, Memory, Disk, Network, Energy | 64 | Right | Highest first |
 
@@ -138,11 +139,11 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 | Memory | Name, Memory, Compressed Memory, Processes, PID | physical memory, memory used, cached files, swap used; memory pressure history graph |
 | Disk | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | data read/s, data written/s, data read, data written; disk throughput history graph |
 | Network | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | whole-machine data sent and received per second and in total; network rate history graph |
-| Energy | Name, Power, Processes, PID | processes and apps |
+| Energy | Name, Power, Preventing Sleep, Processes, PID | processes and apps |
 
 - Adding a view is adding its columns, any panels and history graphs it needs and one entry in `VIEWS`; the existing views do not change.
 - Switching views keeps the selection, expanded groups, scroll position and search. The outline's columns and sort descriptor are replaced in place, never reloaded. Switching views starts the view's graphs empty.
-- Each view reads only the figures it shows: All reads exactly today's per-process and machine CPU and memory figures (plus the memory pressure level sampled with the memory figures); CPU adds CPU Time, Threads and the machine thread count; Memory adds Compressed Memory and the machine memory figures, with memory pressure only while shown; Disk adds per-process disk bytes and rates and the machine block-storage figures, with the disk counters read only while shown; Network reads per-process network counters and whole-machine interface counters, and no other view reads network counters; Energy reads the per-process energy counter, and no other view asks the kernel for it.
+- Each view reads only the figures it shows: All reads exactly today's per-process and machine CPU and memory figures (plus the memory pressure level sampled with the memory figures); CPU adds CPU Time, Threads and the machine thread count; Memory adds Compressed Memory and the machine memory figures, with memory pressure only while shown; Disk adds per-process disk bytes and rates and the machine block-storage figures, with the disk counters read only while shown; Network reads per-process network counters and whole-machine interface counters, and no other view reads network counters; Energy reads the per-process energy counter and the list of power assertions, and no other view asks for either.
 - Group rows sum the readable members for every figure shown, as before; the sorting and displayed totals count only the members the visibility options leave in and ignore the search text.
 - Swap is a whole-machine figure in the Memory panel; macOS does not publish it per process.
 - Compressed Memory is per process where macOS lets monirust read it (through a task name port), and "—" elsewhere. If it cannot be read for any process, the column is left out.
@@ -150,6 +151,7 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 - Network per-process figures come from Apple's private `NetworkStatistics.framework`, the one Activity Monitor and `nettop` use, loaded at runtime with `dlopen`/`dlsym`. Every function and key is resolved before any call; if the framework or any symbol is missing, nothing is called and the per-process columns show "—" while the machine figures stay visible. The manager is created only while the Network view is shown and the window is visible, and torn down when the user leaves the view or the window is hidden; its callbacks check a dead flag and are drained before teardown. A query waits at most 250 ms on the main thread; after a timeout the manager is dropped and recreation is skipped for five refreshes (~10 s) while per-process figures show "—", so a stalled framework cannot freeze the UI on every tick. Traffic is attributed by PID and process identity so a reused PID is never credited with another process's bytes; closed connections seen while the view is open stay in the process's total. An unprivileged manager reports only the current user's sockets: a PID absent from the snapshot reads as 0 only when the process belongs to the current user (it simply has no connections); another user's process stays "—" and counts as unreadable in the group tooltip, like the other views. Machine totals come from the public `net.link.generic` MIB (`ifmibdata`, whose 64-bit `if_data64` counters do not wrap at 4 GB like `getifaddrs`'s 32-bit `if_data`), excluding loopback.
 - Power is a process's average over the last interval, in watts: the change in the kernel's cumulative energy counter (`ri_energy_nj` from `proc_pid_rusage`, flavor `RUSAGE_INFO_V6`) divided by the time elapsed. It is real processor energy, not Activity Monitor's Energy Impact, a private score that cannot be reproduced. It shows "—" for other users' processes, and wherever the counter reads zero: Intel Macs do not count energy per process, so zero there means unknown, not 0 W. A macOS that does not know the V6 flavor is read through V4, so every other figure keeps working.
 - Power sorts by the figure shown, to a hundredth of a watt, and ties keep name order. Most processes draw a few milliwatts, and sorting them by what the table rounds away would shuffle rows that read the same.
+- Preventing Sleep is Yes or No, from one `IOPMCopyAssertionsByProcess` call per sample (public IOKit): Yes when the process owns an active assertion that keeps the system awake, by the owning PID `pmset -g assertions` lists. The types that count are `PreventUserIdleSystemSleep`, `PreventUserIdleDisplaySleep`, `PreventSystemSleep`, `NetworkClientActive`, the two older names `NoIdleSleepAssertion` and `NoDisplaySleepAssertion`, and `InternalPreventSleep` and `DenySystemSleep`, which are not in Apple's public header but which `pmset -g` counts as preventing sleep. Display assertions count because Apple documents that the system cannot go into idle sleep while the display is kept on. A group says Yes if any visible member does. macOS answers for every user's processes, so rows whose Power is "—" still say Yes or No; the column is "—" only if the call fails.
 - The first Energy sample at launch, after a pause or view switch, or for a new process or a reused PID is a baseline: Power shows "—" until the next sample.
 - The first Disk or Network sample at launch, after a pause or view switch, or for a new process is a baseline: totals show, rates show "—" and the graph records a gap; the next full interval measures the rate.
 
@@ -157,8 +159,8 @@ Six views of the same processes, chosen from the toolbar's segmented control, Vi
 
 `NSOutlineView`, full-width style, alternating rows, single selection, view-based cells (`NSTableCellView` with a text field, plus an image view in the name column). Its columns depend on the view (see Views).
 
-- **Group row:** disclosure triangle, icon, name, summed % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, process count. PID is blank.
-- **Process row:** indented under its group, no icon, name, its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
+- **Group row:** disclosure triangle, icon, name, summed % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep, process count. PID is blank.
+- **Process row:** indented under its group, no icon, name, its own % CPU, CPU Time, Threads, Memory, Compressed Memory, Bytes Written, Bytes Read, Write/s, Read/s, Sent Bytes, Received Bytes, Sent/s, Received/s, Power, Preventing Sleep and PID. Process count is blank. A process left behind by a closed app appends ` — Abandoned` to its name in the same style, and carries the reason as its tooltip instead of its executable path.
 - **Undisclosed figures:** "—" in secondary text. A group whose members are only partly readable shows the sum of the readable ones; its name carries a tooltip saying how many were left out. A process name carries its executable path as a tooltip.
 - **Updates:** rows are removed, moved and inserted, never reloaded, so selection, expanded groups and scroll position survive every refresh and every re-sort. Only the text of loaded rows whose rounded figures changed is rewritten.
 
@@ -260,7 +262,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Put figures in monospaced digits, aligned right, rounded to what is shown.
 - Show "—" when macOS does not disclose a figure; never show 0 for unknown.
 - Keep the user's place: selection, expanded groups and scroll position survive refreshes and view switches.
-- Name things as Activity Monitor does (% CPU, CPU Time, Memory, Compressed Memory, Threads, Processes, PID, Quit, Force Quit) so nothing needs learning.
+- Name things as Activity Monitor does (% CPU, CPU Time, Memory, Compressed Memory, Threads, Preventing Sleep, Processes, PID, Quit, Force Quit) so nothing needs learning.
 - Decide whether an app is Apple's from its code signature, not from where it is installed.
 - Confirm before quitting anything, and say plainly what Force Quit loses.
 - Stop sampling whenever the window cannot be seen.
@@ -271,7 +273,7 @@ monirust (About, Check for Updates…, Check for Updates Automatically, Services
 - Give every graph a reading on every timer tick and let the graph's kind turn a stale source into a gap, so all graphs keep the same columns.
 - Start a graph from a zero baseline at the left edge instead of a vertical cliff, and bridge gaps by linear interpolation.
 - Read disk counters only in the Disk view, show cumulative bytes from the kernel and rates from consecutive samples, and show "—" on a baseline instead of averaging over a pause or a view switch.
-- Read the energy counter only in the Energy view, and treat a zero counter as undisclosed.
+- Read the energy counter and the power assertions only in the Energy view, and treat a zero counter as undisclosed.
 - Load the private NetworkStatistics framework defensively, call nothing when a symbol is missing, and tear its manager and callbacks down when the Network view is left or the window is hidden.
 
 ### Don't
@@ -355,7 +357,7 @@ Where each part of this reference lives in the code:
 | Menu bar | `src/app/menu.rs` |
 | Abandoned detection, reasons, ignored list | `src/abandoned.rs` |
 | Bundle identifier resolution | `src/bundle.rs` |
-| Process environment and descriptor reads; process resource counters, including disk bytes and energy; IOKit block-storage and machine network reads | `src/sys.rs` |
+| Process environment and descriptor reads; process resource counters, including disk bytes and energy; IOKit block-storage and power assertion reads; machine network reads | `src/sys.rs` |
 | Per-process network counters (private NetworkStatistics framework) | `src/nstat.rs` |
 | View definitions: columns, panels, graphs, sampling needs (All, CPU, Memory, Disk, Network, Energy) | `src/views.rs` |
 | History ring buffer and graph specs | `src/history.rs` |
