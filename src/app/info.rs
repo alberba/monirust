@@ -13,7 +13,9 @@ use block2::RcBlock;
 use libc::pid_t;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
+use monirust::known::{self, Known};
 use monirust::lang::Text;
+use monirust::manual;
 use monirust::monitor::{Filter, GroupId, Needs, ProjectId};
 use monirust::sys::{self, Identity};
 use monirust::texts;
@@ -26,8 +28,8 @@ use objc2_app_kit::{
     NSTextField, NSView, NSWindow, NSWindowStyleMask, NSWorkspace,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSArray, NSBundle, NSDate, NSDateFormatter, NSDateFormatterStyle, NSPoint,
-    NSRect, NSSize, NSString, NSURL, ns_string,
+    MainThreadMarker, NSArray, NSBundle, NSDate, NSDateFormatter, NSDateFormatterStyle,
+    NSOperationQueue, NSPoint, NSRect, NSSize, NSString, NSURL, ns_string,
 };
 
 use super::controller::Controller;
@@ -76,6 +78,8 @@ pub struct Sheet {
     title_view: Retained<NSView>,
     subtitle_view: Retained<NSView>,
     fields_height: f64,
+    /// The field that waits for the system manual, and its label.
+    from_manual: Option<(Retained<NSTextField>, Retained<NSTextField>)>,
     quit_button: Retained<NSButton>,
     sections: Vec<SectionRefs>,
     finder_path: Option<String>,
@@ -123,6 +127,8 @@ struct FieldData {
     value: String,
     live: Option<LiveField>,
     numeric: bool,
+    /// A sentence, which wraps between words.
+    prose: bool,
 }
 
 struct SectionData {
@@ -137,6 +143,8 @@ struct Content {
     target: Target,
     finder_path: Option<String>,
     exit_message: Text,
+    /// Program to look up in the system manual.
+    ask_manual: Option<String>,
 }
 
 thread_local! {
@@ -273,6 +281,7 @@ fn open(controller: &Controller, row: Row) {
     let Some(content) = build_content(controller, row) else {
         return;
     };
+    let ask_manual = content.ask_manual.clone();
     let sheet = build_sheet(controller, content, row);
     let id = sheet.id;
     let sheet_window = sheet.window.clone();
@@ -291,6 +300,39 @@ fn open(controller: &Controller, row: Row) {
         });
     });
     window.beginSheet_completionHandler(&sheet_window, Some(&handler));
+    if let Some(name) = ask_manual {
+        read_manual(id, name);
+    }
+}
+
+/// Looks `name` up in the system manual, off the main thread, and shows the
+/// answer in sheet `id` if it is still open.
+fn read_manual(id: u64, name: String) {
+    std::thread::spawn(move || {
+        let answer = manual::describe(&name).map_or_else(
+            || texts::NOT_KNOWN.to_string(),
+            |found| texts::manual_says(found.text, found.page),
+        );
+        let on_main = RcBlock::new(move || {
+            let Some(mtm) = MainThreadMarker::new() else {
+                return;
+            };
+            let Some(controller) = NSApplication::sharedApplication(mtm)
+                .delegate()
+                .and_then(|delegate| delegate.downcast::<Controller>().ok())
+            else {
+                return;
+            };
+            controller.info_mut(|slot| {
+                if let Some(sheet) = slot.as_mut().filter(|sheet| sheet.id == id) {
+                    sheet.show_manual(&answer);
+                }
+            });
+        });
+        // SAFETY: the block owns only text; the queue copies it and runs it
+        // on the main thread.
+        unsafe { NSOperationQueue::mainQueue().addOperationWithBlock(&on_main) };
+    });
 }
 
 /// Sends the Close action to the sheet.
@@ -583,6 +625,11 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 .project
                 .and_then(|id| state.monitor.project(id))
                 .map_or_else(|| MISSING.to_owned(), |project| project.name.clone());
+            let of_macos = group.is_some_and(|group| group.kind() == Kind::System);
+            let (what_it_does, ask_manual) = of_macos
+                .then(|| what_it_does(process.known, pid, &process.name, path.as_deref()))
+                .unzip();
+            let ask_manual = ask_manual.flatten();
             let holds = matches!(row, Row::Holder(_));
             let mut sections = vec![
                 SectionData {
@@ -591,7 +638,14 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                         field(texts::NAME, process.display_name().to_owned()),
                         number(texts::PID, pid.to_string()),
                         field(texts::APP, app_name),
-                        field(texts::PROJECT, project),
+                        field(
+                            if of_macos {
+                                texts::AREA
+                            } else {
+                                texts::PROJECT
+                            },
+                            project,
+                        ),
                         field(texts::PARENT_PROCESS, parent),
                         field(texts::RESPONSIBLE_PROCESS, responsible),
                         field(texts::USER, user),
@@ -637,6 +691,12 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 let branch = field(texts::BRANCH, branch.to_owned());
                 sections[0].fields.insert(4, branch);
             }
+            if let Some(text) = what_it_does {
+                // After the name.
+                let mut what_it_does = field(texts::WHAT_IT_DOES, text.to_string());
+                what_it_does.prose = true;
+                sections[0].fields.insert(1, what_it_does);
+            }
             if holds {
                 sections.push(usage_section(texts::USAGE_WITH_STARTED));
             }
@@ -647,29 +707,40 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 target,
                 finder_path,
                 exit_message: texts::PROCESS_EXITED,
+                ask_manual,
             })
         }
         Row::Project(id) => {
             let project = state.monitor.project(id)?;
             let app = state.monitor.group(project.group)?.name.clone();
-            let folder = project.repository.folder.clone();
+            let folder = project
+                .repository()
+                .map(|repository| repository.folder.clone());
+            let mut identity = vec![
+                field(texts::NAME, project.name.clone()),
+                field(texts::APP, app),
+            ];
+            if let Some(folder) = &folder {
+                identity.push(field(texts::FOLDER, folder.clone()));
+            }
             Some(Content {
                 title: project.name.clone(),
-                subtitle: texts::PROJECT.to_string(),
+                subtitle: match project.area() {
+                    Some(_) => texts::AREA,
+                    None => texts::PROJECT,
+                }
+                .to_string(),
                 sections: vec![
                     SectionData {
                         title: texts::IDENTITY,
-                        fields: vec![
-                            field(texts::NAME, project.name.clone()),
-                            field(texts::APP, app),
-                            field(texts::FOLDER, folder.clone()),
-                        ],
+                        fields: identity,
                     },
                     usage_section(texts::USAGE),
                 ],
                 target: Target::Project { id },
-                finder_path: Some(folder),
+                finder_path: folder,
                 exit_message: texts::PROCESSES_EXITED,
+                ask_manual: None,
             })
         }
         Row::Group(id) => {
@@ -729,8 +800,24 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 target,
                 finder_path,
                 exit_message,
+                ask_manual: None,
             })
         }
+    }
+}
+
+/// What to say a macOS process does, and the program to look up in the system
+/// manual when there is no explanation of ours.
+fn what_it_does(
+    known: Option<&Known>,
+    pid: pid_t,
+    name: &str,
+    path: Option<&str>,
+) -> (Text, Option<String>) {
+    match known {
+        Some(known) => (known.text, None),
+        None if known::is_apples(pid, name, path) => (texts::READING_MANUAL, Some(name.to_owned())),
+        None => (texts::NOT_KNOWN, None),
     }
 }
 
@@ -753,6 +840,7 @@ fn field(label: Text, value: String) -> FieldData {
         value,
         live: None,
         numeric: false,
+        prose: false,
     }
 }
 
@@ -762,6 +850,7 @@ fn number(label: Text, value: String) -> FieldData {
         value,
         live: None,
         numeric: true,
+        prose: false,
     }
 }
 
@@ -771,6 +860,7 @@ fn live(label: Text, live: LiveField) -> FieldData {
         value: String::new(),
         live: Some(live),
         numeric: true,
+        prose: false,
     }
 }
 
@@ -904,31 +994,10 @@ impl Sheet {
     /// already attached the resize is applied to the attached window.
     fn show_exit_status(&mut self, message: &str) {
         self.status.setStringValue(&NSString::from_str(message));
-        let new_fields_height = self.fields_height + STATUS_BAND;
-        self.fields_height = new_fields_height;
-        let max_fields_height = MAX_HEIGHT - BUTTON_AREA;
-        let scrolls = new_fields_height > max_fields_height;
-        let visible_fields_height = if scrolls {
-            max_fields_height
-        } else {
-            new_fields_height
-        };
-        let total_height = visible_fields_height + BUTTON_AREA;
-
-        self.document
-            .setFrameSize(NSSize::new(WIDTH, new_fields_height));
-        self.scroll.setFrame(NSRect::new(
-            NSPoint::new(0.0, BUTTON_AREA),
-            NSSize::new(WIDTH, visible_fields_height),
-        ));
-        self.scroll.setHasVerticalScroller(scrolls);
-        if scrolls {
-            let clip = self.scroll.contentView();
-            clip.scrollToPoint(NSPoint::new(
-                0.0,
-                (new_fields_height - max_fields_height).max(0.0),
-            ));
-            self.scroll.reflectScrolledClipView(&clip);
+        self.grow(STATUS_BAND);
+        let new_fields_height = self.fields_height;
+        if new_fields_height > MAX_HEIGHT - BUTTON_AREA {
+            self.scroll_to(0.0);
         }
         self.title_view.setFrameOrigin(NSPoint::new(
             MARGIN,
@@ -943,6 +1012,63 @@ impl Sheet {
             NSSize::new(WIDTH - 2.0 * MARGIN, STATUS_HEIGHT),
         ));
         self.status.setHidden(false);
+    }
+
+    /// Shows what the system manual said in the field that waits for it.
+    fn show_manual(&mut self, answer: &str) {
+        let Some((label, value)) = self.from_manual.take() else {
+            return;
+        };
+        value.setStringValue(&NSString::from_str(answer));
+        let row = value.frame();
+        let height = text_height(&value, VALUE_WIDTH).max(row.size.height);
+        let added = height - row.size.height;
+        if added <= 0.0 {
+            return;
+        }
+        // Frames count from the bottom: what is above the row moves up.
+        for view in self.document.subviews() {
+            let origin = view.frame().origin;
+            if origin.y > row.origin.y {
+                view.setFrameOrigin(NSPoint::new(origin.x, origin.y + added));
+            }
+        }
+        for field in [label, value] {
+            field.setFrameSize(NSSize::new(field.frame().size.width, height));
+        }
+        let from_top = self.scrolled();
+        self.grow(added);
+        self.scroll_to(from_top);
+    }
+
+    /// How far down the fields are scrolled.
+    fn scrolled(&self) -> f64 {
+        let visible = self.scroll.contentView().bounds();
+        self.fields_height - visible.size.height - visible.origin.y
+    }
+
+    /// Scrolls so that `from_top` of the fields is hidden above.
+    fn scroll_to(&self, from_top: f64) {
+        let clip = self.scroll.contentView();
+        let below = self.fields_height - self.scroll.frame().size.height;
+        clip.scrollToPoint(NSPoint::new(0.0, (below - from_top).max(0.0)));
+        self.scroll.reflectScrolledClipView(&clip);
+    }
+
+    /// Makes room for `added` more height of fields, up to the maximum height
+    /// of the sheet.
+    fn grow(&mut self, added: f64) {
+        self.fields_height += added;
+        let visible_height = self.fields_height.min(MAX_HEIGHT - BUTTON_AREA);
+        let total_height = visible_height + BUTTON_AREA;
+        self.document
+            .setFrameSize(NSSize::new(WIDTH, self.fields_height));
+        self.scroll.setFrame(NSRect::new(
+            NSPoint::new(0.0, BUTTON_AREA),
+            NSSize::new(WIDTH, visible_height),
+        ));
+        self.scroll
+            .setHasVerticalScroller(self.fields_height > visible_height);
         self.content_view
             .setFrameSize(NSSize::new(WIDTH, total_height));
         self.window.setContentSize(NSSize::new(WIDTH, total_height));
@@ -1000,6 +1126,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
 
     let mut sections_refs = Vec::with_capacity(content.sections.len());
     let mut live_fields = Vec::new();
+    let mut from_manual = None;
     for (section_index, section) in content.sections.iter().enumerate() {
         if section_index > 0 {
             top += SECTION_GAP - ROW_GAP;
@@ -1022,11 +1149,17 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
                 top += ROW_GAP;
             }
             let value = value_field(&data.value, data.live.is_some(), data.numeric, mtm);
+            if data.prose {
+                value.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
+            }
             let value_height = text_height(&value, VALUE_WIDTH);
             let label = label_field(data.label.get(), mtm);
             label.setAlignment(NSTextAlignment::Right);
             label.setFont(Some(&system_font(12.0, unsafe { NSFontWeightRegular })));
             label.setTextColor(Some(&NSColor::secondaryLabelColor()));
+            if data.prose && content.ask_manual.is_some() {
+                from_manual = Some((label.clone(), value.clone()));
+            }
             let row_height = value_height.max(17.0);
             placed.push(Placed {
                 view: as_view(label),
@@ -1205,6 +1338,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         title_view,
         subtitle_view,
         fields_height,
+        from_manual,
         quit_button,
         sections: sections_refs,
         finder_path: content.finder_path,
@@ -1282,6 +1416,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_manual_is_asked_for_only_without_an_explanation_of_ours() {
+        let says = |name: &str, path: &str| {
+            let known = known::find(50, name, Some(path));
+            let (text, ask_manual) = what_it_does(known, 50, name, Some(path));
+            (text.en, ask_manual)
+        };
+        let (text, ask_manual) = says("securityd", "/usr/sbin/securityd");
+        assert_ne!(text, texts::READING_MANUAL.en);
+        assert_eq!(ask_manual, None);
+        assert_eq!(
+            says("lampd", "/usr/libexec/lampd"),
+            (texts::READING_MANUAL.en, Some("lampd".to_owned()))
+        );
+        // The manual says nothing about a program that is not Apple's.
+        assert_eq!(
+            says("securityd", "/opt/securityd"),
+            (texts::NOT_KNOWN.en, None)
+        );
+    }
+
+    #[test]
     fn sheet_needs_cover_the_usage_fields_it_shows() {
         let needs = needs();
         assert!(needs.cpu && needs.cpu_time && needs.memory);
@@ -1298,6 +1453,8 @@ mod tests {
             texts::PID,
             texts::APP,
             texts::PROJECT,
+            texts::AREA,
+            texts::WHAT_IT_DOES,
             texts::BRANCH,
             texts::PARENT_PROCESS,
             texts::RESPONSIBLE_PROCESS,

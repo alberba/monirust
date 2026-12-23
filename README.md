@@ -67,6 +67,9 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   processes working in the same Git repository share a row of their own, with
   their total, each tool with the helpers it started folded into its row. [How
   projects are found](#projects-inside-an-app).
+- **Understand what macOS is doing.** The system's own processes are gathered by
+  what they do, and more than 200 of them say it in one plain sentence. [How
+  macOS processes are explained](#what-macos-processes-do).
 - **Look at one resource at a time.** All keeps today's table; CPU adds CPU
   Time, Threads and the machine's thread count; Memory adds Compressed Memory
   and the machine's memory figures; Disk adds Bytes Written and Bytes Read per
@@ -313,8 +316,9 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | --- | --- |
 | Switch views | The centred All / CPU / Memory / Disk / Network / Energy selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy (⌘1 to ⌘6) |
 | See an app's processes and projects | Click the disclosure triangle; a project has its own, and so does a process that started others in it |
+| See what a macOS process does | Open the **macOS** group and an area in it, then leave the pointer on the process, or use Get Info |
 | Sort | Click a column header; click again to reverse |
-| Filter | ⌘F, then type part of a name (a process also answers to its executable's and to the branch it shows, and a project to its own) or a PID |
+| Filter | ⌘F, then type part of a name (a process also answers to its executable's and to the branch it shows, and a project or an area of macOS to its own) or a PID |
 | Hide macOS processes or Apple apps | View › Hide macOS Processes / Hide Apple Apps, or the toolbar's filter control |
 | Get info on a process, project or app | Select it, then ⌘I, double-click it, or choose "Get Info" in the right-click menu or View menu |
 | Search the Web for a process or app | Select it, then View › Search the Web for “name” (⇧⌘G) or the right-click menu |
@@ -342,7 +346,8 @@ hidden. Hidden rows stay hidden while searching.
 
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
-the processes that keep your session running. Quitting a project lists its
+the processes that keep your session running, and neither can one of its areas.
+Quitting a project lists its
 processes in the confirmation and closes those alone: the app itself keeps
 running. Quitting a process that holds others in its row quits that process
 alone, and the confirmation says so.
@@ -369,7 +374,9 @@ same confirmation as the toolbar and menu). On an app row the sheet describes
 the bundle: path, version, signature, number of processes and summed usage,
 matching the row's visible members and naming any members the hide option
 leaves out. On a project row it shows the project's name, app, folder, number
-of processes and summed usage. A process that holds others shows both its own
+of processes and summed usage, and on an area of macOS the same without a
+folder. A macOS process also says [what it does](#what-macos-processes-do). A
+process that holds others shows both its own
 usage and the total. Values are selectable; what macOS does not disclose, such as
 another user's arguments, shows "—". If the process or app exits while the
 sheet is open, it says so and keeps the last values readable. Only one sheet
@@ -467,7 +474,7 @@ cargo run --release --bin monirust-cli -- quit <token>
 | --- | --- |
 | `list` (default) | Today's table and flags, plus `--json`. |
 | `summary` | Whole-machine CPU, memory and swap. |
-| `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage and the launch item that started it, if any. |
+| `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage, the launch item that started it, if any, and what it does if it is one of macOS's. |
 | `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed or running from temporary folders, Downloads or hidden directories, each with its reasons. |
 | `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, standalone processes whose parent app or terminal exited and whose responsible process is gone, groups of identical leftover standalone processes (same executable path and arguments, also meeting another reason), and heavy idle standalone processes (never app processes). |
 | `launch-items` | Launch agents and daemons from the Library property lists: label, defining file, program, signer, loaded/running state and PID, and reasons when the program is missing, unsigned or flagged by `unknown`. |
@@ -480,7 +487,7 @@ Every command accepts `--json`; each object carries `"schema_version": 1` and
 the folder of its project, or `null`. `branch` is the one it works on, when its
 project has processes in several worktrees, and `held_by` the PID of the process
 whose row it is folded into; both are `null` otherwise. Each group lists its `projects` with their
-totals. Usage errors under
+totals, and the macOS group its `areas`; `area` is that of a macOS process. Usage errors under
 `--json` also print JSON with a non-zero exit. `quit` names processes by the
 token the JSON gives them (`PID:START_NS`, so a reused PID is never hit); a
 bare PID is accepted only with `--dry-run`. It asks regular apps to quit
@@ -597,8 +604,8 @@ column sorts each of the two blocks.
   commit if none is checked out. A folded process shows it only if it differs. It
   can take about ten seconds to notice a change.
 - **What stays outside.** The app's own main process, always, and any process
-  with no repository. The **macOS** group and programs outside any app have no
-  projects.
+  with no repository. Programs outside any app have no projects, and the
+  **macOS** group has [areas](#what-macos-processes-do) instead.
 - **Names.** Two repositories with the same name in one app show their parent
   folder too: `api (acme)` and `api (globex)`.
 - **Your home folder is not a project**, even if it is a Git repository, as with
@@ -613,6 +620,39 @@ whose main repository is there shows no branch. It
 finds repositories by reading a few small files and never runs `git`. If your
 home folder is reached through a symbolic link, both of its paths are treated as
 home.
+
+### What macOS processes do
+
+macOS runs hundreds of processes of its own, with names like `rapportd` or
+`cfprefsd`. The **macOS** group gathers them by what they do: Search, Siri and
+Apple Intelligence, Photos, Sound and Media, iCloud and Apple Account, Contacts,
+Calls and Calendar, Network, Security and Privacy, Desktop and Windows, Files and
+Disks, Devices, Location and Find My, Diagnostics, and System. Each area is a row
+with its totals, sorted, opened and searched like a project, and together they
+add up to the group.
+
+- **One sentence each.** The tooltip of a known process and its Get Info say what
+  it does, in the language of the window. The sentences come with monirust;
+  nothing is looked up online.
+- **Never a guess.** Each one was written from a page somebody published: the
+  system manual, Apple's site or another public source, noted beside it in
+  `src/known/entries.rs`. A process without such a page goes to
+  **Other**, always the last row.
+- **Extensions, by their kind.** Widgets, wallpapers, System Settings panels and
+  other extensions of macOS declare what they extend in their own bundle. One
+  without a sentence of its own gets that of its kind, such as “Adds a panel to
+  System Settings”, and no more. The kinds and their sources are in
+  `src/known/extensions.rs`.
+- **The rest, from the manual.** For a process monirust does not explain, Get
+  Info looks for its page in the manual that comes with macOS and quotes it, in
+  English. If there is none, or it says nothing useful, it says the process is
+  not known.
+- **Only Apple's own.** The file has to be in a folder macOS protects, so another
+  program that takes the name of a system process is not explained as if it were
+  it.
+
+monirust does not say whether a process should be running or how much it should
+use.
 
 ## How processes are named
 

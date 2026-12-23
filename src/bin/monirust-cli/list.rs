@@ -21,11 +21,12 @@ monirust.
 Flags:
   --cpu          sort by CPU instead of memory
   --expand       list the projects and processes inside each group (human output);
-                 in a project, under each process those it started, in its total
+                 in a project, under each process those it started, in its total;
+                 the macOS group has areas (what its processes do), not projects
   --top N        show only the first N groups
   --filter TEXT  show only groups and processes whose name contains TEXT;
-                 a process matches by the name shown, its executable, project
-                 or branch
+                 a process matches by the name shown, its executable, project,
+                 branch or area of macOS
   --hide-macos   hide the macOS group
   --hide-apple   hide apps signed by Apple
   --json         print JSON instead of the table
@@ -33,16 +34,20 @@ Flags:
 JSON (--json), schema_version 1:
   groups[]        name, kind (app|system|other), bundle, process_count,
                   unreadable, cpu_percent (null when unreadable), memory_bytes
-                  (null when unreadable), projects[], processes[]
+                  (null when unreadable), projects[], areas[],
+                  processes[]
   projects[]      name, path (its repository; unique in the group),
                   process_count, unreadable, cpu_percent, memory_bytes
+  areas[]         what the processes of the macOS group do; empty in others:
+                  name, process_count, unreadable, cpu_percent, memory_bytes
   processes[]     token, pid, name (executable), display_name (the name shown:
                   the script, tool or role it runs, else the executable),
                   start_time, cpu_percent, memory_bytes (its own), project
                   (path of its project, or null), branch (checked out where it
                   works, or the short commit; null unless its project has
                   processes in several worktrees), held_by (pid of the process
-                  of that project it comes from, or null)
+                  of that project it comes from, or null), area (name of its
+                  area in the macOS group, or null)
   totals          processes, groups (whole machine, matching the footer)
   token           \"PID:START_NS\"; pass it to inspect or quit.
   On error: schema_version, error (usage), message.
@@ -140,6 +145,7 @@ pub fn run(args: &[String]) -> i32 {
                     let start_ns =
                         monirust::sys::short_info(process.pid).and_then(|info| info.start_ns);
                     let (token, start_time) = token_and_time(process.pid, start_ns);
+                    let project = process.project.and_then(|id| monitor.project(id));
                     Json::object([
                         ("token", token),
                         ("pid", Json::UInt(process.pid as u64)),
@@ -151,10 +157,9 @@ pub fn run(args: &[String]) -> i32 {
                         (
                             "project",
                             Json::opt_string(
-                                process
-                                    .project
-                                    .and_then(|id| monitor.project(id))
-                                    .map(|project| project.repository.folder.clone()),
+                                project
+                                    .and_then(|project| project.repository())
+                                    .map(|repository| repository.folder.clone()),
                             ),
                         ),
                         (
@@ -164,6 +169,14 @@ pub fn run(args: &[String]) -> i32 {
                         (
                             "held_by",
                             Json::opt_u64(process.holder.map(|pid| pid as u64)),
+                        ),
+                        (
+                            "area",
+                            Json::opt_string(
+                                project
+                                    .and_then(|project| project.area())
+                                    .map(|area| area.name().to_string()),
+                            ),
                         ),
                     ])
                 })
@@ -176,25 +189,34 @@ pub fn run(args: &[String]) -> i32 {
                 options.hidden,
                 &mut children,
             );
-            let projects = children
-                .iter()
-                .filter_map(|&child| {
-                    let Member::Project(id) = child else {
-                        return None;
-                    };
-                    let project = monitor.project(id)?;
-                    let figures =
-                        monitor.visible_project_figures(id, &options.filter, options.hidden)?;
-                    Some(Json::object([
-                        ("name", Json::string(&project.name)),
-                        ("path", Json::string(&project.repository.folder)),
-                        ("process_count", Json::UInt(figures.members as u64)),
-                        ("unreadable", Json::UInt(figures.unreadable as u64)),
-                        ("cpu_percent", percent_json(figures.readable_cpu())),
-                        ("memory_bytes", Json::opt_u64(figures.readable_memory())),
-                    ]))
-                })
-                .collect::<Vec<_>>();
+            let mut projects = Vec::new();
+            let mut areas = Vec::new();
+            for &child in &children {
+                let Member::Project(id) = child else {
+                    continue;
+                };
+                let Some((project, figures)) = monitor
+                    .project(id)
+                    .zip(monitor.visible_project_figures(id, &options.filter, options.hidden))
+                else {
+                    continue;
+                };
+                let mut row = vec![("name", Json::string(&project.name))];
+                if let Some(repository) = project.repository() {
+                    row.push(("path", Json::string(&repository.folder)));
+                }
+                row.extend([
+                    ("process_count", Json::UInt(figures.members as u64)),
+                    ("unreadable", Json::UInt(figures.unreadable as u64)),
+                    ("cpu_percent", percent_json(figures.readable_cpu())),
+                    ("memory_bytes", Json::opt_u64(figures.readable_memory())),
+                ]);
+                if project.area().is_some() {
+                    areas.push(Json::object(row));
+                } else {
+                    projects.push(Json::object(row));
+                }
+            }
             objects.push(Json::object([
                 ("name", Json::string(&group.name)),
                 ("kind", Json::string(kind_id(group.kind()))),
@@ -207,6 +229,7 @@ pub fn run(args: &[String]) -> i32 {
                 ("cpu_percent", percent_json(figures.readable_cpu())),
                 ("memory_bytes", Json::opt_u64(figures.readable_memory())),
                 ("projects", Json::Array(projects)),
+                ("areas", Json::Array(areas)),
                 ("processes", Json::Array(processes)),
             ]));
         }
