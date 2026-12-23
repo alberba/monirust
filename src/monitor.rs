@@ -16,7 +16,9 @@ use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
 use crate::nstat::{NetworkStatistics, ProcessTraffic};
 use crate::signature::{Signature, SignatureCache};
-use crate::sys::{self, CpuTicks, DiskStats, Identity, MemoryPressure, MemoryStats, NetworkTotals};
+use crate::sys::{
+    self, Battery, CpuTicks, DiskStats, Identity, MemoryPressure, MemoryStats, NetworkTotals,
+};
 
 /// Stable for the life of a group; never reused.
 pub type GroupId = u64;
@@ -290,6 +292,17 @@ pub struct NetworkSummary {
     pub received_rate: Option<f32>,
 }
 
+/// Power of the processes macOS discloses it for, which is not the power of
+/// the whole machine.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PowerSummary {
+    /// Processes whose energy counter macOS lets monirust read.
+    pub readable: usize,
+    /// Their summed average power over the last interval, in watts; `None`
+    /// when no process has a figure, as in a baseline sample.
+    pub watts: Option<f32>,
+}
+
 /// Machine-wide figures for the summary bar.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Summary {
@@ -314,6 +327,10 @@ pub struct Summary {
     pub disk: DiskSummary,
     /// Whole-machine network totals and rates.
     pub network: NetworkSummary,
+    /// Summed power of the readable processes, when the view shows it.
+    pub power: PowerSummary,
+    /// The internal battery; `None` on a Mac without one.
+    pub battery: Option<Battery>,
 }
 
 /// Figures a view displays. [`Monitor::refresh`] reads only these.
@@ -350,6 +367,10 @@ pub struct Needs {
     pub energy: bool,
     /// Which processes prevent system sleep (one IOKit call per sample).
     pub sleep: bool,
+    /// Summed power of the readable processes; needs `energy` too.
+    pub system_power: bool,
+    /// Battery charge and remaining time (IOPowerSources).
+    pub battery: bool,
 }
 
 impl Needs {
@@ -368,6 +389,8 @@ impl Needs {
         system_network: false,
         energy: false,
         sleep: false,
+        system_power: false,
+        battery: false,
     };
 
     pub const fn union(self, other: Self) -> Self {
@@ -386,6 +409,8 @@ impl Needs {
             system_network: self.system_network || other.system_network,
             energy: self.energy || other.energy,
             sleep: self.sleep || other.sleep,
+            system_power: self.system_power || other.system_power,
+            battery: self.battery || other.battery,
         }
     }
 
@@ -410,6 +435,8 @@ impl Needs {
             && (!required.system_network || self.system_network)
             && (!required.energy || self.energy)
             && (!required.sleep || self.sleep)
+            && (!required.system_power || self.system_power)
+            && (!required.battery || self.battery)
     }
 }
 
@@ -1482,6 +1509,7 @@ impl Monitor {
         } else {
             self.disk_sampled_last = false;
         }
+        self.sample_power(needs, keep_rates);
         self.summary.fresh.system_network = false;
         if needs.system_network {
             self.sample_network(baseline, keep_rates, now);
@@ -1490,6 +1518,24 @@ impl Monitor {
             self.summary.network.sent_rate = None;
             self.summary.network.received_rate = None;
         }
+    }
+
+    /// Adds up the power of the readable processes and reads the battery, for
+    /// a view that shows them.
+    fn sample_power(&mut self, needs: Needs, keep_rates: bool) {
+        self.summary.power = PowerSummary::default();
+        if needs.system_power {
+            for process in self.processes.values() {
+                self.summary.power.readable += usize::from(process.energy_nj.is_some());
+                if let Some(power) = process.power {
+                    *self.summary.power.watts.get_or_insert(0.0) += power;
+                }
+            }
+        }
+        let measured = self.summary.power.watts.is_some() && !keep_rates;
+        self.summary.fresh.energy = measured;
+        self.summary.fresh.system_power = measured;
+        self.summary.battery = needs.battery.then(sys::battery).flatten();
     }
 
     fn sample_network(&mut self, baseline: bool, keep_rates: bool, now: u64) {
@@ -3225,6 +3271,44 @@ mod tests {
         interval();
         monitor.refresh(ENERGY_NEEDS);
         assert_eq!(power(&monitor), None, "nothing from the old process");
+    }
+
+    #[test]
+    fn machine_power_adds_up_the_readable_processes() {
+        let mut monitor = fake_monitor();
+        for (pid, power) in [(4, Some(0.5)), (6, Some(0.25)), (8, None)] {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.energy_nj = Some(1);
+            process.power = power;
+        }
+        let needs = Needs {
+            system_power: true,
+            ..ENERGY_NEEDS
+        };
+        monitor.sample_power(needs, false);
+        assert_eq!(
+            monitor.summary().power,
+            PowerSummary {
+                readable: 3,
+                watts: Some(0.75)
+            }
+        );
+        assert!(monitor.summary().fresh.includes(needs));
+        monitor.sample_power(needs, true);
+        assert_eq!(monitor.summary().power.watts, Some(0.75));
+        assert!(!monitor.summary().fresh.system_power, "kept, not measured");
+
+        for process in monitor.processes.values_mut() {
+            process.power = None;
+        }
+        monitor.sample_power(needs, false);
+        assert_eq!(monitor.summary().power.watts, None, "unknown is not 0 W");
+        assert_eq!(monitor.summary().power.readable, 3);
+        assert!(!monitor.summary().fresh.system_power);
+
+        monitor.sample_power(Needs::NONE, false);
+        assert_eq!(monitor.summary().power, PowerSummary::default());
+        assert_eq!(monitor.summary().battery, None);
     }
 
     #[test]

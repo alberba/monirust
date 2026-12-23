@@ -210,6 +210,20 @@ pub fn rate(value: f32, decimal: char) -> String {
     out
 }
 
+/// Formats the top of the power graph's scale. The words keep the graph from
+/// being read as the power of the whole machine.
+pub fn readable_power(watts: f32, decimal: char) -> String {
+    let mut out = String::new();
+    Power::new(watts).write(&mut out, decimal);
+    out.push_str(", readable processes only");
+    out
+}
+
+/// A battery estimate as hours and minutes, e.g. `3:05`.
+pub fn hours_minutes(minutes: u32) -> String {
+    format!("{}:{:02}", minutes / 60, minutes % 60)
+}
+
 /// A process lifetime as the largest whole unit: `45 s`, `3 min`, `23 h`,
 /// `2 d`.
 pub fn age(seconds: u64) -> String {
@@ -322,6 +336,17 @@ mod tests {
         assert_eq!(text(f32::NAN, '.'), "0.00 W");
         assert_eq!(Power::new(0.651), Power::new(0.649));
         assert!(Power::new(0.66) > Power::new(0.65));
+    }
+
+    #[test]
+    fn energy_panel_figures() {
+        assert_eq!(
+            readable_power(5.214, ','),
+            "5,21 W, readable processes only"
+        );
+        assert_eq!(hours_minutes(0), "0:00");
+        assert_eq!(hours_minutes(65), "1:05");
+        assert_eq!(hours_minutes(725), "12:05");
     }
 
     #[test]

@@ -74,13 +74,14 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
   Memory; data read and written per second and since boot in Disk;
-  whole-machine network rates and totals in Network; processes and apps in
-  Energy. Beside the figures of every view but Energy, a
+  whole-machine network rates and totals in Network; the summed power of the
+  processes macOS discloses it for, and the battery's charge and remaining
+  time on a laptop, in Energy. Beside the figures, a
   history graph scrolls one point per sample: CPU load with system and user
   stacked, memory pressure (the share the system reports as under pressure)
   coloured green, orange or red by the system's pressure level, disk
-  throughput with reads and writes stacked, and network rates with bytes sent
-  and received overlaid.
+  throughput with reads and writes stacked, network rates with bytes sent and
+  received overlaid, and the power of the readable processes.
 
 ## Views
 
@@ -96,7 +97,7 @@ into the toolbar's overflow menu when the window is too narrow:
 | **Memory** | Name, Memory, Compressed Memory, Processes, PID | Physical Memory, Memory Used, Cached Files, Swap Used; memory pressure graph |
 | **Disk** | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | Data Read/s, Data Written/s, Data Read, Data Written; disk throughput graph |
 | **Network** | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | Sent/s, Received/s, Data Sent, Data Received; network rate graph |
-| **Energy** | Name, Power, Preventing Sleep, Processes, PID | Processes, Apps |
+| **Energy** | Name, Power, Preventing Sleep, Processes, PID | Readable Processes, Their Power; on a laptop, Battery Charge and Time Remaining; power graph |
 
 Group rows still sum their processes. Each view remembers its own sort, column
 widths and order, and the selected view is remembered between launches.
@@ -139,6 +140,15 @@ kept on. Assertions that do not keep the Mac awake, such as `UserIsActive` and
 `BackgroundTask`, do not count. The answer covers every user's processes, and
 is read only while the Energy view is shown.
 
+Energy's bottom panel adds up the power of the readable processes and says how
+many they are, such as `415 of 588`; its graph plots that sum. It is not the
+power of the whole Mac: it leaves out other users' processes, the display and
+everything else the counter does not cover. On a laptop the panel also shows
+the battery's charge and, from macOS's own estimate, the time remaining or the
+time until full, `Calculating…` while macOS works it out, and `Not Charging`
+or `Fully Charged` when it is connected to power and not charging. A desktop
+Mac shows no battery lines.
+
 The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start again from a zero baseline after the window becomes
 visible again or history clears. They are continuous areas rather than a
@@ -146,11 +156,11 @@ cliff at the first sample: the part before the first sample is flat at 0 from
 the left edge and rises to the first value with the normal slope, a gap in the
 history is bridged by linear interpolation, and a gap at the newest end holds
 the last value. All shows both graphs when there is room, or only the CPU
-graph when the window is too narrow for both; CPU, Memory, Disk and Network
-each show their own graph. CPU and memory pressure have fixed scales; the disk
+graph when the window is too narrow for both; CPU, Memory, Disk, Network
+and Energy each show their own graph. CPU and memory pressure have fixed scales; the disk
 graph scales to the peak of its visible history with a 1 MB/s floor, and the
-network graph with a 1 KB/s floor; both label the top at the top-left in small
-text (for example `1.2 MB/s`). Network rates show "—" and a graph gap on the
+network graph with a 1 KB/s floor and the power graph with a 1 W floor; all
+three label the top at the top-left in small text (for example `1.2 MB/s`). Network rates show "—" and a graph gap on the
 first sample after the window was hidden, a view switch or a new process
 instead of a spike. No graph is drawn while the window is hidden, minimised or
 covered. Their area stays outlined even with no samples or near-zero load.
@@ -165,10 +175,13 @@ A monitor should not show up in its own list.
 | Memory, Network view | **51–58 MB** | — |
 | CPU, All view visible | **0.9 %** of one core (release build, 760 pt; median 0.5 %, 0.0–5.3 % per second) | 2.6 % (in the background) |
 | CPU, Network view visible | **0.8 %** of one core (release build, 900 pt, default sort; median 0.5 %, 0.0–4.5 % per second) | — |
+| CPU, Energy view visible | **2.3 %** of one core (release build, 900 pt, default sort; 41 MB of memory) | — |
 | CPU, window hidden | **~0 %**, no sampling at all | — |
 
 <sub>Measured once on an Apple Silicon Mac running a release build with about 680 processes while
 other builds ran on the shared Mac. Your numbers will differ. The figure is the main process.
+The Energy row was measured later, on a busier Mac with about 580 processes, where the All view took
+1.7 % instead of 0.9 %.
 macOS services that AppKit starts on the app's behalf, and that therefore show in its group, are not
 included: `MTLCompilerService` (the Metal shader compiler), the Safari AutoFill helper started by
 search fields, and `SetStoreUpdateService`.</sub>
