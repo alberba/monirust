@@ -540,7 +540,8 @@ carry. Rule 6 is where an unknown process stands out on its own row.
 
 Within an app, processes that work in the same Git repository are put together
 under a row with a folder icon and the repository's name. The app's total does
-not change.
+not change. Projects come first, then the app's other processes; the selected
+column sorts each of the two blocks.
 
 - **Which repository.** The one that holds the process's working folder. All the
   linked worktrees of a repository count as that repository; a submodule is a

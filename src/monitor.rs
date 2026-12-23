@@ -2279,8 +2279,8 @@ impl Monitor {
         shown.contains(&pid).then_some(id)
     }
 
-    /// Fills `out` with the rows directly under group `id`: its projects and
-    /// the processes without one, sorted together.
+    /// Fills `out` with the rows directly under group `id`: its projects, then
+    /// the processes without one, each block in `sort` order.
     pub fn visible_children(
         &self,
         id: GroupId,
@@ -2298,35 +2298,28 @@ impl Monitor {
             .collect();
         projects.sort_unstable();
         projects.dedup();
-        if projects.is_empty() {
-            out.extend(members.into_iter().map(Member::Process));
-            return;
-        }
-        let mut rows: Vec<(Member, &str, GroupFigures)> = Vec::new();
-        for id in projects {
-            if let Some(figures) = self.visible_project_figures(id, filter, hidden) {
-                rows.push((Member::Project(id), &self.projects[&id].name, figures));
-            }
-        }
-        for pid in members {
-            let process = &self.processes[&pid];
-            if process.project.is_none() {
-                let mut figures = GroupFigures::empty();
-                figures.add(process, self.reads_network_last);
-                rows.push((Member::Process(pid), process.display_name(), figures));
-            }
-        }
-        rows.sort_by(|(_, a_name, a), (_, b_name, b)| {
-            let mut order = compare_figures(a_name, a, b_name, b, sort);
-            if sort.column == Column::Processes {
-                // Processes sort by pid in this column.
-                order = order.then(a.lowest_pid.cmp(&b.lowest_pid));
-            }
-            directed(order, sort)
-                .then_with(|| compare_names(a_name, b_name))
-                .then(a.lowest_pid.cmp(&b.lowest_pid))
+        let mut rows: Vec<(&TrackedProject, GroupFigures)> = projects
+            .iter()
+            .filter_map(|&id| {
+                let figures = self.visible_project_figures(id, filter, hidden)?;
+                Some((&self.projects[&id], figures))
+            })
+            .collect();
+        rows.sort_by(|(a, a_figures), (b, b_figures)| {
+            directed(
+                compare_figures(&a.name, a_figures, &b.name, b_figures, sort),
+                sort,
+            )
+            .then_with(|| compare_names(&a.name, &b.name))
+            .then(a.id.cmp(&b.id))
         });
-        out.extend(rows.into_iter().map(|(member, ..)| member));
+        out.extend(rows.iter().map(|(project, _)| Member::Project(project.id)));
+        out.extend(
+            members
+                .into_iter()
+                .filter(|pid| self.processes[pid].project.is_none())
+                .map(Member::Process),
+        );
     }
 }
 
@@ -4681,7 +4674,7 @@ mod tests {
     }
 
     #[test]
-    fn project_rows_add_up_and_sort_among_processes() {
+    fn project_rows_add_up_and_come_first() {
         let mut monitor = project_monitor();
         let shop = monitor.process(6).unwrap().project.unwrap();
         let none = Hidden::default();
@@ -4703,30 +4696,86 @@ mod tests {
         assert_eq!((group.members, group.cpu), (4, 15.0));
         assert_eq!(group.memory, project.memory + 100 + 200);
 
-        let by_name = Sort {
-            column: Column::Name,
-            ascending: true,
-        };
-        assert_eq!(
-            children(&monitor, by_name, "", none),
-            [
-                Member::Project(shop),
-                Member::Process(4),
-                Member::Process(5)
-            ]
-        );
-        // Undisclosed figures sort last and show nothing, as for a group.
+        // Undisclosed figures show nothing, as for a group.
         for pid in [6, 7] {
             monitor.processes.get_mut(&pid).unwrap().cpu = None;
         }
-        assert_eq!(
-            children(&monitor, HIGHEST_CPU, "", none).last(),
-            Some(&Member::Project(shop))
-        );
         let project = monitor
             .visible_project_figures(shop, &everything, none)
             .unwrap();
         assert_eq!(project.readable_cpu(), None);
+    }
+
+    const EVERY_COLUMN: [Column; 18] = [
+        Column::Name,
+        Column::Cpu,
+        Column::CpuTime,
+        Column::Threads,
+        Column::Memory,
+        Column::CompressedMemory,
+        Column::BytesWritten,
+        Column::BytesRead,
+        Column::WriteRate,
+        Column::ReadRate,
+        Column::SentBytes,
+        Column::ReceivedBytes,
+        Column::SentRate,
+        Column::ReceivedRate,
+        Column::Power,
+        Column::PreventingSleep,
+        Column::Processes,
+        Column::Pid,
+    ];
+
+    #[test]
+    fn projects_come_first_in_every_order() {
+        // `shop` holds cargo (8 % CPU) and `blog` tool (4 %).
+        let mut monitor = project_monitor();
+        work_in(&mut monitor, 6, "/w/blog");
+        work_in(&mut monitor, 7, "/w/shop");
+        monitor.assign_projects();
+        let shop = Member::Project(monitor.process(7).unwrap().project.unwrap());
+        let blog = Member::Project(monitor.process(6).unwrap().project.unwrap());
+        for column in EVERY_COLUMN {
+            for ascending in [true, false] {
+                let sort = Sort { column, ascending };
+                let rows = children(&monitor, sort, "", Hidden::default());
+                assert_eq!(rows.len(), 4, "{sort:?}");
+                let projects = rows
+                    .iter()
+                    .take_while(|row| matches!(row, Member::Project(_)))
+                    .count();
+                assert_eq!(projects, 2, "{sort:?}");
+            }
+        }
+        // Reversing the sort reverses each block.
+        let (terminal, zsh) = (Member::Process(4), Member::Process(5));
+        for (column, highest, lowest) in [
+            (
+                Column::Cpu,
+                [shop, blog, zsh, terminal],
+                [blog, shop, terminal, zsh],
+            ),
+            (
+                Column::Name,
+                [shop, blog, zsh, terminal],
+                [blog, shop, terminal, zsh],
+            ),
+            (
+                Column::Pid,
+                [shop, blog, zsh, terminal],
+                [blog, shop, terminal, zsh],
+            ),
+        ] {
+            for (ascending, wanted) in [(false, highest), (true, lowest)] {
+                let sort = Sort { column, ascending };
+                assert_eq!(
+                    children(&monitor, sort, "", Hidden::default()),
+                    wanted,
+                    "{sort:?}"
+                );
+            }
+        }
     }
 
     #[test]
