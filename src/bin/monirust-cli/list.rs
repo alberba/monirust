@@ -4,7 +4,10 @@ use std::time::Duration;
 
 use monirust::format::{self, MISSING};
 use monirust::group::Kind;
-use monirust::monitor::{Column, Filter, GroupFigures, Hidden, Monitor, Needs, Sort, TrackedGroup};
+use monirust::monitor::{
+    Column, Filter, GroupFigures, Hidden, Member, Monitor, Needs, Sort, TrackedGroup,
+    TrackedProcess,
+};
 
 use crate::json::Json;
 use crate::{SCHEMA_VERSION, kind_id, percent_json, token_and_time};
@@ -17,10 +20,10 @@ monirust.
 
 Flags:
   --cpu          sort by CPU instead of memory
-  --expand       list the processes inside each group (human output)
+  --expand       list the projects and processes inside each group (human output)
   --top N        show only the first N groups
   --filter TEXT  show only groups and processes whose name contains TEXT;
-                 a process matches by the name shown or its executable
+                 a process matches by the name shown, its executable or project
   --hide-macos   hide the macOS group
   --hide-apple   hide apps signed by Apple
   --json         print JSON instead of the table
@@ -28,10 +31,13 @@ Flags:
 JSON (--json), schema_version 1:
   groups[]        name, kind (app|system|other), bundle, process_count,
                   unreadable, cpu_percent (null when unreadable), memory_bytes
-                  (null when unreadable), processes[]
+                  (null when unreadable), projects[], processes[]
+  projects[]      name, path (its repository; unique in the group),
+                  process_count, unreadable, cpu_percent, memory_bytes
   processes[]     token, pid, name (executable), display_name (the name shown:
                   the script, tool or role it runs, else the executable),
-                  start_time, cpu_percent, memory_bytes
+                  start_time, cpu_percent, memory_bytes, project (path of its
+                  project, or null)
   totals          processes, groups (whole machine, matching the footer)
   token           \"PID:START_NS\"; pass it to inspect or quit.
   On error: schema_version, error (usage), message.
@@ -137,7 +143,43 @@ pub fn run(args: &[String]) -> i32 {
                         ("start_time", start_time),
                         ("cpu_percent", percent_json(process.cpu)),
                         ("memory_bytes", Json::opt_u64(process.memory)),
+                        (
+                            "project",
+                            Json::opt_string(
+                                process
+                                    .project
+                                    .and_then(|id| monitor.project(id))
+                                    .map(|project| project.repository.folder.clone()),
+                            ),
+                        ),
                     ])
+                })
+                .collect::<Vec<_>>();
+            let mut children = Vec::new();
+            monitor.visible_children(
+                id,
+                options.sort,
+                &options.filter,
+                options.hidden,
+                &mut children,
+            );
+            let projects = children
+                .iter()
+                .filter_map(|&child| {
+                    let Member::Project(id) = child else {
+                        return None;
+                    };
+                    let project = monitor.project(id)?;
+                    let figures =
+                        monitor.visible_project_figures(id, &options.filter, options.hidden)?;
+                    Some(Json::object([
+                        ("name", Json::string(&project.name)),
+                        ("path", Json::string(&project.repository.folder)),
+                        ("process_count", Json::UInt(figures.members as u64)),
+                        ("unreadable", Json::UInt(figures.unreadable as u64)),
+                        ("cpu_percent", percent_json(figures.readable_cpu())),
+                        ("memory_bytes", Json::opt_u64(figures.readable_memory())),
+                    ]))
                 })
                 .collect::<Vec<_>>();
             objects.push(Json::object([
@@ -151,6 +193,7 @@ pub fn run(args: &[String]) -> i32 {
                 ("unreadable", Json::UInt(figures.unreadable as u64)),
                 ("cpu_percent", percent_json(figures.readable_cpu())),
                 ("memory_bytes", Json::opt_u64(figures.readable_memory())),
+                ("projects", Json::Array(projects)),
                 ("processes", Json::Array(processes)),
             ]));
         }
@@ -169,6 +212,7 @@ pub fn run(args: &[String]) -> i32 {
         return 0;
     }
 
+    let mut children = Vec::new();
     let mut members = Vec::new();
     println!(
         "{:<42} {:>5} {:>7} {:>10}",
@@ -184,22 +228,39 @@ pub fn run(args: &[String]) -> i32 {
         };
         print_group(group, &figures);
         if options.expand {
-            monitor.visible_members_with_hidden(
+            monitor.visible_children(
                 id,
                 options.sort,
                 &options.filter,
                 options.hidden,
-                &mut members,
+                &mut children,
             );
-            for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
-                let label = format!("{:>6} {}", process.pid, process.display_name());
-                println!(
-                    "  {:<40} {:>5} {:>7} {:>10}",
-                    truncate(&label, 40),
-                    "",
-                    process.cpu.map_or(MISSING.to_owned(), format::cpu),
-                    process.memory.map_or(MISSING.to_owned(), format::memory),
-                );
+            for &child in &children {
+                match child {
+                    Member::Process(pid) => {
+                        if let Some(process) = monitor.process(pid) {
+                            print_process(process, 2);
+                        }
+                    }
+                    Member::Project(id) => {
+                        let Some((project, figures)) = monitor.project(id).zip(
+                            monitor.visible_project_figures(id, &options.filter, options.hidden),
+                        ) else {
+                            continue;
+                        };
+                        print_row(&project.name, 2, &figures, "");
+                        monitor.visible_project_members(
+                            id,
+                            options.sort,
+                            &options.filter,
+                            options.hidden,
+                            &mut members,
+                        );
+                        for process in members.iter().filter_map(|&pid| monitor.process(pid)) {
+                            print_process(process, 4);
+                        }
+                    }
+                }
             }
         }
     }
@@ -217,9 +278,18 @@ fn print_group(group: &TrackedGroup, figures: &GroupFigures) {
         (0, Kind::System) => "  (system)".to_owned(),
         (hidden, _) => format!("  ({hidden} not readable without root)"),
     };
+    print_row(&group.name, 0, figures, &note);
+}
+
+/// Width of the name column.
+const NAME_WIDTH: usize = 42;
+
+fn print_row(name: &str, indent: usize, figures: &GroupFigures, note: &str) {
+    let width = NAME_WIDTH - indent;
     println!(
-        "{:<42} {:>5} {:>7} {:>10}{note}",
-        truncate(&group.name, 42),
+        "{:indent$}{:<width$} {:>5} {:>7} {:>10}{note}",
+        "",
+        truncate(name, width),
         figures.members,
         figures
             .readable_cpu()
@@ -227,6 +297,19 @@ fn print_group(group: &TrackedGroup, figures: &GroupFigures) {
         figures
             .readable_memory()
             .map_or(MISSING.to_owned(), format::memory),
+    );
+}
+
+fn print_process(process: &TrackedProcess, indent: usize) {
+    let width = NAME_WIDTH - indent;
+    let label = format!("{:>6} {}", process.pid, process.display_name());
+    println!(
+        "{:indent$}{:<width$} {:>5} {:>7} {:>10}",
+        "",
+        truncate(&label, width),
+        "",
+        process.cpu.map_or(MISSING.to_owned(), format::cpu),
+        process.memory.map_or(MISSING.to_owned(), format::memory),
     );
 }
 

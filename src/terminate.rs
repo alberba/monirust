@@ -23,6 +23,14 @@ pub fn is_regular_app(pid: pid_t, identity: Identity) -> bool {
     regular_app(pid, identity).is_some()
 }
 
+/// Whether `pid` is the main process of the app in `bundle`, as macOS sees it.
+pub fn is_main_process(pid: pid_t, bundle: &str) -> bool {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
+        .and_then(|app| app.bundleURL())
+        .and_then(|url| url.path())
+        .is_some_and(|path| path.to_string() == bundle)
+}
+
 /// Sends a regular app the same quit request as its Quit menu item, so it
 /// can ask to save documents. `false` if the process is not such an app.
 pub fn ask_app_to_quit(pid: pid_t, identity: Identity) -> bool {

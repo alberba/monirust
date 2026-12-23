@@ -554,6 +554,69 @@ pub fn path(pid: pid_t) -> Option<String> {
     Some(String::from_utf8_lossy(&buf[..len]).into_owned())
 }
 
+/// Mount point of the startup disk's data volume, whose folders also appear
+/// directly under `/`.
+pub const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// Working folder of `pid`, without symbolic links. `None` when the kernel
+/// does not disclose it, as for another user's process.
+pub fn working_folder(pid: pid_t) -> Option<String> {
+    // SAFETY: `proc_vnodepathinfo` is the layout of this flavor.
+    let info = unsafe { pid_info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO) }?;
+    let path: Vec<u8> = info
+        .pvi_cdir
+        .vip_path
+        .as_flattened()
+        .iter()
+        .map(|&byte| byte as u8)
+        .take_while(|&byte| byte != 0)
+        .collect();
+    (!path.is_empty()).then(|| String::from_utf8_lossy(&path).into_owned())
+}
+
+/// `folder` spelled as the kernel spells it in [`working_folder`], which can
+/// differ in case or Unicode form. The folder is not read.
+pub fn path_on_disk(folder: &str) -> Option<String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    let folder = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW)
+        .open(folder)
+        .ok()?;
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // SAFETY: the call writes at most `PATH_MAX` bytes, the buffer's size.
+    let status = unsafe { libc::fcntl(folder.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    if status == -1 {
+        return None;
+    }
+    let path = CStr::from_bytes_until_nul(&path).ok()?;
+    Some(path.to_string_lossy().into_owned())
+}
+
+/// Where every volume is mounted, from what the kernel already knows: no
+/// volume is asked, so a network one that does not answer cannot block.
+pub fn mount_points() -> Vec<String> {
+    // SAFETY: a null buffer asks only for the number of mounts.
+    let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    // Headroom for volumes mounted between the two calls.
+    let capacity = usize::try_from(count).unwrap_or(0) + 8;
+    let mut mounts: Vec<libc::statfs> = Vec::with_capacity(capacity);
+    let bytes = c_int::try_from(capacity * size_of::<libc::statfs>()).unwrap_or(0);
+    // SAFETY: the buffer has room for `bytes` bytes.
+    let written = unsafe { libc::getfsstat(mounts.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
+    // SAFETY: the kernel filled `written` entries, never more than fit.
+    unsafe { mounts.set_len(usize::try_from(written).unwrap_or(0).min(capacity)) };
+    mounts
+        .iter()
+        .map(|mount| {
+            // SAFETY: the name is a NUL-terminated C string in the entry.
+            let name = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) };
+            name.to_string_lossy().into_owned()
+        })
+        .collect()
+}
+
 /// Reads the resource counters of `pid`. The disk and energy counters are
 /// read only when `disk` and `energy` are true.
 pub fn usage(pid: pid_t, disk: bool, energy: bool) -> Option<Usage> {
@@ -1667,6 +1730,15 @@ mod tests {
             block.push(0);
         }
         [&(argv.len() as i32).to_ne_bytes()[..], &block].concat()
+    }
+
+    #[test]
+    fn reads_the_working_folder_and_the_mounts() {
+        let own = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let read = working_folder(std::process::id() as pid_t).unwrap();
+        assert_eq!(std::path::Path::new(&read), own);
+        assert_eq!(working_folder(1), None);
+        assert!(mount_points().iter().any(|mount| mount == "/"));
     }
 
     #[test]

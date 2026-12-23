@@ -15,6 +15,7 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 use libc::pid_t;
 use monirust::background::Sampler;
@@ -23,7 +24,9 @@ use monirust::expansion::Expansion;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
-use monirust::monitor::{Filter, GroupId, Hidden, Monitor, Needs, Sort, Summary};
+use monirust::monitor::{
+    Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, ProjectId, Sort, Summary,
+};
 use monirust::sys::{self, Identity};
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
@@ -101,11 +104,15 @@ struct Shown {
     /// The age shown in an abandoned row's tooltip, rounded down to the unit
     /// it is shown in, so the cell is rewritten only when the text changes.
     abandoned_age: Option<u64>,
+    /// Changes with a project's name, which can gain or lose its folder.
+    name: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum IconKey {
     Group(GroupId),
+    /// One shared icon for projects.
+    Project,
     /// One shared icon for command-line programs.
     Executable,
 }
@@ -117,17 +124,18 @@ pub struct State {
     filter: Filter,
     pub hidden: Hidden,
     /// Groups as the outline currently shows them, in order.
-    root: Vec<GroupId>,
-    /// Processes as the outline currently shows them, for each group whose
-    /// children it has asked for.
-    children: HashMap<GroupId, Vec<pid_t>>,
+    root: Vec<Row>,
+    /// Rows as the outline currently shows them, for each group or project
+    /// whose children it has asked for.
+    children: HashMap<Row, Vec<Row>>,
     items: HashMap<Row, Retained<NSNumber>>,
     shown: HashMap<Row, Shown>,
     icons: HashMap<IconKey, Retained<NSImage>>,
-    /// Groups the search expanded, to collapse again when it changes.
-    auto_expanded: Vec<GroupId>,
-    /// Groups the user had expanded that a search has hidden for now.
-    expansion: Expansion<GroupId>,
+    /// Rows the search expanded, to collapse again when it changes; groups
+    /// come before their projects.
+    auto_expanded: Vec<Row>,
+    /// Rows the user had expanded that are out of the table for now.
+    expansion: Expansion<Row>,
     /// Outline state saved by a view switch while the window was hidden;
     /// put back after the next refresh when it becomes visible.
     pending_outline: Option<OutlineState>,
@@ -138,12 +146,12 @@ pub struct State {
     // Buffers reused on every refresh.
     text: String,
     next_groups: Vec<GroupId>,
-    next_members: Vec<pid_t>,
-    loaded: Vec<GroupId>,
-    group_ops: Vec<Op<GroupId>>,
-    member_ops: Vec<Op<pid_t>>,
-    group_differ: Differ<GroupId>,
-    member_differ: Differ<pid_t>,
+    next_members: Vec<Member>,
+    next_pids: Vec<pid_t>,
+    next_rows: Vec<Row>,
+    loaded: Vec<Row>,
+    ops: Vec<Op<Row>>,
+    differ: Differ<Row>,
     rows: Vec<(NSInteger, Row)>,
 }
 
@@ -182,11 +190,11 @@ impl State {
             text: String::new(),
             next_groups: Vec::new(),
             next_members: Vec::new(),
+            next_pids: Vec::new(),
+            next_rows: Vec::new(),
             loaded: Vec::new(),
-            group_ops: Vec::new(),
-            member_ops: Vec::new(),
-            group_differ: Differ::default(),
-            member_differ: Differ::default(),
+            ops: Vec::new(),
+            differ: Differ::default(),
             rows: Vec::new(),
         }
     }
@@ -198,10 +206,85 @@ impl State {
             .clone()
     }
 
-    fn exists(&self, row: Row) -> bool {
+    pub fn exists(&self, row: Row) -> bool {
+        exists(&self.monitor, row)
+    }
+
+    /// Fills `next_rows` with what the outline should show under `parent`,
+    /// or at the top level.
+    fn wanted_rows(&mut self, parent: Option<Row>) {
+        let (sort, filter, hidden) = (self.sort, &self.filter, self.hidden);
+        let rows = &mut self.next_rows;
+        rows.clear();
+        match parent {
+            None => {
+                self.monitor
+                    .visible_groups(sort, filter, hidden, &mut self.next_groups);
+                rows.extend(self.next_groups.iter().map(|&id| Row::Group(id)));
+            }
+            Some(Row::Group(id)) => {
+                self.monitor
+                    .visible_children(id, sort, filter, hidden, &mut self.next_members);
+                rows.extend(self.next_members.iter().map(|&member| Row::from(member)));
+            }
+            Some(Row::Project(id)) => {
+                self.monitor
+                    .visible_project_members(id, sort, filter, hidden, &mut self.next_pids);
+                rows.extend(self.next_pids.iter().map(|&pid| Row::Process(pid)));
+            }
+            Some(Row::Process(_)) => {}
+        }
+    }
+
+    /// Projects of a group whose children the outline has loaded.
+    fn loaded_projects(&self, group: Row) -> Vec<Row> {
+        self.children.get(&group).map_or_else(Vec::new, |rows| {
+            rows.iter()
+                .copied()
+                .filter(|row| matches!(row, Row::Project(_)))
+                .collect()
+        })
+    }
+
+    /// Figures of a group or project row.
+    fn figures(&self, row: Row) -> Option<GroupFigures> {
         match row {
-            Row::Group(id) => self.monitor.group(id).is_some(),
-            Row::Process(pid) => self.monitor.process(pid).is_some(),
+            Row::Group(id) => self
+                .monitor
+                .visible_group_figures(id, &self.filter, self.hidden),
+            Row::Project(id) => self
+                .monitor
+                .visible_project_figures(id, &self.filter, self.hidden),
+            Row::Process(_) => None,
+        }
+    }
+
+    fn tooltip(&self, row: Row) -> Option<String> {
+        if let Row::Process(pid) = row {
+            let process = self.monitor.process(pid)?;
+            return process
+                .abandoned_reason(sys::now_ns())
+                .or_else(|| process.path.clone());
+        }
+        let folder = match row {
+            Row::Project(id) => Some(self.monitor.project(id)?.repository.folder.clone()),
+            _ => None,
+        };
+        let note = if self.view().needs().network && !self.monitor.network_available() {
+            Some("Per-process network figures are unavailable right now.".to_owned())
+        } else {
+            self.figures(row)
+                .filter(|figures| figures.unreadable > 0)
+                .map(|figures| {
+                    format!(
+                        "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
+                        figures.unreadable, figures.members
+                    )
+                })
+        };
+        match (folder, note) {
+            (Some(folder), Some(note)) => Some(format!("{folder}\n{note}")),
+            (folder, note) => folder.or(note),
         }
     }
 
@@ -217,35 +300,38 @@ impl State {
 
     fn shown(&self, row: Row) -> Shown {
         match row {
-            Row::Group(id) => {
-                match self
-                    .monitor
-                    .visible_group_figures(id, &self.filter, self.hidden)
-                {
-                    Some(figures) => Shown {
-                        identity: None,
-                        cpu: figures.readable_cpu().map(Cpu::new),
-                        cpu_time: figures.readable_cpu_time().map(CpuTime::new),
-                        threads: figures.readable_threads(),
-                        memory: figures.readable_memory().map(Memory::new),
-                        compressed: figures.readable_compressed().map(Memory::new),
-                        bytes_written: figures.readable_bytes_written().map(Memory::new),
-                        bytes_read: figures.readable_bytes_read().map(Memory::new),
-                        write_rate: figures.readable_write_rate().map(Rate::new),
-                        read_rate: figures.readable_read_rate().map(Rate::new),
-                        sent_bytes: figures.readable_network_sent().map(Memory::new),
-                        received_bytes: figures.readable_network_received().map(Memory::new),
-                        sent_rate: figures.readable_network_sent_rate().map(Rate::new),
-                        received_rate: figures.readable_network_received_rate().map(Rate::new),
-                        power: figures.readable_power().map(Power::new),
-                        preventing_sleep: figures.preventing_sleep,
-                        count: figures.members,
-                        abandoned: false,
-                        abandoned_age: None,
+            Row::Group(_) | Row::Project(_) => match self.figures(row) {
+                Some(figures) => Shown {
+                    identity: None,
+                    cpu: figures.readable_cpu().map(Cpu::new),
+                    cpu_time: figures.readable_cpu_time().map(CpuTime::new),
+                    threads: figures.readable_threads(),
+                    memory: figures.readable_memory().map(Memory::new),
+                    compressed: figures.readable_compressed().map(Memory::new),
+                    bytes_written: figures.readable_bytes_written().map(Memory::new),
+                    bytes_read: figures.readable_bytes_read().map(Memory::new),
+                    write_rate: figures.readable_write_rate().map(Rate::new),
+                    read_rate: figures.readable_read_rate().map(Rate::new),
+                    sent_bytes: figures.readable_network_sent().map(Memory::new),
+                    received_bytes: figures.readable_network_received().map(Memory::new),
+                    sent_rate: figures.readable_network_sent_rate().map(Rate::new),
+                    received_rate: figures.readable_network_received_rate().map(Rate::new),
+                    power: figures.readable_power().map(Power::new),
+                    preventing_sleep: figures.preventing_sleep,
+                    count: figures.members,
+                    abandoned: false,
+                    abandoned_age: None,
+                    name: match row {
+                        Row::Project(id) => self.monitor.project(id).map_or(0, |project| {
+                            let mut hasher = DefaultHasher::new();
+                            project.name.hash(&mut hasher);
+                            hasher.finish()
+                        }),
+                        _ => 0,
                     },
-                    None => Shown::default(),
-                }
-            }
+                },
+                None => Shown::default(),
+            },
             Row::Process(pid) => match self.monitor.process(pid) {
                 Some(process) => Shown {
                     identity: Some(process.identity),
@@ -269,6 +355,7 @@ impl State {
                     abandoned_age: process.abandoned.then(|| {
                         shown_age(sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000)
                     }),
+                    name: 0,
                 },
                 None => Shown::default(),
             },
@@ -287,6 +374,11 @@ impl State {
                 Row::Group(id) => {
                     if let Some(group) = self.monitor.group(id) {
                         out.push_str(&group.name);
+                    }
+                }
+                Row::Project(id) => {
+                    if let Some(project) = self.monitor.project(id) {
+                        out.push_str(&project.name);
                     }
                 }
                 Row::Process(pid) => {
@@ -406,7 +498,7 @@ impl State {
                 }
             },
             Col::Count => {
-                if let Row::Group(_) = row {
+                if !matches!(row, Row::Process(_)) {
                     let _ = write!(out, "{}", shown.count);
                 }
             }
@@ -430,8 +522,20 @@ impl State {
     }
 
     fn icon(&mut self, row: Row) -> Option<Retained<NSImage>> {
-        let Row::Group(id) = row else {
-            return None;
+        let id = match row {
+            Row::Group(id) => id,
+            Row::Project(_) => {
+                if let Some(icon) = self.icons.get(&IconKey::Project) {
+                    return Some(icon.clone());
+                }
+                let icon = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+                    ns_string!("folder"),
+                    Some(ns_string!("Project")),
+                )?;
+                self.icons.insert(IconKey::Project, icon.clone());
+                return Some(icon);
+            }
+            Row::Process(_) => return None,
         };
         let group = self.monitor.group(id)?;
         let key = match group.kind() {
@@ -459,17 +563,23 @@ impl State {
     /// Drops cached objects of rows that no longer exist.
     fn prune(&mut self) {
         let monitor = &self.monitor;
-        let exists = |row: &Row| match *row {
-            Row::Group(id) => monitor.group(id).is_some(),
-            Row::Process(pid) => monitor.process(pid).is_some(),
-        };
-        self.expansion.retain(|&id| monitor.group(id).is_some());
+        let exists = |row: &Row| exists(monitor, *row);
+        self.expansion.retain(exists);
         self.items.retain(|row, _| exists(row));
         self.shown.retain(|row, _| exists(row));
         self.icons.retain(|key, _| match *key {
             IconKey::Group(id) => monitor.group(id).is_some(),
-            IconKey::Executable => true,
+            IconKey::Executable | IconKey::Project => true,
         });
+    }
+}
+
+/// Whether `row` still stands for something.
+fn exists(monitor: &Monitor, row: Row) -> bool {
+    match row {
+        Row::Group(id) => monitor.group(id).is_some(),
+        Row::Project(id) => monitor.project(id).is_some(),
+        Row::Process(pid) => monitor.process(pid).is_some(),
     }
 }
 
@@ -811,21 +921,15 @@ define_class!(
             let state = &mut *guard;
             let count = match item.and_then(Row::from_item) {
                 None => state.root.len(),
-                Some(Row::Group(id)) => {
-                    // The outline asks when it loads a group's children; from
+                Some(parent @ (Row::Group(_) | Row::Project(_))) => {
+                    // The outline asks when it loads a row's children; from
                     // then on refreshes keep this list in step with it.
-                    if !state.children.contains_key(&id) {
-                        let mut members = Vec::new();
-                        state.monitor.visible_members_with_hidden(
-                            id,
-                            state.sort,
-                            &state.filter,
-                            state.hidden,
-                            &mut members,
-                        );
-                        state.children.insert(id, members);
+                    if !state.children.contains_key(&parent) {
+                        state.wanted_rows(Some(parent));
+                        let rows = state.next_rows.clone();
+                        state.children.insert(parent, rows);
                     }
-                    state.children[&id].len()
+                    state.children[&parent].len()
                 }
                 Some(Row::Process(_)) => 0,
             };
@@ -842,13 +946,12 @@ define_class!(
             let mut state = self.ivars().state.borrow_mut();
             let index = index as usize;
             let row = match item.and_then(Row::from_item) {
-                None => state.root.get(index).map(|&id| Row::Group(id)),
-                Some(Row::Group(id)) => state
+                None => state.root.get(index).copied(),
+                Some(parent) => state
                     .children
-                    .get(&id)
-                    .and_then(|members| members.get(index))
-                    .map(|&pid| Row::Process(pid)),
-                Some(Row::Process(_)) => None,
+                    .get(&parent)
+                    .and_then(|rows| rows.get(index))
+                    .copied(),
             };
             // Only reached if the outline and the lists disagree, which
             // `sync_rows` prevents; a placeholder beats a crash.
@@ -857,7 +960,7 @@ define_class!(
 
         #[unsafe(method(outlineView:isItemExpandable:))]
         fn is_expandable(&self, _outline: &NSOutlineView, item: &AnyObject) -> bool {
-            matches!(Row::from_item(item), Some(Row::Group(_)))
+            matches!(Row::from_item(item), Some(Row::Group(_) | Row::Project(_)))
         }
 
         #[unsafe(method(outlineView:sortDescriptorsDidChange:))]
@@ -899,6 +1002,17 @@ define_class!(
             item: &AnyObject,
         ) -> Option<Retained<NSView>> {
             self.cell_view(outline, column, item)
+        }
+
+        #[unsafe(method(outlineViewItemDidExpand:))]
+        fn item_did_expand(&self, notification: &NSNotification) {
+            let row = notification
+                .userInfo()
+                .and_then(|info| info.objectForKey(ns_string!("NSObject")))
+                .and_then(|item| Row::from_item(&item));
+            if let Some(row @ Row::Group(_)) = row {
+                self.reopen_projects(row);
+            }
         }
 
         #[unsafe(method(outlineViewColumnDidResize:))]
@@ -1662,117 +1776,32 @@ impl Controller {
     fn sync_rows(&self) {
         let outline = &self.ui().outline;
         let mut updating = false;
+        // Rows that come back and were open when they left.
+        let mut reopen = Vec::new();
+        let selected = self
+            .selected_row()
+            .map(|row| (row, self.project_holding(row)));
+        self.sync_children(None, false, &mut updating, &mut reopen);
 
-        {
-            let mut guard = self.ivars().state.borrow_mut();
-            let state = &mut *guard;
-            state.monitor.visible_groups(
-                state.sort,
-                &state.filter,
-                state.hidden,
-                &mut state.next_groups,
-            );
-            state
-                .group_differ
-                .diff(&state.root, &state.next_groups, &mut state.group_ops);
-        }
-        // Groups that come back and were open when they left.
-        let mut reopen: Vec<GroupId> = Vec::new();
-        let count = self.state().group_ops.len();
-        for index in 0..count {
-            let op = self.state().group_ops[index];
-            // The outline forgets the expansion of a removed row: note it.
-            let expanded = if let Op::Remove(at) = op {
-                let item = {
-                    let mut state = self.ivars().state.borrow_mut();
-                    let id = state.root[at];
-                    state.item(Row::Group(id))
-                };
-                // SAFETY: the item is a row of this outline.
-                Some(unsafe { outline.isItemExpanded(Some(&item)) })
-            } else {
-                None
-            };
-            let op = {
-                let mut guard = self.ivars().state.borrow_mut();
-                let state = &mut *guard;
-                match op {
-                    Op::Remove(at) => {
-                        let id = state.root[at];
-                        // The outline forgets the children of a removed row.
-                        state.children.remove(&id);
-                        let by_search = state.auto_expanded.contains(&id);
-                        state.expansion.hide(id, expanded == Some(true), by_search);
-                    }
-                    Op::Insert(_, id) => {
-                        if state.expansion.show(id) {
-                            reopen.push(id);
-                        }
-                    }
-                    Op::Move { .. } => {}
-                }
-                op.apply(&mut state.root);
-                op
-            };
-            if !updating {
-                outline.beginUpdates();
-                updating = true;
-            }
-            apply(outline, op, None);
-            self.ivars().steps.set(self.ivars().steps.get() + 1);
-        }
-
-        // Children of the groups the outline has loaded, in two passes: all
-        // removals first, so a pid that moves to another group (a reused pid,
-        // or an `exec` that changes group) is never in two places at once.
+        // Children the outline has loaded, in two passes: all removals first,
+        // so a pid that moves to another group or project (a reused pid, an
+        // `exec`, a change of folder) is never in two places at once.
+        // Groups go before projects: removing a project row unloads it.
         {
             let mut guard = self.ivars().state.borrow_mut();
             let state = &mut *guard;
             state.loaded.clear();
             state.loaded.extend(state.children.keys().copied());
+            state
+                .loaded
+                .sort_by_key(|row| matches!(row, Row::Project(_)));
         }
         for removals_only in [true, false] {
             let loaded = self.state().loaded.len();
             for index in 0..loaded {
-                let (parent, count) = {
-                    let mut guard = self.ivars().state.borrow_mut();
-                    let state = &mut *guard;
-                    let id = state.loaded[index];
-                    let Some(shown) = state.children.get(&id) else {
-                        continue;
-                    };
-                    state.monitor.visible_members_with_hidden(
-                        id,
-                        state.sort,
-                        &state.filter,
-                        state.hidden,
-                        &mut state.next_members,
-                    );
-                    state
-                        .member_differ
-                        .diff(shown, &state.next_members, &mut state.member_ops);
-                    if removals_only {
-                        state.member_ops.retain(|op| matches!(op, Op::Remove(_)));
-                    }
-                    (state.item(Row::Group(id)), state.member_ops.len())
-                };
-                for step in 0..count {
-                    let op = {
-                        let mut guard = self.ivars().state.borrow_mut();
-                        let state = &mut *guard;
-                        let op = state.member_ops[step];
-                        let id = state.loaded[index];
-                        if let Some(shown) = state.children.get_mut(&id) {
-                            op.apply(shown);
-                        }
-                        op
-                    };
-                    if !updating {
-                        outline.beginUpdates();
-                        updating = true;
-                    }
-                    apply(outline, op, Some(&parent));
-                    self.ivars().steps.set(self.ivars().steps.get() + 1);
+                let parent = self.state().loaded[index];
+                if self.state().children.contains_key(&parent) {
+                    self.sync_children(Some(parent), removals_only, &mut updating, &mut reopen);
                 }
             }
         }
@@ -1780,10 +1809,164 @@ impl Controller {
         if updating {
             outline.endUpdates();
         }
-        for id in reopen {
-            let item = self.ivars().state.borrow_mut().item(Row::Group(id));
+        for row in reopen {
+            let item = self.ivars().state.borrow_mut().item(row);
             // SAFETY: the item is a row of this outline, just inserted.
             unsafe { outline.expandItem(Some(&item)) };
+        }
+        // Moving to another parent is a removal and an insertion, which
+        // drops the selection.
+        if let Some((row, from)) = selected
+            && self.selected_row().is_none()
+        {
+            self.select_row(row);
+            // A closed project hides it: its row stands for it. The project
+            // is not opened, as the user did not ask for it.
+            if self.selected_row().is_none()
+                && let Row::Process(pid) = row
+            {
+                let state = self.state();
+                let into = state
+                    .monitor
+                    .moved_into(pid, from, &state.filter, state.hidden);
+                drop(state);
+                if let Some(project) = into {
+                    self.select_row(Row::Project(project));
+                }
+            }
+        }
+    }
+
+    /// The project whose row the outline shows `row` under.
+    fn project_holding(&self, row: Row) -> Option<ProjectId> {
+        let item = self.ivars().state.borrow_mut().item(row);
+        // SAFETY: the item is a row of this outline.
+        let parent = unsafe { self.ui().outline.parentForItem(Some(&item)) }?;
+        match Row::from_item(&parent)? {
+            Row::Project(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Turns the rows shown under `parent`, or at the top level, into the
+    /// wanted ones, or only removes those not wanted. Rows to expand again
+    /// are added to `reopen`.
+    fn sync_children(
+        &self,
+        parent: Option<Row>,
+        removals_only: bool,
+        updating: &mut bool,
+        reopen: &mut Vec<Row>,
+    ) {
+        let outline = &self.ui().outline;
+        let (count, parent_item) = {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            state.wanted_rows(parent);
+            let shown = match parent {
+                None => &state.root,
+                Some(parent) => &state.children[&parent],
+            };
+            state.differ.diff(shown, &state.next_rows, &mut state.ops);
+            if removals_only {
+                state.ops.retain(|op| matches!(op, Op::Remove(_)));
+            }
+            (state.ops.len(), parent.map(|parent| state.item(parent)))
+        };
+        for index in 0..count {
+            let op = self.state().ops[index];
+            if let Op::Remove(at) = op {
+                let row = {
+                    let state = self.state();
+                    parent.map_or(&state.root, |parent| &state.children[&parent])[at]
+                };
+                self.note_removal(row);
+            }
+            {
+                let mut guard = self.ivars().state.borrow_mut();
+                let state = &mut *guard;
+                if let Op::Insert(_, row) = op
+                    && state.expansion.show(row)
+                {
+                    reopen.push(row);
+                }
+                match parent {
+                    None => op.apply(&mut state.root),
+                    Some(parent) => {
+                        if let Some(shown) = state.children.get_mut(&parent) {
+                            op.apply(shown);
+                        }
+                    }
+                }
+            }
+            if !*updating {
+                outline.beginUpdates();
+                *updating = true;
+            }
+            apply(
+                outline,
+                op,
+                parent_item.as_ref().map(|item| {
+                    let item: &AnyObject = item;
+                    item
+                }),
+            );
+            self.ivars().steps.set(self.ivars().steps.get() + 1);
+        }
+    }
+
+    /// The outline forgets the children and the expansion of a row it
+    /// removes, and of the projects inside it: remembers what was open.
+    fn note_removal(&self, row: Row) {
+        if matches!(row, Row::Process(_)) {
+            return;
+        }
+        let mut rows = self.state().loaded_projects(row);
+        rows.push(row);
+        for row in rows {
+            let item = self.ivars().state.borrow_mut().item(row);
+            // SAFETY: the item is a row of this outline.
+            let expanded = unsafe { self.ui().outline.isItemExpanded(Some(&item)) };
+            let mut state = self.ivars().state.borrow_mut();
+            state.children.remove(&row);
+            let by_search = state.auto_expanded.contains(&row);
+            state.expansion.hide(row, expanded, by_search);
+        }
+    }
+
+    /// Opens the projects of a group that were open when it left the table.
+    fn reopen_projects(&self, group: Row) {
+        let items: Vec<_> = {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            let mut projects = state.loaded_projects(group);
+            projects.retain(|&row| state.expansion.show(row));
+            projects.into_iter().map(|row| state.item(row)).collect()
+        };
+        for item in items {
+            // SAFETY: the item is a row of this outline.
+            unsafe { self.ui().outline.expandItem(Some(&item)) };
+        }
+    }
+
+    fn selected_row(&self) -> Option<Row> {
+        let outline = &self.ui().outline;
+        let row = outline.selectedRow();
+        if row < 0 {
+            return None;
+        }
+        Row::from_item(&*outline.itemAtRow(row)?)
+    }
+
+    /// Selects `row` if the outline shows it.
+    fn select_row(&self, row: Row) {
+        let outline = &self.ui().outline;
+        let item = self.ivars().state.borrow_mut().item(row);
+        // SAFETY: the item belongs to this outline.
+        let index = unsafe { outline.rowForItem(Some(&item)) };
+        if index >= 0 {
+            let indexes = NSIndexSet::indexSetWithIndex(index as usize);
+            outline.selectRowIndexes_byExtendingSelection(&indexes, false);
         }
     }
 
@@ -1828,7 +2011,9 @@ impl Controller {
             // The name carries the abandoned mark and its tooltip, which
             // also follow the mark and the age shown in it.
             let name_changed = before.is_none_or(|before| {
-                before.abandoned != now.abandoned || before.abandoned_age != now.abandoned_age
+                before.abandoned != now.abandoned
+                    || before.abandoned_age != now.abandoned_age
+                    || before.name != now.name
             });
             for &(col, column) in &columns {
                 if column < 0 {
@@ -1891,47 +2076,63 @@ impl Controller {
         }
     }
 
-    /// While searching, opens the groups shown only for some of their
-    /// processes, so the matches are visible; closes them again after.
+    /// While searching, opens the groups and projects shown only for some of
+    /// their processes, so the matches are visible; closes them again after.
     fn expand_search_matches(&self) {
         let outline = &self.ui().outline;
-        let (collapse, expand) = {
-            let mut guard = self.ivars().state.borrow_mut();
-            let state = &mut *guard;
-            let previous = std::mem::take(&mut state.auto_expanded);
-            let collapse: Vec<_> = previous
-                .into_iter()
-                .filter(|id| state.root.contains(id))
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|id| state.item(Row::Group(id)))
-                .collect();
-            if !state.filter.is_empty() {
-                let filter = &state.filter;
-                let matches: Vec<GroupId> = state
-                    .root
-                    .iter()
-                    .copied()
-                    .filter(|&id| !state.monitor.group_name_matches(id, filter))
-                    .collect();
-                state.auto_expanded = matches;
-            }
-            let expand: Vec<_> = state
-                .auto_expanded
-                .clone()
-                .into_iter()
-                .map(|id| state.item(Row::Group(id)))
-                .collect();
-            (collapse, expand)
-        };
-        for item in collapse {
+        let previous = std::mem::take(&mut self.ivars().state.borrow_mut().auto_expanded);
+        for row in previous.into_iter().rev() {
+            let item = {
+                let mut state = self.ivars().state.borrow_mut();
+                let shown = state.root.contains(&row)
+                    || state.children.values().any(|rows| rows.contains(&row));
+                if !shown {
+                    continue;
+                }
+                state.item(row)
+            };
             // SAFETY: the item is a row of this outline.
             unsafe { outline.collapseItem(Some(&item)) };
         }
-        for item in expand {
+        if self.state().filter.is_empty() {
+            return;
+        }
+        let groups = self.state().root.clone();
+        for group in groups {
+            if self.expand_search_match(group) {
+                // Loaded by now: the group is open.
+                let projects = self.state().loaded_projects(group);
+                for project in projects {
+                    self.expand_search_match(project);
+                }
+            }
+        }
+    }
+
+    /// Opens `row` if the search shows it only for some of its processes;
+    /// returns whether it does. A row the user had open stays theirs.
+    fn expand_search_match(&self, row: Row) -> bool {
+        let outline = &self.ui().outline;
+        let item = {
+            let mut guard = self.ivars().state.borrow_mut();
+            let state = &mut *guard;
+            let by_name = match row {
+                Row::Group(id) => state.monitor.group_name_matches(id, &state.filter),
+                Row::Project(id) => state.monitor.project_name_matches(id, &state.filter),
+                Row::Process(_) => true,
+            };
+            if by_name {
+                return false;
+            }
+            state.item(row)
+        };
+        // SAFETY: the item is a row of this outline.
+        if !unsafe { outline.isItemExpanded(Some(&item)) } {
+            self.ivars().state.borrow_mut().auto_expanded.push(row);
             // SAFETY: as above.
             unsafe { outline.expandItem(Some(&item)) };
         }
+        true
     }
 
     fn cell_view(
@@ -2128,25 +2329,16 @@ impl Controller {
     fn capture_outline(&self) -> OutlineState {
         let ui = self.ui();
         let outline = &ui.outline;
-        let selected = {
-            let row = outline.selectedRow();
-            if row >= 0 {
-                outline
-                    .itemAtRow(row)
-                    .and_then(|item| Row::from_item(&item))
-            } else {
-                None
-            }
-        };
+        let selected = self.selected_row();
         let mut expanded = Vec::new();
         for row in 0..outline.numberOfRows() {
             let Some(item) = outline.itemAtRow(row) else {
                 continue;
             };
-            if let Some(Row::Group(id)) = Row::from_item(&item) {
+            if let Some(row @ (Row::Group(_) | Row::Project(_))) = Row::from_item(&item) {
                 // SAFETY: the item belongs to this outline.
                 if unsafe { outline.isItemExpanded(Some(&item)) } {
-                    expanded.push(id);
+                    expanded.push(row);
                 }
             }
         }
@@ -2163,8 +2355,9 @@ impl Controller {
     fn restore_outline(&self, saved: OutlineState) {
         let ui = self.ui();
         let outline = &ui.outline;
-        for id in saved.expanded {
-            let item = self.state().items.get(&Row::Group(id)).cloned();
+        // In the order of the table, so a group opens before its projects.
+        for row in saved.expanded {
+            let item = self.state().items.get(&row).cloned();
             let Some(item) = item else {
                 continue;
             };
@@ -2177,13 +2370,7 @@ impl Controller {
             }
         }
         if let Some(row) = saved.selected {
-            let item = self.ivars().state.borrow_mut().item(row);
-            // SAFETY: the item belongs to this outline.
-            let index = unsafe { outline.rowForItem(Some(&item)) };
-            if index >= 0 {
-                let indexes = NSIndexSet::indexSetWithIndex(index as usize);
-                outline.selectRowIndexes_byExtendingSelection(&indexes, false);
-            }
+            self.select_row(row);
         }
         let clip = ui.scroll.contentView();
         clip.scrollToPoint(saved.scroll);
@@ -2213,7 +2400,7 @@ impl Controller {
 #[derive(Clone)]
 struct OutlineState {
     selected: Option<Row>,
-    expanded: Vec<GroupId>,
+    expanded: Vec<Row>,
     scroll: NSPoint,
 }
 
@@ -2325,31 +2512,7 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
         if let Some(image) = unsafe { cell.imageView() } {
             image.setImage(state.icon(row).as_deref());
         }
-        let network = state.view().needs().network;
-        let tip = match row {
-            Row::Group(id) => {
-                if network && !state.monitor.network_available() {
-                    Some("Per-process network figures are unavailable right now.".to_owned())
-                } else {
-                    state
-                        .monitor
-                        .visible_group_figures(id, &state.filter, state.hidden)
-                        .and_then(|figures| {
-                            (figures.unreadable > 0).then(|| {
-                                format!(
-                                    "{} of {} processes belong to another user; their figures need administrator rights and are left out.",
-                                    figures.unreadable, figures.members
-                                )
-                            })
-                        })
-                }
-            }
-            Row::Process(pid) => state.monitor.process(pid).and_then(|process| {
-                process
-                    .abandoned_reason(sys::now_ns())
-                    .or_else(|| process.path.clone())
-            }),
-        };
+        let tip = state.tooltip(row);
         cell.setToolTip(tip.map(|tip| NSString::from_str(&tip)).as_deref());
     }
 }
