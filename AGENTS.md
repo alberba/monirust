@@ -9,7 +9,9 @@ next to the copy they use every day.
 - **Work only on what you started.** Quit, signal, disable or change only your
   own throwaway processes, launch agents and app copies. Read the rest.
 - **Try the window in an isolated copy** with its own bundle identifier, so
-  that it has its own preferences and never replaces the running monirust. System settings stay as they are.
+  that it has its own preferences and never replaces the running monirust.
+  `scripts/try-window.sh` makes, drives, measures and removes it: see `--help`.
+  System settings stay as they are.
 - **Leave nothing behind.** Remove your copies, preferences, agents and scratch
   files, also when a trial fails, and report whatever could not be removed.
 - **Capture only your own window, showing invented data.** What people publish

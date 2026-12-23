@@ -1,0 +1,265 @@
+// Looks at and drives one process through the accessibility API, for
+// try-window.sh, which compiles it and passes only a pid it started.
+// It never asks for a permission: without one, it says so and stops.
+import AppKit
+
+func fail(_ message: String) -> Never {
+    FileHandle.standardError.write(Data("try-window: \(message)\n".utf8))
+    exit(1)
+}
+
+func attribute<T>(_ element: AXUIElement, _ name: String) -> T? {
+    var value: CFTypeRef?
+    AXUIElementCopyAttributeValue(element, name as CFString, &value)
+    return value as? T
+}
+func children(_ element: AXUIElement) -> [AXUIElement] { attribute(element, kAXChildrenAttribute) ?? [] }
+func role(_ element: AXUIElement) -> String { attribute(element, kAXRoleAttribute) ?? "" }
+func enabled(_ element: AXUIElement) -> Bool { attribute(element, kAXEnabledAttribute) ?? true }
+
+/// What an element is called: its title, or its description when it is an icon.
+func name(_ element: AXUIElement) -> String {
+    for key in [kAXTitleAttribute, kAXDescriptionAttribute] {
+        if let text: String = attribute(element, key), !text.isEmpty { return text }
+    }
+    return ""
+}
+
+/// Every element below `element`, without going into the process table.
+func below(_ element: AXUIElement) -> [AXUIElement] {
+    children(element).flatMap { [$0] + (role($0) == kAXOutlineRole ? [] : below($0)) }
+}
+
+func texts(_ row: AXUIElement) -> [String] {
+    below(row).compactMap { role($0) == kAXStaticTextRole ? attribute($0, kAXValueAttribute) : nil }
+}
+
+func check(_ error: AXError, _ what: String) {
+    if error != .success { fail("\(what) failed (accessibility error \(error.rawValue))") }
+}
+
+/// Behind the lock screen macOS hides every window from the accessibility API,
+/// and answers with the application itself instead. Menus still work.
+let locked = (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+
+let arguments = Array(CommandLine.arguments.dropFirst())
+let command = arguments.first ?? ""
+
+if command == "permissions" {
+    // Neither call shows a prompt, unlike the ones that request access.
+    if !AXIsProcessTrusted() { fail("no Accessibility permission for the app that runs this shell") }
+    if !CGPreflightScreenCaptureAccess() { fail("no Screen Recording permission for the app that runs this shell") }
+    exit(0)
+}
+
+// measure SECONDS NAME=PID...: CPU and memory of each process, sampled together.
+if command == "measure" {
+    // Three refreshes of the window, so that every sample holds the same number.
+    let step = 6.0
+    guard arguments.count > 2, let seconds = Double(arguments[1]), seconds >= 2 * step else {
+        fail("measure at least \(Int(2 * step)) seconds")
+    }
+    var timebase = mach_timebase_info_data_t()
+    mach_timebase_info(&timebase)
+    func usage(_ pid: pid_t) -> (cpu: Double, memory: Double) {
+        var info = rusage_info_v4()
+        let result = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
+        }
+        if result != 0 { fail("process \(pid) ended while it was measured") }
+        let ticks = Double(info.ri_user_time + info.ri_system_time)
+        return (ticks * Double(timebase.numer) / Double(timebase.denom) / 1e9, Double(info.ri_phys_footprint) / 1_048_576)
+    }
+    func summary(_ values: [Double], _ unit: String) -> String {
+        let mean = values.reduce(0, +) / Double(values.count)
+        let variance = values.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(values.count - 1)
+        return String(format: "%.2f %@ ± %.2f (%.2f to %.2f)", mean, unit, variance.squareRoot(), values.min()!, values.max()!)
+    }
+    let copies = arguments[2...].map { text -> (name: String, pid: pid_t) in
+        let parts = text.split(separator: "=")
+        guard parts.count == 2, let pid = pid_t(parts[1]) else { fail("bad process \(text)") }
+        return (String(parts[0]), pid)
+    }
+    var cpu = copies.map { _ in [Double]() }, memory = cpu
+    var last = copies.map { usage($0.pid) }, time = ProcessInfo.processInfo.systemUptime
+    let count = Int(seconds / step)
+    for _ in 0..<count {
+        Thread.sleep(forTimeInterval: step)
+        let now = ProcessInfo.processInfo.systemUptime
+        for (index, copy) in copies.enumerated() {
+            let current = usage(copy.pid)
+            cpu[index].append((current.cpu - last[index].cpu) / (now - time) * 100)
+            memory[index].append(current.memory)
+            last[index] = current
+        }
+        time = now
+    }
+    print("average ± standard deviation (lowest to highest) of \(count) samples of \(Int(step)) s; 100 % is one core")
+    for (index, copy) in copies.enumerated() {
+        print("\(copy.name): CPU \(summary(cpu[index], "%")), memory \(summary(memory[index], "MB"))")
+    }
+    if copies.count == 2 {
+        let difference = { (values: [[Double]]) in zip(values[0], values[1]).map { $0 - $1 } }
+        print("\(copies[0].name) minus \(copies[1].name): CPU \(summary(difference(cpu), "%")), "
+            + "memory \(summary(difference(memory), "MB"))")
+    }
+    exit(0)
+}
+
+guard arguments.count >= 2, let pid = pid_t(arguments[1]) else { fail("missing process") }
+let app = AXUIElementCreateApplication(pid)
+AXUIElementSetMessagingTimeout(app, 10)
+
+alarm(30)  // No answer may keep the caller waiting for ever.
+
+// window PID main|sheet: the window number that screencapture wants.
+if command == "window" {
+    let all = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
+    let own = all.filter { $0[kCGWindowOwnerPID as String] as? pid_t == pid && $0[kCGWindowLayer as String] as? Int == 0 }
+    func area(_ window: [String: Any]) -> Double {
+        let bounds = window[kCGWindowBounds as String] as? [String: Double] ?? [:]
+        return (bounds["Width"] ?? 0) * (bounds["Height"] ?? 0)
+    }
+    let main = own.max { area($0) < area($1) }?[kCGWindowNumber as String] as? Int
+    // The list goes from front to back.
+    let front = own.first?[kCGWindowNumber as String] as? Int
+    guard let main, let front else { fail("no window on screen") }
+    if arguments[2] == "sheet" && front == main { fail("no sheet or second window in front of the main one") }
+    print(arguments[2] == "sheet" ? front : main)
+    exit(0)
+}
+
+let windows = (attribute(app, kAXWindowsAttribute) as [AXUIElement]? ?? []).filter { role($0) == kAXWindowRole }
+let window = windows.first { below($0).contains { role($0) == kAXOutlineRole } }
+/// The sheet that takes the clicks: a sheet can open another one over itself.
+func topSheet(_ element: AXUIElement) -> AXUIElement? {
+    children(element).first { role($0) == kAXSheetRole }.map { topSheet($0) ?? $0 }
+}
+let sheet = window.flatMap(topSheet)
+
+/// The main window, for what cannot be done without it.
+func mainWindow() -> AXUIElement {
+    if let window { return window }
+    fail(locked ? "the screen is locked: only menu items, shot and measure work" : "the main window is not there")
+}
+
+/// The items of the menu bar with the names of the menus that lead to them.
+func menuItems(_ element: AXUIElement, _ path: [String] = []) -> [(element: AXUIElement, path: [String])] {
+    children(element).flatMap { child -> [(element: AXUIElement, path: [String])] in
+        if role(child) == kAXMenuRole { return menuItems(child, path) }
+        let own = path + [name(child)]
+        let inside = menuItems(child, own)
+        return inside.isEmpty ? [(child, own)] : inside
+    }
+}
+func menuBar() -> [(element: AXUIElement, path: [String])] {
+    guard let bar: AXUIElement = attribute(app, kAXMenuBarAttribute) else { return [] }
+    // The first menu is Apple's, which can restart the Mac.
+    return children(bar).dropFirst().flatMap { menuItems($0, [name($0)]) }
+}
+
+let pressable = [kAXButtonRole, kAXRadioButtonRole, kAXCheckBoxRole, kAXPopUpButtonRole, kAXMenuButtonRole,
+    kAXDisclosureTriangleRole, "AXLink"]
+func controls() -> [AXUIElement] {
+    // An open sheet takes every click of the window.
+    return (sheet.map { [$0] } ?? windows).flatMap(below).filter { pressable.contains(role($0)) }
+}
+
+func outline() -> AXUIElement { below(mainWindow()).first { role($0) == kAXOutlineRole }! }
+func rows() -> [AXUIElement] { attribute(outline(), kAXRowsAttribute) ?? [] }
+
+/// Menu actions and sheet buttons that stay in this copy. Anything else may act
+/// on real processes, other apps, the browser or the clipboard, and what macOS
+/// adds to the menus can ask for a permission: an unknown one is refused.
+let insideActions: Set = ["selectView:", "toggleHideMacOS:", "toggleHideApple:", "getInfo:", "focusSearch:", "whatsNew:",
+    "checkForUpdates:", "toggleAutomaticUpdates:", "chooseLanguage:", "orderFrontStandardAboutPanel:",
+    "hide:", "terminate:", "performMiniaturize:", "performZoom:",
+    // These only open the sheet that asks.
+    "quitProcess:", "quitAndReopen:", "cleanUp:"]
+let insideButtons: Set = ["OK", "Aceptar", "Cancel", "Cancelar", "Close", "Cerrar", "Done", "Listo", "Later", "Más tarde",
+    "Reopen Now", "Volver a abrir ahora", "Quit…", "Salir…"]
+
+func staysInside(_ element: AXUIElement, menu: Bool) -> Bool {
+    if menu { return insideActions.contains(attribute(element, kAXIdentifierAttribute) ?? "") }
+    // Ticking a box or changing section does nothing by itself; a switch does.
+    let subrole: String? = attribute(element, kAXSubroleAttribute)
+    return sheet == nil || insideButtons.contains(name(element)) || role(element) == kAXRadioButtonRole
+        || name(element).hasPrefix("Details of “") || name(element).hasPrefix("Detalles de “")
+        || (role(element) == kAXCheckBoxRole && subrole != kAXSwitchSubrole)
+}
+
+switch command {
+case "place":
+    guard arguments.count == 4, let x = Double(arguments[2]), let y = Double(arguments[3]) else { fail("place needs X Y") }
+    var point = CGPoint(x: x, y: y)
+    check(AXUIElementSetAttributeValue(mainWindow(), kAXPositionAttribute as CFString, AXValueCreate(.cgPoint, &point)!), "moving")
+    check(AXUIElementPerformAction(mainWindow(), kAXRaiseAction as CFString), "raising the window")
+case "look":
+    print(window == nil ? "Window out of reach\(locked ? ": the screen is locked" : "")"
+        : sheet == nil ? "Window, no sheet open:" : "Sheet open:")
+    for control in controls() where !name(control).isEmpty {
+        let value: NSNumber? = attribute(control, kAXValueAttribute)
+        print("  \(role(control).dropFirst(2)) “\(name(control))”"
+            + (value == 1 ? " on" : "") + (enabled(control) ? "" : " disabled")
+            + (staysInside(control, menu: false) ? "" : " needs --outside"))
+    }
+    if let sheet {
+        print("Text:")
+        below(sheet).filter { [kAXStaticTextRole, kAXTextAreaRole].contains(role($0)) }
+            .forEach { print("  \(attribute($0, kAXValueAttribute) ?? "")") }
+    }
+    print("Menus (what is not listed needs --outside):")
+    for (item, path) in menuBar() where staysInside(item, menu: true) {
+        let mark: String? = attribute(item, kAXMenuItemMarkCharAttribute)
+        print("  \(path.joined(separator: " > "))" + (mark == nil ? "" : " on") + (enabled(item) ? "" : " disabled"))
+    }
+    if window == nil { break }
+    let all = rows()
+    print("Rows (\(all.count), first 30):")
+    all.prefix(30).forEach { print("  \(texts($0).joined(separator: " | "))") }
+case "press":
+    let label = arguments[2], outside = arguments.contains("--outside")
+    var found = controls().filter { name($0) == label }.map { (element: $0, menu: false) }
+    if found.isEmpty {
+        found = menuBar().filter { $0.path.joined(separator: " > ") == label || $0.path.last == label }
+            .map { (element: $0.element, menu: true) }
+    }
+    guard let target = found.first else { fail("nothing to press is called “\(label)”; see look\(locked ? ". The screen is locked, so only menu items can be pressed" : "")") }
+    if found.count > 1 { fail("\(found.count) things are called “\(label)”; give the whole menu path") }
+    if !outside && !staysInside(target.element, menu: target.menu) {
+        fail("“\(label)” may act outside this copy: on real processes, other apps, the browser or the clipboard. "
+            + "Add --outside only when what it acts on is yours")
+    }
+    // AppKit enables an item a moment after what it depends on has changed.
+    let limit = Date(timeIntervalSinceNow: 3)
+    while !enabled(target.element) && Date() < limit {
+        usleep(100_000)
+        if target.menu { _ = menuBar() }
+    }
+    if !enabled(target.element) { fail("“\(label)” is disabled") }
+    check(AXUIElementPerformAction(target.element, kAXPressAction as CFString), "pressing “\(label)”")
+case "row":
+    let wanted = arguments[2], action = arguments.count > 3 ? arguments[3] : "select"
+    var found = rows().filter { texts($0).contains(wanted) }
+    // An app and its main process often share the name; only one can open.
+    if action != "select" { found = found.filter { below($0).contains { role($0) == kAXDisclosureTriangleRole } } }
+    guard let row = found.first else { fail("no row has a cell that says “\(wanted)”") }
+    if found.count > 1 { fail("\(found.count) rows say “\(wanted)”; search for a PID, then use the PID") }
+    switch action {
+    case "select":
+        check(AXUIElementSetAttributeValue(outline(), kAXSelectedRowsAttribute as CFString, [row] as CFArray), "selecting")
+        if attribute(row, kAXSelectedAttribute) != true { fail("the row was not selected") }
+    case "expand", "collapse":
+        let open = action == "expand"
+        check(AXUIElementSetAttributeValue(row, kAXDisclosingAttribute as CFString, open as CFBoolean), action)
+        if attribute(row, kAXDisclosingAttribute) != open { fail("the row did not \(action)") }
+    default: fail("a row can select, expand or collapse")
+    }
+case "search":
+    guard let field = below(mainWindow()).first(where: { attribute($0, kAXSubroleAttribute) == kAXSearchFieldSubrole }) else {
+        fail("the search field is not there")
+    }
+    check(AXUIElementSetAttributeValue(field, kAXValueAttribute as CFString, arguments[2] as CFString), "typing")
+    check(AXUIElementPerformAction(field, kAXConfirmAction as CFString), "searching")
+default: fail("unknown command \(command)")
+}
