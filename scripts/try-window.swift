@@ -240,9 +240,20 @@ case "press":
     check(AXUIElementPerformAction(target.element, kAXPressAction as CFString), "pressing “\(label)”")
 case "row":
     let wanted = arguments[2], action = arguments.count > 3 ? arguments[3] : "select"
-    var found = rows().filter { texts($0).contains(wanted) }
     // An app and its main process often share the name; only one can open.
-    if action != "select" { found = found.filter { below($0).contains { role($0) == kAXDisclosureTriangleRole } } }
+    func matches() -> [AXUIElement] {
+        rows().filter { row in
+            texts(row).contains(wanted)
+                && (action == "select" || below(row).contains { role($0) == kAXDisclosureTriangleRole })
+        }
+    }
+    // The table follows a search a moment later.
+    var found = matches()
+    let limit = Date(timeIntervalSinceNow: 3)
+    while found.count != 1 && Date() < limit {
+        usleep(100_000)
+        found = matches()
+    }
     guard let row = found.first else { fail("no row has a cell that says “\(wanted)”") }
     if found.count > 1 { fail("\(found.count) rows say “\(wanted)”; search for a PID, then use the PID") }
     switch action {
