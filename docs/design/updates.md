@@ -1,0 +1,15 @@
+# What's New and updates
+
+## What's New sheet
+
+`NSAlert` as an informational window sheet, with one **OK** button (default, Return). Title: `What's New in monirust <version>`. The informative text is empty; the body is a non-editable, selectable `NSTextView` accessory view 400 pt wide, its height fitting the content and scrolling only when taller than 60% of the window height. Each note is one list entry: a typographic `•` in `secondaryLabelColor`, the short title in semibold system font, and its sentence in regular system font in `secondaryLabelColor` on the line below, aligned with the title at a 16 pt hanging indent and wrapped the same way, with 8 pt between entries. Generic Markdown release bodies use the same list: `#`/`##` headings become semibold section labels, `*`/`-` bullets keep `**bold**` and clickable `[text](url)` or bare links, and auto-generated GitHub `by @user in <url>` fragments are dropped cleanly; `**Full Changelog**: <url>` becomes a "Full Changelog" link. All colours are semantic, so light, dark and Increase Contrast follow the system. It appears once on the first launch of a new version, and at any time from Help › What's New. A first-ever install records the version without showing the sheet; an install with no stored last version but with a trace of an older install (the window frame or table autosave keys 0.1.0 left in `NSUserDefaults`) is treated as an update. The last version that ran is kept in `NSUserDefaults` and only moves forward, so a downgrade does not show the sheet again. Nothing is fetched from the network.
+
+## Update notice and sheet
+
+When a stable release newer than the running version exists, a discreet **Update Available** item (`arrow.down.circle`, label and tooltip "Update Available") appears in the toolbar next to the search field. Clicking it opens an informational sheet: message "monirust {version} is available", its informative text empty, and the release's notes rendered through the same `whats_new::notes_view` list used by What's New. An empty release body says "A new version is ready to download." Buttons are **Update** (default) and **Not Now**.
+
+Clicking **Update** replaces the sheet with a small sheet showing a spinning progress indicator and "Updating monirust to {version}" while `/usr/bin/curl` downloads the release's `monirust.zip` and `monirust.zip.sha256`, the SHA-256 is verified, the app is unpacked with `ditto` and the installed bundle is swapped. On any failure the progress sheet closes and a warning sheet says what went wrong; the installed app is left untouched. If the app is not running from a writable `.app` bundle, such as under `cargo run`, the sheet has a single **OK** button and the same notes list is stacked above the install command in a selectable monospaced field (400 pt wide, 12 pt apart, the list scrolling sooner so the combined accessory stays within about 60% of the window height) instead of **Update**.
+
+## Do
+
+- Check GitHub for a newer release only at launch (at most once a day) or from Check for Updates…, and download only after Update is clicked.
