@@ -3,8 +3,9 @@
 //!
 //! Each entry holds both languages, so a missing translation does not
 //! compile, and neither does a placeholder that is not one of the entry's
-//! arguments; the tests below find the rest. DESIGN.md (Languages) says how to
-//! add one and which Spanish terms to use.
+//! arguments; the tests below find the rest.
+//! `docs/design/language.md` says how to add one and which Spanish terms to
+//! use.
 
 use std::fmt::Display;
 

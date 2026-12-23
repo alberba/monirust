@@ -7,13 +7,15 @@
 //! with `dlopen`/`dlsym` instead of linking it, resolve every function and
 //! key symbol defensively, and return `None` from [`NetworkStatistics::new`]
 //! if the framework or any required symbol is missing. The Network view then
-//! falls back to machine-wide totals from `getifaddrs`/`sysctl` and shows "—"
+//! falls back to machine-wide totals from [`sys::network_totals`] and shows "—"
 //! in the per-process columns instead of failing or making a partial call.
 //!
 //! The manager exists only while the Network view is visible; dropping
 //! [`NetworkStatistics`] marks the shared state dead, destroys the manager and
 //! releases its queue, so callbacks cannot touch a destroyed manager or keep
 //! work running in the background.
+//!
+//! Without root, a manager reports only the sockets of the current user.
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};

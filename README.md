@@ -127,12 +127,13 @@ deltas over the last interval. Whole-machine Data Read and Data Written since
 boot come from IOKit block-storage driver statistics and are the same byte
 totals Activity Monitor's Disk tab reports, though Activity Monitor displays
 them in decimal units (2.76 TB) while monirust uses binary units (2570.90 GB).
-Data Read/s and Data Written/s are their deltas over the last interval. Like
-CPU rates, the first sample after launch, after the window was hidden, or
-after a view that did not read the counters, is only a baseline: rates show
-"—" rather than a spike or an average over the gap, while the cumulative byte
-totals stay current. Processes owned by other users and any figure macOS does
-not disclose show "—".
+Data Read/s and Data Written/s are their deltas over the last interval. The
+first sample after launch, after the window was hidden, or after a view that
+did not read the counters, is only a baseline: rates show "—" rather than a
+spike or an average over the gap, while the cumulative byte totals stay
+current. A process that starts later first shows its average since it started,
+as % CPU does for every process at launch. Processes owned by other users and
+any figure macOS does not disclose show "—".
 
 Power is the real average a process drew over the last interval, in watts,
 from the kernel's per-process energy counter; an app's is the sum of its
@@ -824,10 +825,12 @@ cargo test --locked
 scripts/bundle.sh
 ```
 
-The visual rules live in [DESIGN.md](DESIGN.md). User-facing release notes
-for each version live in [`release-notes/`](release-notes/README.md), where
-their writing rules are documented too. Agents start at [AGENTS.md](AGENTS.md),
-and reviews follow [CODING_STANDARDS.md](CODING_STANDARDS.md).
+How the app looks and behaves, and why, is in [DESIGN.md](DESIGN.md), an index
+of the topic files in [`docs/design/`](docs/design).
+User-facing release notes for each version live in
+[`release-notes/`](release-notes/README.md), where their writing rules are
+documented too. Agents start at [AGENTS.md](AGENTS.md), and reviews follow
+[CODING_STANDARDS.md](CODING_STANDARDS.md).
 
 ## License
 
