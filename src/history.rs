@@ -5,6 +5,11 @@
 //! module holds the UI-free part so tests cover the buffer and so other views
 //! (Disk, Network, Energy) can describe their own series.
 
+use crate::sys::Clock;
+
+/// Time each graph point stands for, in nanoseconds.
+pub const SLOT_NS: u64 = 2_000_000_000;
+
 /// Largest number of series a graph sample carries.
 pub const MAX_SERIES: usize = 4;
 
@@ -48,6 +53,8 @@ pub type UnitFormatter = fn(f32, char) -> String;
 /// how their values map to the height.
 #[derive(Debug, Clone, Copy)]
 pub struct GraphSpec {
+    /// What time the Mac spent asleep looks like.
+    pub asleep: Asleep,
     /// How the series combine.
     pub mode: Mode,
     /// Number of values used in each [`Reading`].
@@ -97,6 +104,70 @@ impl Reading {
             ink,
             gap: true,
             ..Reading::default()
+        }
+    }
+}
+
+/// What a graph shows for the time the Mac was asleep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asleep {
+    /// The zero baseline: close to the truth for activity, which stops.
+    Zero,
+    /// A gap, for a level that sleep does not take to zero.
+    Gap,
+}
+
+/// Graph points that have come due since the last recorded sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Slots {
+    /// Points the Mac slept through, taken to come first.
+    pub asleep: usize,
+    /// Points it was awake for, up to now.
+    pub awake: usize,
+}
+
+/// Turns real elapsed time into graph points, so a late or slow timer still
+/// moves the graph one point per [`SLOT_NS`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Timeline {
+    /// Where the last point ends.
+    last: Option<Clock>,
+}
+
+impl Timeline {
+    /// Starts over; the next sample is one point.
+    pub fn reset(&mut self) {
+        self.last = None;
+    }
+
+    /// The points due at `now`. Rounding carries over to the next call, so
+    /// timer jitter does not add up.
+    pub fn advance(&mut self, now: Clock) -> Slots {
+        let Some(last) = self.last else {
+            self.last = Some(now);
+            return Slots {
+                asleep: 0,
+                awake: 1,
+            };
+        };
+        let round = |ns: u64| ns.saturating_add(SLOT_NS / 2) / SLOT_NS;
+        let total_ns = now.total_ns.saturating_sub(last.total_ns);
+        let awake_ns = now.awake_ns.saturating_sub(last.awake_ns);
+        let total = round(total_ns);
+        if total == 0 {
+            return Slots::default();
+        }
+        // The newest point always belongs to the sample just taken.
+        let asleep = round(total_ns.saturating_sub(awake_ns)).min(total - 1);
+        let recorded = total * SLOT_NS;
+        self.last = Some(Clock {
+            total_ns: last.total_ns + recorded,
+            // As far from `now` as the end of the last point is.
+            awake_ns: (now.awake_ns + recorded).saturating_sub(total_ns),
+        });
+        Slots {
+            asleep: asleep as usize,
+            awake: (total - asleep) as usize,
         }
     }
 }
@@ -237,6 +308,30 @@ impl History {
         self.next = (self.next + 1) % capacity;
         if self.len < capacity {
             self.len += 1;
+        }
+    }
+
+    /// Adds `reading` as the sample of `slots`. Slots it covers on its own are
+    /// gaps, which the graph bridges from the previous value. Sleep shown as
+    /// [`Asleep::Zero`] is the zero baseline, like any time with no history,
+    /// and the reading then holds since the wake: bridging from zero would
+    /// invent a ramp.
+    pub fn record(&mut self, slots: Slots, reading: Reading, asleep: Asleep) {
+        // More than the buffer holds would only push itself out.
+        let capacity = self.capacity();
+        let gap = Reading::no_value(reading.ink);
+        let (sleep, earlier) = match asleep {
+            Asleep::Zero if slots.asleep > 0 => (Reading::default(), reading),
+            _ => (gap, gap),
+        };
+        for _ in 0..slots.asleep.min(capacity) {
+            self.push(sleep);
+        }
+        for _ in 1..slots.awake.min(capacity) {
+            self.push(earlier);
+        }
+        if slots.awake > 0 {
+            self.push(reading);
         }
     }
 
@@ -413,6 +508,7 @@ mod tests {
     #[test]
     fn scale_label_is_only_shown_for_peak_scales() {
         let fixed = GraphSpec {
+            asleep: Asleep::Zero,
             mode: Mode::Stacked,
             series: 2,
             inks: &[Ink::Blue, Ink::Red],
@@ -424,6 +520,7 @@ mod tests {
         assert_eq!(scale_label(&fixed, &history, ','), None);
 
         let peak = GraphSpec {
+            asleep: Asleep::Zero,
             mode: Mode::Overlaid,
             series: 1,
             inks: &[Ink::Green],
@@ -478,6 +575,94 @@ mod tests {
         history.clear();
         assert!(history.is_empty());
         assert_eq!(history.iter().count(), 0);
+    }
+
+    fn at(awake_ms: u64, total_ms: u64) -> Clock {
+        Clock {
+            awake_ns: awake_ms * 1_000_000,
+            total_ns: total_ms * 1_000_000,
+        }
+    }
+
+    fn slots(asleep: usize, awake: usize) -> Slots {
+        Slots { asleep, awake }
+    }
+
+    #[test]
+    fn timeline_follows_real_time() {
+        let mut timeline = Timeline::default();
+        assert_eq!(timeline.advance(at(1_000, 1_000)), slots(0, 1));
+        // On time, a little late, a little early.
+        assert_eq!(timeline.advance(at(3_000, 3_000)), slots(0, 1));
+        assert_eq!(timeline.advance(at(5_200, 5_200)), slots(0, 1));
+        assert_eq!(timeline.advance(at(7_000, 7_000)), slots(0, 1));
+        // A hidden sample after 10 s, and one App Nap held back to 61 s.
+        assert_eq!(timeline.advance(at(17_000, 17_000)), slots(0, 5));
+        assert_eq!(timeline.advance(at(78_000, 78_000)), slots(0, 31));
+        // Too soon for a point; the time still counts for the next.
+        assert_eq!(timeline.advance(at(79_500, 79_500)), slots(0, 0));
+        assert_eq!(timeline.advance(at(81_000, 81_000)), slots(0, 1));
+        timeline.reset();
+        assert_eq!(timeline.advance(at(900_000, 900_000)), slots(0, 1));
+    }
+
+    #[test]
+    fn timeline_rounding_does_not_add_up() {
+        let mut timeline = Timeline::default();
+        timeline.advance(at(0, 0));
+        let mut points = 0;
+        for tick in 1..=100 {
+            points += timeline.advance(at(tick * 11_300, tick * 11_300)).awake;
+        }
+        assert_eq!(points, 565, "1130 s at one point per 2 s");
+    }
+
+    #[test]
+    fn timeline_tells_sleep_apart() {
+        let mut timeline = Timeline::default();
+        timeline.advance(at(0, 0));
+        // Ten seconds awake around an hour asleep.
+        assert_eq!(timeline.advance(at(10_000, 3_610_000)), slots(1_800, 5));
+        assert_eq!(timeline.advance(at(20_000, 3_620_000)), slots(0, 5));
+        // Woken at once: the newest point is still the sample's own.
+        assert_eq!(timeline.advance(at(20_100, 3_720_100)), slots(49, 1));
+        assert_eq!(timeline.advance(at(22_100, 3_722_100)), slots(0, 1));
+    }
+
+    #[test]
+    fn record_fills_every_slot_once() {
+        let mut history = History::with_capacity(8);
+        history.record(slots(0, 1), sample(1.0), Asleep::Zero);
+        history.record(slots(0, 3), sample(4.0), Asleep::Zero);
+        let gaps: Vec<_> = history.iter().map(|reading| reading.gap).collect();
+        assert_eq!(gaps, [false, true, true, false]);
+        assert_eq!(values(&history), [1.0, 0.0, 0.0, 4.0]);
+        history.record(slots(0, 0), sample(9.0), Asleep::Zero);
+        assert_eq!(history.len(), 4, "no point is due");
+
+        // Asleep reads zero, then the figure holds since the wake.
+        history.record(slots(2, 2), sample(6.0), Asleep::Zero);
+        assert_eq!(values(&history), [1.0, 0.0, 0.0, 4.0, 0.0, 0.0, 6.0, 6.0]);
+        assert!(history.iter().skip(3).all(|reading| !reading.gap));
+
+        // A night asleep costs no more than one buffer.
+        history.record(slots(usize::MAX, 1), sample(3.0), Asleep::Zero);
+        assert_eq!(values(&history), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0]);
+        history.record(slots(0, usize::MAX), sample(5.0), Asleep::Zero);
+        assert_eq!(history.iter().filter(|reading| !reading.gap).count(), 1);
+    }
+
+    #[test]
+    fn sleep_can_be_a_gap() {
+        let mut history = History::with_capacity(8);
+        history.record(slots(0, 1), sample(60.0), Asleep::Gap);
+        history.record(slots(3, 2), sample(50.0), Asleep::Gap);
+        let recorded: Vec<_> = history
+            .iter()
+            .map(|reading| (!reading.gap).then_some(reading.values[0]))
+            .collect();
+        // Bridged from 60 to 50, never down to 0.
+        assert_eq!(recorded, [Some(60.0), None, None, None, None, Some(50.0)]);
     }
 
     #[test]

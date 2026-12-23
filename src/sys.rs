@@ -21,6 +21,7 @@ unsafe extern "C" {
 
     // Declared here because `libc` deprecates its mach bindings.
     fn mach_absolute_time() -> u64;
+    fn mach_continuous_time() -> u64;
     fn mach_timebase_info(info: *mut Timebase) -> c_int;
     fn mach_host_self() -> u32;
     fn host_statistics(host: u32, flavor: c_int, info: *mut c_int, count: *mut u32) -> c_int;
@@ -1032,6 +1033,22 @@ pub fn signal(pid: pid_t, expected: Identity, signal: c_int) -> Result<(), Signa
 pub fn now_ns() -> u64 {
     // SAFETY: no arguments, cannot fail.
     ticks_to_ns(unsafe { mach_absolute_time() })
+}
+
+/// Nanoseconds since boot on two clocks: [`now_ns`], which stops while the
+/// Mac sleeps, and one that keeps going.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Clock {
+    pub awake_ns: u64,
+    pub total_ns: u64,
+}
+
+pub fn clock() -> Clock {
+    Clock {
+        awake_ns: now_ns(),
+        // SAFETY: no arguments, cannot fail.
+        total_ns: ticks_to_ns(unsafe { mach_continuous_time() }),
+    }
 }
 
 /// Converts mach ticks to nanoseconds (they differ on Apple Silicon).

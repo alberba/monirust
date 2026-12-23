@@ -150,8 +150,18 @@ or `Fully Charged` when it is connected to power and not charging. A desktop
 Mac shows no battery lines.
 
 The history graphs keep one 2-second point per point of graph width, newest at
-the right, and start again from a zero baseline after the window becomes
-visible again or history clears. They are continuous areas rather than a
+the right, and start from a zero baseline at launch and after a view switch. They
+keep filling while the window is hidden, minimised or covered: every 10 to 15
+seconds monirust reads only the counters behind the graphs on show, and the
+points in between are interpolated. Points follow real elapsed time, so a
+late sample does not squeeze the time axis. Time the Mac spent asleep is flat
+at 0, like the time before the first sample, except for memory pressure,
+which sleep does not empty: it is bridged like a gap. While the window is
+hidden the Energy graph misses more of the energy of processes that start and
+exit quickly, such as a build's, so it can step down when the window is hidden
+and up when it is shown again with no change in the load.
+
+The graphs are continuous areas rather than a
 cliff at the first sample: the part before the first sample is flat at 0 from
 the left edge and rises to the first value with the normal slope, a gap in the
 history is bridged by linear interpolation, and a gap at the newest end holds
@@ -160,9 +170,9 @@ graph when the window is too narrow for both; CPU, Memory, Disk, Network
 and Energy each show their own graph. CPU and memory pressure have fixed scales; the disk
 graph scales to the peak of its visible history with a 1 MB/s floor, and the
 network graph with a 1 KB/s floor and the power graph with a 1 W floor; all
-three label the top at the top-left in small text (for example `1.2 MB/s`). Network rates show "—" and a graph gap on the
-first sample after the window was hidden, a view switch or a new process
-instead of a spike. No graph is drawn while the window is hidden, minimised or
+three label the top at the top-left in small text (for example `1.2 MB/s`).
+The first sample after a view switch is a gap instead of a spike. No graph is
+drawn while the window is hidden, minimised or
 covered. Their area stays outlined even with no samples or near-zero load.
 
 ## Light by design
@@ -176,21 +186,26 @@ A monitor should not show up in its own list.
 | CPU, All view visible | **0.9 %** of one core (release build, 760 pt; median 0.5 %, 0.0–5.3 % per second) | 2.6 % (in the background) |
 | CPU, Network view visible | **0.8 %** of one core (release build, 900 pt, default sort; median 0.5 %, 0.0–4.5 % per second) | — |
 | CPU, Energy view visible | **2.3 %** of one core (release build, 900 pt, default sort; 41 MB of memory) | — |
-| CPU, window hidden | **~0 %**, no sampling at all | — |
+| CPU, window hidden | **~0 %** of one core (0.01 % in the All view, 0.04 % in the Energy view), only the graphs' counters are read | — |
 
 <sub>Measured once on an Apple Silicon Mac running a release build with about 680 processes while
 other builds ran on the shared Mac. Your numbers will differ. The figure is the main process.
 The Energy row was measured later, on a busier Mac with about 580 processes, where the All view took
 1.7 % instead of 0.9 %.
+The hidden row was measured over 60 s with the app hidden and about 590 processes; without any hidden
+sampling the same views took 0.004 % and 0.015 %.
 macOS services that AppKit starts on the app's behalf, and that therefore show in its group, are not
 included: `MTLCompilerService` (the Metal shader compiler), the Safari AutoFill helper started by
 search fields, and `SetStoreUpdateService`.</sub>
 
 - **Native AppKit** through [`objc2`](https://github.com/madsmtm/objc2): no
   web view, no GUI toolkit, no threads of its own.
-- **It sleeps when you are not looking.** Sampling runs every two seconds only
-  while the window can be seen, and stops when it is hidden, minimised or
-  covered by another window.
+- **It nearly sleeps when you are not looking.** Full sampling runs every two
+  seconds only while the window can be seen. When it is hidden, minimised or
+  covered, a slow timer (every 10 seconds, or up to 15 when macOS batches
+  wake-ups) reads only the machine counters behind the current view's graphs.
+  Nothing is drawn, the table is not touched, and no process is read, except
+  for each one's energy counter while the Energy view is selected.
 - **Read once, reuse.** A process's name, path, group, icon, arguments and
   environment are read when it first appears; standard descriptors are checked
   only for candidate orphans, re-checked every few samples, and a process

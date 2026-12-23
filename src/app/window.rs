@@ -223,10 +223,10 @@ pub fn layout_summary(ui: &Ui) {
     apply_layout(&ui.summary.borrow(), width);
 }
 
-/// Empties every graph: history starts empty when the window is visible again.
-pub fn clear_graph_history(summary: &SummaryBar) {
+/// Shows what every graph recorded while the window could not be seen.
+pub fn show_graph_history(summary: &SummaryBar) {
     for (_, graph) in &summary.graphs {
-        graph.clear();
+        graph.show_history();
     }
 }
 

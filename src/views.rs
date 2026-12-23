@@ -7,7 +7,7 @@
 //! stay as they are.
 
 use crate::format::{MISSING, Memory, Power, Rate};
-use crate::history::{GraphSpec, Ink, Mode, Reading, Scale};
+use crate::history::{Asleep, GraphSpec, Ink, Mode, Reading, Scale};
 use crate::monitor::{Column, HiddenCounts, Needs, Sort, Summary};
 use crate::sys::BatteryState;
 
@@ -305,6 +305,7 @@ impl GraphKind {
     pub fn spec(self) -> GraphSpec {
         match self {
             GraphKind::Cpu => GraphSpec {
+                asleep: Asleep::Zero,
                 mode: Mode::Stacked,
                 series: 2,
                 inks: &[Ink::Blue, Ink::Red],
@@ -313,6 +314,7 @@ impl GraphKind {
                 unit: crate::format::percent,
             },
             GraphKind::Memory => GraphSpec {
+                asleep: Asleep::Gap,
                 mode: Mode::Overlaid,
                 series: 1,
                 inks: &[Ink::Green, Ink::Orange, Ink::Red],
@@ -321,6 +323,7 @@ impl GraphKind {
                 unit: crate::format::percent,
             },
             GraphKind::Disk => GraphSpec {
+                asleep: Asleep::Zero,
                 mode: Mode::Stacked,
                 series: 2,
                 inks: &[Ink::Blue, Ink::Orange],
@@ -331,6 +334,7 @@ impl GraphKind {
                 unit: crate::format::rate,
             },
             GraphKind::Network => GraphSpec {
+                asleep: Asleep::Zero,
                 mode: Mode::Overlaid,
                 series: 2,
                 inks: &[Ink::Orange, Ink::Blue],
@@ -339,6 +343,7 @@ impl GraphKind {
                 unit: crate::format::rate,
             },
             GraphKind::Power => GraphSpec {
+                asleep: Asleep::Zero,
                 mode: Mode::Stacked,
                 series: 1,
                 inks: &[Ink::Green],
@@ -462,9 +467,15 @@ impl View {
             .panels
             .iter()
             .fold(columns, |needs, &panel| needs.union(panel.needs()));
+        panels.union(self.graph_needs())
+    }
+
+    /// Figures the history graphs alone show: all that is read while the
+    /// window cannot be seen.
+    pub fn graph_needs(&self) -> Needs {
         self.graphs
             .iter()
-            .fold(panels, |needs, &graph| needs.union(graph.needs()))
+            .fold(Needs::NONE, |needs, &graph| needs.union(graph.needs()))
     }
 }
 
@@ -809,6 +820,19 @@ mod tests {
         assert!(!network.per_sample_ink);
         assert_eq!(network.scale, Scale::PeakOfHistory { floor: 1024.0 });
         assert_eq!((network.unit)(1.2 * 1024.0 * 1024.0, '.'), "1.2 MB/s");
+    }
+
+    #[test]
+    fn only_memory_pressure_leaves_a_gap_while_asleep() {
+        assert_eq!(GraphKind::Memory.spec().asleep, Asleep::Gap);
+        for kind in [
+            GraphKind::Cpu,
+            GraphKind::Disk,
+            GraphKind::Network,
+            GraphKind::Power,
+        ] {
+            assert_eq!(kind.spec().asleep, Asleep::Zero);
+        }
     }
 
     #[test]

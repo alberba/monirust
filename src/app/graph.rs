@@ -4,7 +4,8 @@
 use std::cell::RefCell;
 
 use monirust::history::{
-    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, capacity_for_width, scale_label, scale_max,
+    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, Slots, capacity_for_width, scale_label,
+    scale_max,
 };
 use objc2::rc::Retained;
 use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
@@ -69,26 +70,25 @@ impl GraphView {
         view
     }
 
-    /// Adds one sample and asks for one redraw, unless the graph is hidden.
-    pub fn push(&self, reading: Reading) {
+    /// Adds the sample of `slots` to the history and touches nothing on
+    /// screen, unless the graph is hidden for lack of width.
+    pub fn record(&self, slots: Slots, reading: Reading) {
         if self.isHidden() {
             return;
         }
         let capacity = capacity_for_width(self.bounds().size.width);
-        {
-            let mut history = self.ivars().history.borrow_mut();
-            if history.capacity() != capacity {
-                history.set_capacity(capacity);
-            }
-            history.push(reading);
+        let mut history = self.ivars().history.borrow_mut();
+        if history.capacity() != capacity {
+            history.set_capacity(capacity);
         }
-        self.update_peak_label();
-        self.request_display();
+        history.record(slots, reading, self.ivars().spec.asleep);
     }
 
-    /// Empties the history; the graph starts blank until the next sample.
-    pub fn clear(&self) {
-        self.ivars().history.borrow_mut().clear();
+    /// Shows what was recorded, with one redraw.
+    pub fn show_history(&self) {
+        if self.isHidden() {
+            return;
+        }
         self.update_peak_label();
         self.request_display();
     }
@@ -149,8 +149,8 @@ impl GraphView {
     }
 
     /// True while the view is attached to a window that is on screen. AppKit
-    /// does not draw occluded, minimised or hidden windows, and the refresh
-    /// timer stops when the window cannot be seen.
+    /// does not draw occluded, minimised or hidden windows, and the hidden
+    /// timer only records, without asking for a redraw.
     fn window_is_visible(&self) -> bool {
         self.window().is_some_and(|window| window.isVisible())
     }
@@ -288,9 +288,11 @@ struct SeriesPoint {
 /// Turns the valid samples of `history` into a continuous series polyline in
 /// a graph `width` points wide, using `bounds` for each valid sample:
 ///
-/// - Missing history before the first sample (including after a clear on
-///   resume) is a flat zero baseline from the left edge, ramping to the first
-///   value with the normal slope between samples.
+/// - Missing history before the first sample is a flat zero baseline from the
+///   left edge, ramping to the first value with the normal slope between
+///   samples. In a full buffer nothing is missing: leading gaps only lost
+///   their earlier end off the left edge, so the first value is held back to
+///   it.
 /// - A gap keeps its slot on the x axis but contributes no vertex, so the
 ///   line joins the neighbouring valid samples by linear interpolation.
 /// - The last value is held to the right edge, including trailing gaps and
@@ -301,6 +303,7 @@ fn series_points(
     bounds: impl Fn(Reading) -> (f64, f64),
 ) -> Vec<SeriesPoint> {
     let mut points = Vec::new();
+    let full = history.len() == history.capacity();
     let x0 = width - history.len() as f64;
     for (index, sample) in history.iter().enumerate() {
         if sample.gap {
@@ -308,17 +311,17 @@ fn series_points(
         }
         let x = x0 + index as f64;
         let (lower, upper) = bounds(sample);
-        if points.is_empty() && x > 0.0 && x < 1.0 {
-            // A full history in a fractional width: the oldest sample sits
-            // less than a column from the edge, so hold it there instead of
-            // ramping up from zero.
+        if points.is_empty() && x > 0.0 && (full || x < 1.0) {
+            // Leading gaps of a full history, or a fractional width that
+            // puts the oldest sample less than a column from the edge: hold
+            // the value there instead of ramping up from zero.
             points.push(SeriesPoint {
                 x: 0.0,
                 lower,
                 upper,
                 ink: sample.ink,
             });
-        } else if points.is_empty() && x >= 1.0 {
+        } else if points.is_empty() && x > 0.0 {
             points.push(SeriesPoint {
                 x: 0.0,
                 lower: 0.0,
@@ -417,6 +420,7 @@ fn fill(path: &NSBezierPath, ink: Ink, alpha: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use monirust::history::Asleep;
 
     #[test]
     fn levels_are_clamped_fractions_of_the_scale() {
@@ -485,7 +489,7 @@ mod tests {
             ],
         );
 
-        // Cleared on resume: the graph starts again from 0.
+        // Cleared, as after a width change that hid it: it starts again from 0.
         history.clear();
         history.push(Reading::new(&[0.75], 0));
         assert_points(
@@ -539,6 +543,26 @@ mod tests {
         only_gaps.push(Reading::no_value(0));
         only_gaps.push(Reading::no_value(0));
         assert!(points(&only_gaps, 3.0).is_empty());
+    }
+
+    #[test]
+    fn leading_gaps_of_a_full_history_hold_the_first_value() {
+        // A steady 0.5 sampled every 5 slots while hidden, for longer than
+        // the graph covers: whatever scrolled off, no notch at the left.
+        let mut history = History::with_capacity(20);
+        let hidden = Slots {
+            asleep: 0,
+            awake: 5,
+        };
+        for _ in 0..5 {
+            history.record(hidden, Reading::new(&[0.5], 0), Asleep::Zero);
+        }
+        for _ in 0..10 {
+            history.push(Reading::new(&[0.5], 0));
+            let series = points(&history, 20.0);
+            assert_eq!(series[0].x, 0.0);
+            assert!(series.iter().all(|point| point.upper == 0.5), "{series:?}");
+        }
     }
 
     #[test]
