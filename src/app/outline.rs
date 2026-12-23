@@ -116,17 +116,21 @@ pub fn sync(host: &impl Host) -> usize {
         .map(|scroll| scroll.contentView());
     let scrolled = clip.as_ref().map(|clip| clip.bounds());
     let mut steps = Steps::default();
-    sync_children(host, None, &mut steps);
+    sync_children(host, None, false, &mut steps);
 
-    // Children the outline has loaded, the outermost first: removing a row
-    // unloads what is inside. A process that moves to another parent can be in
-    // both for a moment. That is safe: each step names its row by parent and
-    // index, and opening and selecting rows wait until all are taken.
+    // Children the outline has loaded, in two passes: all removals first, so
+    // a process that moves to another parent (a reused pid, an `exec`, a
+    // change of folder, a parent that exits) is never in two places at once.
+    // The tests also pass without the first pass, but AppKit does not promise
+    // that an item may have two parents, even for a moment.
+    // The outermost rows go first: removing a row unloads what is inside.
     let mut loaded: Vec<Row> = host.tree().borrow().children.keys().copied().collect();
     loaded.sort_by_key(|row| row.level());
-    for parent in loaded {
-        if host.tree().borrow().children.contains_key(&parent) {
-            sync_children(host, Some(parent), &mut steps);
+    for removals_only in [true, false] {
+        for &parent in &loaded {
+            if host.tree().borrow().children.contains_key(&parent) {
+                sync_children(host, Some(parent), removals_only, &mut steps);
+            }
         }
     }
     if steps.taken > 0 {
@@ -162,8 +166,8 @@ struct Steps {
 }
 
 /// Turns the rows shown under `parent`, or at the top level, into the wanted
-/// ones.
-fn sync_children(host: &impl Host, parent: Option<Row>, steps: &mut Steps) {
+/// ones, or only removes those not wanted.
+fn sync_children(host: &impl Host, parent: Option<Row>, removals_only: bool, steps: &mut Steps) {
     let outline = host.outline();
     let (count, parent_item) = {
         let mut guard = host.tree().borrow_mut();
@@ -174,6 +178,9 @@ fn sync_children(host: &impl Host, parent: Option<Row>, steps: &mut Steps) {
             Some(parent) => &tree.children[&parent],
         };
         tree.differ.diff(shown, &tree.wanted, &mut tree.ops);
+        if removals_only {
+            tree.ops.retain(|op| matches!(op, Op::Remove(_)));
+        }
         (tree.ops.len(), parent.map(|parent| tree.item(parent)))
     };
     for index in 0..count {
