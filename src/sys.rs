@@ -340,6 +340,11 @@ pub struct ProcessStrings {
     pub args: Vec<String>,
     /// The value of `__CFBundleIdentifier` in the environment, if set.
     pub bundle_id: Option<String>,
+    /// Whether launchd started it, or its parent, as one of its own jobs (a
+    /// launch agent, say) and not as an app that was opened. `None` when its
+    /// environment does not say, as in protected processes and in some
+    /// ordinary apps.
+    pub launchd_job: Option<bool>,
 }
 
 /// Reads a process's arguments and its `__CFBundleIdentifier` from the
@@ -421,6 +426,7 @@ fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
         offset = next;
     }
     let mut bundle_id = None;
+    let mut launchd_job = None;
     while offset < buf.len() && buf[offset] != 0 {
         let (entry, next) = next_string(buf, offset)?;
         offset = next;
@@ -430,12 +436,18 @@ fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
         {
             bundle_id = Some(String::from_utf8_lossy(value).into_owned());
         }
+        if let Some(value) = entry.strip_prefix(b"XPC_SERVICE_NAME=") {
+            // launchd names the job here: `application.…` for an opened app,
+            // `0` for what belongs to none.
+            launchd_job = Some(value != b"0" && !value.starts_with(b"application."));
+        }
     }
     let mut argv = argv.into_iter();
     Some(ProcessStrings {
         argv0: argv.next(),
         args: argv.collect(),
         bundle_id,
+        launchd_job,
     })
 }
 
@@ -1779,6 +1791,23 @@ mod tests {
         assert_eq!(parsed.argv0, None);
         assert!(parsed.args.is_empty());
         assert_eq!(parsed.bundle_id.as_deref(), Some("com.example.acme"));
+    }
+
+    #[test]
+    fn tells_a_launchd_job_from_an_app_that_was_opened() {
+        for (env, job) in [
+            (&["XPC_SERVICE_NAME=com.example.agent"][..], Some(true)),
+            (
+                &["XPC_SERVICE_NAME=application.com.example.acme.1.2"],
+                Some(false),
+            ),
+            (&["XPC_SERVICE_NAME=0"], Some(false)),
+            (&["A=1"], None),
+            (&[], None),
+        ] {
+            let parsed = parse_procargs(&procargs("/bin/ls", &["ls"], env)).unwrap();
+            assert_eq!(parsed.launchd_job, job, "{env:?}");
+        }
     }
 
     #[test]

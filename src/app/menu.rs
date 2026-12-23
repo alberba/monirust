@@ -111,6 +111,13 @@ pub fn install(app: &NSApplication, mtm: MainThreadMarker, target: &AnyObject) {
     quit.setKeyEquivalentModifierMask(NSEventModifierFlags::Command | NSEventModifierFlags::Option);
     add(
         &view,
+        texts::QUIT_AND_REOPEN_MENU,
+        sel!(quitAndReopen:),
+        "",
+        mtm,
+    );
+    add(
+        &view,
         texts::QUIT_ABANDONED_MENU,
         sel!(quitAbandoned:),
         "",
