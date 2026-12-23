@@ -291,7 +291,7 @@ impl State {
                 }
                 Row::Process(pid) => {
                     if let Some(process) = self.monitor.process(pid) {
-                        out.push_str(&process.name);
+                        out.push_str(process.display_name());
                         if process.abandoned {
                             out.push_str(" — Abandoned");
                         }

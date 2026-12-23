@@ -86,7 +86,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
             Target::Process {
                 pid,
                 identity: process.identity,
-                name: process.name.clone(),
+                name: process.display_name().to_owned(),
             }
         }
         Row::Group(id) => {
@@ -310,7 +310,7 @@ fn abandoned_entries(controller: &Controller) -> Vec<AbandonedEntry> {
         entries.push(AbandonedEntry {
             pid: process.pid,
             identity: process.identity,
-            name: process.name.clone(),
+            name: process.display_name().to_owned(),
             app,
             reason,
             // Views without a Memory column do not read it; the sheet does.

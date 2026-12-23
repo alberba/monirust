@@ -643,3 +643,39 @@ fn launch_items_help_and_missing_label() {
     assert!(body.contains("\"applied_commands\":[]"), "{body}");
     assert!(!body.contains("launchctl disable"), "{body}");
 }
+
+#[test]
+fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
+    let name = format!("monirust-report-{}.sh", std::process::id());
+    let script = std::env::temp_dir().join(&name);
+    fs::write(&script, "while :; do /bin/sleep 300; done\n").expect("write script");
+    let shell = SleepGuard::spawn_program(
+        Path::new("/bin/bash"),
+        &[script.to_str().unwrap(), "--password=hunter2"],
+    );
+
+    let table = run_cli(&["list", "--expand", "--filter", &name]);
+    let json = run_cli(&["list", "--json", "--filter", &name]);
+    let inline = SleepGuard::spawn_program(
+        Path::new("/bin/bash"),
+        &["-c", "read -r _ < /dev/zero; : hunter2"],
+    );
+    let whole = run_cli(&["list", "--expand"]);
+    let _ = fs::remove_file(&script);
+
+    let table = stdout(&table);
+    // The human table cuts long names.
+    let shown = format!("{:>6} {}", shell.pid(), &name[..12]);
+    assert!(table.contains(&shown), "{table}");
+    let json = stdout(&json);
+    assert!(json.contains("\"name\":\"bash\""), "{json}");
+    assert!(
+        json.contains(&format!("\"display_name\":\"{name}\"")),
+        "{json}"
+    );
+    let whole = stdout(&whole);
+    assert!(whole.contains(&format!("{:>6} bash", inline.pid())));
+    for output in [table, json, whole] {
+        assert!(!output.contains("hunter2"));
+    }
+}

@@ -1,7 +1,8 @@
 //! Searching the web for a process or app by name, in the default browser.
 //!
-//! Only the row's displayed name is sent, never its path or arguments, and
-//! nothing leaves the machine until the user invokes the command.
+//! Only an app's or an executable's name is sent, never a path, an argument or
+//! the script a process row is named after, which can be private. Nothing
+//! leaves the machine until the user invokes the command.
 
 use std::fmt::Write;
 
@@ -31,8 +32,9 @@ pub fn title(name: &str) -> String {
     format!("Search the Web for “{name}”")
 }
 
-/// The name a row stands for: the app name of a group, the executable name
-/// of a process. None for the macOS group, which is no app to search for.
+/// The name to search for: the app name of a group, the executable name of a
+/// process, even when the row shows the script it runs. None for the macOS
+/// group, which is no app to search for.
 pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
     let state = controller.state();
     match row {
@@ -44,7 +46,7 @@ pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
         Row::Process(pid) => state
             .monitor
             .process(pid)
-            .map(|process| process.name.clone()),
+            .map(|process| process.web_search_name().to_owned()),
     }
 }
 

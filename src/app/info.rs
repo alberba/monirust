@@ -498,7 +498,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let parent = describe_process(controller, parent_pid(pid));
             let responsible_pid = sys::responsibility(pid);
             let responsible = match responsible_pid {
-                Some(other) if other == pid => format!("{} (PID {pid})", process.name),
+                Some(other) if other == pid => format!("{} (PID {pid})", process.display_name()),
                 other => describe_process(controller, other),
             };
             let user = sys::user_name(process.uid).unwrap_or_else(|| process.uid.to_string());
@@ -525,7 +525,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 SectionData {
                     title: "Identity and Origin",
                     fields: vec![
-                        field("Name", process.name.clone()),
+                        field("Name", process.display_name().to_owned()),
                         number("PID", pid.to_string()),
                         field("App", app_name),
                         field("Parent Process", parent),
@@ -562,7 +562,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 },
             ];
             Some(Content {
-                title: process.name.clone(),
+                title: process.display_name().to_owned(),
                 subtitle: "Process".to_owned(),
                 sections,
                 target,
@@ -675,7 +675,7 @@ fn describe_process(controller: &Controller, pid: Option<pid_t>) -> String {
     let name = state
         .monitor
         .process(pid)
-        .map(|process| process.name.clone())
+        .map(|process| process.display_name().to_owned())
         .or_else(|| sys::short_info(pid).map(|info| info.name));
     match name {
         Some(name) if !name.is_empty() => format!("{name} (PID {pid})"),

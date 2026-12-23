@@ -14,6 +14,7 @@ use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::format::Power;
 use crate::group::{self, Key, Kind, Process};
+use crate::naming;
 use crate::nstat::{NetworkStatistics, ProcessTraffic};
 use crate::signature::{Signature, SignatureCache};
 use crate::sys::{
@@ -38,7 +39,10 @@ const NETWORK_BACKOFF_REFRESHES: u32 = 5;
 pub struct TrackedProcess {
     pub pid: pid_t,
     pub uid: u32,
+    /// File name of the executable.
     pub name: String,
+    /// What it runs, when that says more than `name` (see [`naming`]).
+    running: Option<String>,
     pub path: Option<String>,
     pub group: GroupId,
     pub identity: Identity,
@@ -127,7 +131,27 @@ pub struct TrackedProcess {
     descriptors_ruled_out: bool,
 }
 
+/// Whether to read the arguments and environment of a process of our user:
+/// it may need attribution (not in an app bundle), may be abandoned (its
+/// parent is launchd) or may run a script that names it (Python lives in a
+/// bundle of its own).
+fn needs_strings(name: &str, path: Option<&str>, ppid: pid_t) -> bool {
+    ppid == 1 || naming::is_interpreter(name) || path.and_then(group::user_facing_bundle).is_none()
+}
+
 impl TrackedProcess {
+    /// Name shown for the process: what it runs, or else its executable.
+    /// Private script names can appear here, so it never leaves the Mac.
+    pub fn display_name(&self) -> &str {
+        self.running.as_deref().unwrap_or(&self.name)
+    }
+
+    /// The name to send when searching the web: always the executable's, as a
+    /// script's can be private.
+    pub fn web_search_name(&self) -> &str {
+        &self.name
+    }
+
     /// Tooltip and sheet reason when this process is abandoned.
     pub fn abandoned_reason(&self, now_ns: u64) -> Option<String> {
         if !self.abandoned {
@@ -513,7 +537,12 @@ impl Filter {
     }
 
     fn matches_process(&self, process: &TrackedProcess) -> bool {
-        self.pid == Some(process.pid) || self.matches(&process.name)
+        self.pid == Some(process.pid)
+            || self.matches(&process.name)
+            || process
+                .running
+                .as_deref()
+                .is_some_and(|running| self.matches(running))
     }
 }
 
@@ -646,6 +675,7 @@ impl GroupFigures {
 
 /// A newcomer's state, kept apart from the [`Process`] used to group it.
 struct Fresh {
+    running: Option<String>,
     identity: Identity,
     cpu_ns: u64,
     cpu_time: Option<u64>,
@@ -1017,18 +1047,15 @@ impl Monitor {
         let write_rate = disk
             .filter(|_| !disk_baseline)
             .map(|disk| bytes_per_second(disk.bytes_written, now.saturating_sub(started_ns)));
-        // Only read the argument/environment block for processes that may
-        // need attribution (not already in an app bundle) or may be
-        // abandoned (already parented by launchd), and only for our user.
-        let read_strings = info.uid == self.uid
-            && (info.ppid == 1
-                || path
-                    .as_deref()
-                    .and_then(group::user_facing_bundle)
-                    .is_none());
+        let read_strings = info.uid == self.uid && needs_strings(&name, path.as_deref(), info.ppid);
         let strings = read_strings.then(|| sys::process_strings(pid));
+        let mut running = None;
         let (args, bundle_id, starter_app, strings_read) = match strings.flatten() {
             Some(strings) => {
+                // After an `exec` in between, these would be the arguments of
+                // another program than `name`. The next sample starts again.
+                running = naming::display_name(&name, &strings.argv0, &strings.args)
+                    .filter(|_| sys::identity(pid) == Some(identity));
                 let bundle_id = strings.bundle_id.filter(|id| !id.is_empty());
                 let starter_app = bundle_id.as_deref().and_then(bundle::resolve);
                 (Some(strings.args), bundle_id, starter_app, true)
@@ -1036,6 +1063,7 @@ impl Monitor {
             None => (None, None, None, false),
         };
         self.fresh_state.push(Fresh {
+            running,
             identity,
             cpu_ns: usage.as_ref().map_or(0, |usage| usage.cpu_ns),
             cpu_time,
@@ -1092,6 +1120,7 @@ impl Monitor {
         let fresh = self.fresh.drain(..).zip(self.fresh_state.drain(..));
         for ((process, state), app) in fresh.zip(apps) {
             let Fresh {
+                running,
                 identity,
                 cpu_ns,
                 cpu_time,
@@ -1169,6 +1198,7 @@ impl Monitor {
                     pid: process.pid,
                     uid: process.uid,
                     name: process.name,
+                    running,
                     path: process.path,
                     group: id,
                     identity,
@@ -2264,7 +2294,7 @@ fn compare_groups(
 
 fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Ordering {
     let order = match sort.column {
-        Column::Name => compare_names(&a.name, &b.name),
+        Column::Name => compare_names(a.display_name(), b.display_name()),
         Column::Cpu => compare_cpu(a.cpu, b.cpu),
         Column::CpuTime => a.cpu_time.cmp(&b.cpu_time),
         Column::Threads => a.threads.cmp(&b.threads),
@@ -2283,7 +2313,7 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
         Column::Processes | Column::Pid => a.pid.cmp(&b.pid),
     };
     directed(order, sort)
-        .then_with(|| compare_names(&a.name, &b.name))
+        .then_with(|| compare_names(a.display_name(), b.display_name()))
         .then(a.pid.cmp(&b.pid))
 }
 
@@ -3619,6 +3649,7 @@ mod tests {
                 pid,
                 uid: 501,
                 name,
+                running: None,
                 path: Some(path.to_owned()),
                 group,
                 identity: Identity {
@@ -4090,6 +4121,79 @@ mod tests {
             (unfiltered.members, unfiltered.cpu, unfiltered.memory),
             "a search does not change a group's totals"
         );
+    }
+
+    #[test]
+    fn a_running_name_is_searched_and_sorted_beside_the_executable() {
+        let mut monitor = fake_monitor();
+        monitor.processes.get_mut(&7).unwrap().running = Some("a-server.mjs".to_owned());
+        let by_name = Sort {
+            column: Column::Name,
+            ascending: true,
+        };
+        for text in ["A-Server", "cargo"] {
+            let mut members = Vec::new();
+            monitor.visible_members(2, by_name, &Filter::new(text), &mut members);
+            assert_eq!(members, [7], "{text}");
+        }
+        let mut members = Vec::new();
+        monitor.visible_members(2, by_name, &Filter::default(), &mut members);
+        assert_eq!(members[0], 7, "sorted by the name shown");
+        // Commands that need the executable keep getting it.
+        assert_eq!(monitor.process(7).unwrap().name, "cargo");
+        assert_eq!(monitor.process(7).unwrap().display_name(), "a-server.mjs");
+        assert_eq!(monitor.process(6).unwrap().display_name(), "tool");
+    }
+
+    #[test]
+    fn a_web_search_never_sends_the_script() {
+        let mut monitor = fake_monitor();
+        let process = monitor.processes.get_mut(&7).unwrap();
+        process.running = Some("hunter2.mjs".to_owned());
+        assert_eq!(process.display_name(), "hunter2.mjs");
+        assert_eq!(process.web_search_name(), "cargo");
+    }
+
+    #[test]
+    fn arguments_are_read_for_interpreters_inside_bundles() {
+        let python = "/opt/python/Resources/Python.app/Contents/MacOS/Python";
+        assert!(needs_strings("Python", Some(python), 40));
+        let helper = "/Applications/Acme.app/Contents/MacOS/Acme Helper";
+        assert!(!needs_strings("Acme Helper", Some(helper), 40));
+        assert!(needs_strings("Acme Helper", Some(helper), 1));
+        assert!(needs_strings("tool", Some("/opt/bin/tool"), 40));
+        assert!(needs_strings("tool", None, 40));
+    }
+
+    #[test]
+    fn a_script_names_its_shell_without_moving_its_group() {
+        let folder = std::env::temp_dir().join(format!("monirust-name-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("nightly-report.sh");
+        std::fs::write(&script, "read -r _\n").unwrap();
+        let mut child = std::process::Command::new("/bin/sh")
+            .args([script.as_os_str(), "--password=hunter2".as_ref()])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as pid_t;
+        let mut monitor = Monitor::new();
+        // `/bin/sh` hands over to another shell with `exec`: wait for it.
+        let mut shown = String::new();
+        for _ in 0..50 {
+            monitor.refresh(Needs::NONE);
+            shown = monitor.process(pid).unwrap().display_name().to_owned();
+            if shown == "nightly-report.sh" {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let executable = monitor.process(pid).unwrap().name.clone();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(shown, "nightly-report.sh");
+        assert!(naming::is_interpreter(&executable), "{executable}");
     }
 
     #[test]
