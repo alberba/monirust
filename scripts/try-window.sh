@@ -16,27 +16,29 @@ Usage: scripts/try-window.sh COMMAND
     --minutes N             Stop by itself after N minutes (default 30)
   look RUN                  List what can be pressed, the open sheet, the rows
   press RUN LABEL           Press a button or a menu item: "View > CPU"
-    --outside               Also when it may act on real processes or other apps
+    --outside               Also when it may act on real processes or other apps,
+                            or is not known not to
   row RUN TEXT [ACTION]     select (default), expand or collapse the row with
                             a cell that says exactly TEXT: a name or a PID
   search RUN TEXT           Type TEXT in the search field; "" clears it
   shot RUN FILE.png [sheet] Capture the window with its sheet, or the sheet only
-  measure RUN [SECONDS]     CPU and memory, over 60 seconds by default
+  measure RUN [SECONDS]     CPU and memory, over 60 seconds by default, 12
+                            at least; fails when a window was covered
   stop RUN                  Quit the copy and remove all it left
+  self-test                 Check the rule that decides what `press` refuses
   clean                     Remove what earlier runs of this script left, and
                             the builds of --against in this checkout
 
 The copy has its own bundle identifier and preferences, and no automatic update
-check or What's New sheet. Nothing here activates it, but its window can come
-forward. It shows, and can quit, the REAL processes of this Mac: select only
-rows that are yours, and publish no capture of real data.
+check or What's New sheet. It opens behind the app in use, but monirust asks to
+come forward when it opens. It shows, and can quit, the REAL processes of this
+Mac: select only rows that are yours, and publish no capture of real data.
 
-`start` waits for the window. `press`, `row`, `search` and `look` act on the
-first copy (the one built from this checkout), and leave memory in use in it:
-measure copies that nobody has driven. `measure` says how many times each copy
-refreshed: a covered window refreshes less, and does not count.
-With the screen locked macOS hides windows from the accessibility API: only
-menu items, `shot`, `measure` and `stop` work.
+`press`, `row`, `search` and `look` act on the first copy, built from this
+checkout, and leave memory in use in it: measure copies that nobody has driven.
+
+With the screen locked, only menu items, `measure`, `stop` and `clean` work, and
+`shot` while the display is still awake: macOS gives no image once it sleeps.
 TEXT
 }
 
@@ -54,10 +56,20 @@ use() {
 	run=$1 dir=$folder.$1
 }
 
+driver() { "$dir/driver" "$@"; }
+
 # Pids of the processes whose executable is inside $1. Asked again each time:
 # a stored pid can end and go to another process, or change when it reopens.
-pids() {
-	ps -axo pid=,comm= | awk -v inside="$1/" '{ pid = $1; sub(/^ *[0-9]+ /, ""); if (index($0, inside) == 1) print pid }'
+# Without the driver, which is made first, no copy was opened.
+pids() { [[ ! -x $dir/driver ]] || driver pids "$1"; }
+
+# Whether `start` is still at work on the run. Without its pid it is not known,
+# and the run is left alone.
+starting() {
+	local starter
+	[[ -d $dir && ! -e $dir/ready ]] || return 1
+	starter=$(cat "$dir/starter" 2>/dev/null) || return 0
+	[[ -z $starter ]] || kill -0 "$starter" 2>/dev/null
 }
 
 pid_of() {
@@ -67,17 +79,15 @@ pid_of() {
 	echo "$pid"
 }
 
-driver() { "$dir/driver" "$@"; }
-
 # Every file that macOS keeps under an identifier that starts with $1.
 files_of() {
 	find ~/Library/{Preferences,Preferences/ByHost,Caches,HTTPStorages,WebKit,Cookies,"Saved Application State"} \
 		-maxdepth 1 -name "$1.*" 2>/dev/null || true
 }
 
-# Paths of the Launch Services registrations of the run folders $1.
+# Paths of the Launch Services registrations that start with $1.
 registered() {
-	"$register" -dump | sed -nE 's/^path: +(.*) \(0x[0-9a-f]+\)$/\1/p' | grep -F "$1." || true
+	"$register" -dump | sed -nE 's/^path: +(.*) \(0x[0-9a-f]+\)$/\1/p' | grep -F "$1" || true
 }
 
 # Quits the copies of the current run and removes what they left. Prints what
@@ -93,24 +103,35 @@ remove() {
 	done
 	sleep 0.5    # The preferences daemon writes a little later.
 	files_of "$prefix.$run" | while IFS= read -r file; do rm -rf "$file" || true; done
-	rm -rf "$dir" 2>/dev/null || true
-	left=$(pids "$dir"; files_of "$prefix.$run"; registered "$dir"; [[ ! -e $dir ]] || echo "$dir")
+	left=$(pids "$dir")
+	# The driver is in the folder, and finds again what would not end.
+	[[ $left ]] || rm -rf "$dir" 2>/dev/null || true
+	left=$([[ -z $left ]] || echo "$left"; files_of "$prefix.$run"; registered "$dir/"; [[ ! -e $dir ]] || echo "$dir")
 	[[ -z $left ]] || { printf 'try-window: could not remove:\n%s\n' "$left" >&2; return 1; }
 }
 
-# Removes the run when its time is up, or when `start` was killed half way.
+# Removes the run $1 minutes after it opened, or when `start` was killed.
 watch() {
-	local starter=$1 end=$((SECONDS + $2 * 60))
+	local end=0
 	while sleep 2 && [[ -d $dir ]]; do
-		if ((SECONDS > end)) || { [[ ! -e $dir/ready ]] && ! kill -0 "$starter" 2>/dev/null; }; then
-			remove
-			return
-		fi
+		if starting; then continue; fi
+		[[ ! -e $dir/ready ]] || ((end)) || end=$((SECONDS + $1 * 60))
+		((SECONDS < end)) || { remove; return; }
 	done
 }
 
-# Builds the source folder $1 into the target folder $2.
-build() { (cd "$1" && CARGO_TARGET_DIR=$2 cargo build --locked --bin monirust ${release:+--release}) >&2; }
+# Builds the source folder $1 into the target folder $2. For a subshell.
+build() {
+	cd "$1"
+	CARGO_TARGET_DIR=$2 exec cargo build --locked --bin monirust ${release:+--release} >&2
+}
+
+# Ends the builds, each with its own process group, and removes the run.
+abandon() {
+	local job
+	for job in $builds; do kill -- "-$job" 2>/dev/null || true; done
+	remove
+}
 
 # Assembles the copy $1 from the binary $2 and the source folder $3.
 assemble() {
@@ -118,24 +139,7 @@ assemble() {
 	version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$3/Cargo.toml" | head -n 1)
 	mkdir -p "$contents/MacOS"
 	cp "$2" "$contents/MacOS/monirust"
-	# The entries of bundle.sh that change how the app behaves.
-	cat > "$contents/Info.plist" <<-PLIST
-		<?xml version="1.0" encoding="UTF-8"?>
-		<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-		<plist version="1.0"><dict>
-		<key>CFBundleDevelopmentRegion</key><string>en</string>
-		<key>CFBundleExecutable</key><string>monirust</string>
-		<key>CFBundleIdentifier</key><string>$id</string>
-		<key>CFBundleLocalizations</key><array><string>en</string><string>es</string></array>
-		<key>CFBundleName</key><string>monirust</string>
-		<key>CFBundlePackageType</key><string>APPL</string>
-		<key>CFBundleShortVersionString</key><string>$version</string>
-		<key>CFBundleVersion</key><string>$version</string>
-		<key>NSHighResolutionCapable</key><true/>
-		<key>NSPrincipalClass</key><string>NSApplication</string>
-		<key>NSSupportsAutomaticGraphicsSwitching</key><true/>
-		</dict></plist>
-	PLIST
+	sed -e "s/@VERSION@/$version/" -e "s/@IDENTIFIER@/$id/" "$root/scripts/Info.plist" > "$contents/Info.plist"
 	codesign --force --sign - "$dir/$1/monirust.app" 2>/dev/null
 	defaults write "$id" CheckForUpdatesAutomatically -bool false
 	defaults write "$id" LastSeenVersion -string "$version"
@@ -160,52 +164,57 @@ launch() {
 }
 
 start() {
-	local release='' ref='' lang=en view=all minutes=30 prefs=() copies=(this) target sha old
+	local release='' ref='' lang=en view=all minutes=30 prefs=() copies=(this) target sha old copy
 	while (($#)); do
+		case $1 in --against | --lang | --view | --minutes) (($# >= 2)) || fail "$1 needs a value" ;; esac
 		case $1 in
 		--release) release=1; shift ;;
-		--against) ref=${2:?}; shift 2 ;;
-		--lang) lang=${2:?}; shift 2 ;;
-		--view) view=${2:?}; shift 2 ;;
+		--against) ref=$2; shift 2 ;;
+		--lang) lang=$2; shift 2 ;;
+		--view) view=$2; shift 2 ;;
 		--pref) (($# >= 4)) || fail "--pref needs KEY -TYPE VALUE"; prefs+=("${@:2:3}"); shift 4 ;;
-		--minutes) minutes=${2:?}; shift 2 ;;
+		--minutes) minutes=$2; shift 2 ;;
 		*) fail "unknown option $1" ;;
 		esac
 	done
 	[[ $lang == en || $lang == es ]] || fail "--lang is en or es"
 	[[ $minutes =~ ^[1-9][0-9]{0,3}$ ]] || fail "--minutes is a whole number"
-	grep -q "^    key: \"$view\",$" "$root/src/views.rs" || fail "there is no view '$view'"
+	grep -qxF "    key: \"$view\"," "$root/src/views.rs" || fail "there is no view '$view'"
 
 	target=${CARGO_TARGET_DIR:-$root/target}
 	local profile=${release:+release}
 	profile=${profile:-debug}
-	local other='' failed=''
+	builds=''    # Not local: `abandon` runs after this function.
+	[[ -z $ref ]] || sha=$(git -C "$root" rev-parse --verify --end-of-options "$ref^{commit}") || fail "unknown ref $ref"
+
+	# The folder comes before the builds, so that `clean` sees them.
+	use "$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+	trap abandon EXIT
+	trap 'exit 130' INT TERM HUP
+	mkdir -m 700 "$dir"
+	echo $$ > "$dir/starter"
+	set -m    # Own process groups: the watcher outlives this shell, and a build ends whole.
+	(trap '' HUP; trap - EXIT INT TERM; watch "$minutes") </dev/null >/dev/null 2>&1 &
+	(build "$root" "$target") &
+	builds=$!
 	if [[ $ref ]]; then
 		# An export, not a git worktree, which would be registered in the repository.
-		sha=$(git -C "$root" rev-parse --verify --end-of-options "$ref^{commit}") || fail "unknown ref $ref"
 		old=$target/try-against/$sha
 		mkdir -p "$old"
 		git -C "$root" archive "$sha" | tar -x -C "$old"
-		build "$old" "$old/target" &
-		other=$!
+		(build "$old" "$old/target") &
+		builds+=" $!"
 		copies+=(against)
 	fi
-	build "$root" "$target" || failed=1
-	[[ -z $other ]] || wait "$other" || failed=1
-	[[ -z $failed ]] || fail "the build failed"
-
-	use "$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
-	trap 'remove' EXIT
-	trap 'exit 130' INT TERM HUP
-	mkdir -m 700 "$dir"
-	set -m    # Its own process group, so that it outlives this shell.
-	(trap '' HUP; trap - EXIT INT TERM; watch $$ "$minutes") </dev/null >/dev/null 2>&1 &
 	set +m
+	local job
+	for job in $builds; do wait "$job" || fail "the build failed"; done
+	builds=''
 	swiftc -O "$root/scripts/try-window.swift" -o "$dir/driver"
+	driver self-test
 	driver permissions
 	assemble this "$target/$profile/monirust" "$root"
 	[[ -z $ref ]] || assemble against "$old/target/$profile/monirust" "$old"
-	local copy
 	for copy in "${copies[@]}"; do launch "$copy"; done
 	touch "$dir/ready"
 	trap - EXIT
@@ -213,51 +222,63 @@ start() {
 	for copy in "${copies[@]}"; do echo "$copy: pid $(pid_of "$copy")"; done
 }
 
+refreshes() { grep -c '^sample ' "$dir/$1/log" || true; }
+
 measure() {
-	local seconds=${1:-60} copy pid number=0 processes=() before=()
-	[[ $seconds =~ ^[0-9]{1,4}$ ]] || fail "SECONDS is a whole number"
-	pid_of this >/dev/null
+	local seconds=${1:-60} copy pid count number=0 processes=() copies=() before=() counts=() bad=''
+	[[ $seconds =~ ^[1-9][0-9]{1,3}$ && $seconds -ge 12 ]] || fail "SECONDS is a whole number from 12"
 	for copy in this against; do
-		[[ -d $dir/$copy ]] || continue
+		[[ $copy == this || -d $dir/$copy ]] || continue
 		pid=$(pid_of "$copy")
+		copies+=("$copy")
 		processes+=("$copy=$pid")
 		# One beside the other enough for both to be seen, and in front.
-		driver place "$pid" $((60 + number * 120)) $((80 + number * 120)) || echo "measuring the windows where they are"
-		number=$((number + 1))
+		driver place "$pid" $((60 + ${#copies[@]} * 120)) $((80 + ${#copies[@]} * 120)) ||
+			echo "measuring the window of '$copy' where it is"
 	done
 	sleep 6    # What moving them costs is not measured.
-	for copy in this against; do
-		[[ -d $dir/$copy ]] && before+=("$(grep -c '^sample ' "$dir/$copy/log")")
-	done
+	for copy in "${copies[@]}"; do before+=("$(refreshes "$copy")"); done
 	driver measure "$seconds" "${processes[@]}"
-	number=0
-	for copy in this against; do
-		[[ -d $dir/$copy ]] || continue
-		local count=$(($(grep -c '^sample ' "$dir/$copy/log") - before[number]))
-		echo "$copy: refreshed $count times"
-		((count * 3 >= seconds)) || echo "NOT VALID: the window of '$copy' was covered or hidden"
+	seconds=$((seconds / 6 * 6))
+	for copy in "${copies[@]}"; do
+		count=$(($(refreshes "$copy") - before[number]))
+		counts+=("$count")
 		number=$((number + 1))
+		echo "$copy: refreshed $count times of $((seconds / 2))"
+		# Nine of ten, and one that falls on the edge.
+		(((count + 1) * 20 >= seconds * 9)) || bad="the window of '$copy' was covered, hidden or slow"
 	done
+	count=$((counts[0] - ${counts[1]:-counts[0]}))
+	((${count#-} * 10 <= counts[0] + 10)) || bad=${bad:-the copies did not refresh as often as each other}
+	[[ -z $bad ]] || fail "NOT VALID: $bad"
 }
 
 clean() {
-	local name kept='' failed=0
+	local name kept='' busy='' failed=0 old=${CARGO_TARGET_DIR:-$root/target}/try-against
 	# A run is known by any of the things that it can leave.
 	for name in $({
 		ls -d "$folder".* 2>/dev/null
-		registered "$folder"
+		registered "$folder."
 		files_of "$prefix"
 	} | sed -nE "s#.*(monirust-try|monirust\.try)\.([0-9a-f]{8}).*#\2#p" | sort -u); do
 		use "$name"
-		if [[ -n $(pids "$dir") ]]; then
+		if starting || [[ -n $(pids "$dir") ]]; then
 			kept+=" $name"
 		else
-			remove || failed=1
-			echo "removed run $name"
+			if remove; then echo "removed run $name"; else failed=1; fi
 		fi
 	done
-	rm -rf "${CARGO_TARGET_DIR:-$root/target}/try-against"
-	[[ -z $kept ]] || echo "still open, left alone (use stop):$kept"
+	for name in "$folder".*; do
+		dir=$name
+		if starting; then busy=1; fi
+	done
+	if [[ $busy ]]; then
+		echo "a run is starting: kept the builds of --against"
+	elif [[ -d $old ]]; then
+		mv "$old" "$old.$$"    # At once, so that a run that starts now makes its own.
+		rm -rf "$old.$$"
+	fi
+	[[ -z $kept ]] || echo "still open or starting, left alone (use stop):$kept"
 	return $failed
 }
 
@@ -280,11 +301,22 @@ shot)
 	alone=()
 	[[ ${3:-} != sheet ]] || alone=(-a)
 	sleep 1    # Rows still slide into place after a change.
-	screencapture -x -o ${alone[@]+"${alone[@]}"} -l "$window" "$2"
+	screencapture -x -o ${alone[@]+"${alone[@]}"} -l "$window" "$2" ||
+		fail "macOS gave no image; it gives none while the display is asleep"
 	echo "$2"
 	;;
 measure) use "${1:-}"; measure "${@:2}" ;;
-stop) use "${1:-}"; remove; echo "stopped run $run; nothing left" ;;
+stop)
+	use "${1:-}"
+	[[ -d $dir || -n $(files_of "$prefix.$run") ]] || fail "there is no run $run"
+	remove
+	echo "stopped run $run; nothing left"
+	;;
+self-test)
+	swiftc "$root/scripts/try-window.swift" -o "$temporary/monirust-self-test.$$"
+	trap 'rm -f "$temporary/monirust-self-test.$$"' EXIT
+	"$temporary/monirust-self-test.$$" self-test
+	;;
 clean) clean ;;
 -h | --help | help) usage ;;
 *) usage >&2; exit 2 ;;

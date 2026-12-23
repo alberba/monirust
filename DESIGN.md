@@ -367,7 +367,7 @@ macOS only; no mobile layout. One window, two regions stacked: the outline fills
 
 ## Languages
 
-The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives in `src/texts.rs`, with both languages side by side in the same entry, compiled into the binary: nothing is loaded at launch, it works the same with and without an app bundle, and a missing translation does not compile. The areas and sentences of macOS processes are the exception: they are in `src/known.rs`, `src/known/entries.rs` and `src/known/extensions.rs`, beside their sources, with both languages in each entry too. macOS chooses the language, by the same matching it applies to a bundle's localisations. `CFBundleLocalizations` in `scripts/bundle.sh` declares both, so what AppKit adds (Services, the Edit menu's own items) follows too.
+The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives in `src/texts.rs`, with both languages side by side in the same entry, compiled into the binary: nothing is loaded at launch, it works the same with and without an app bundle, and a missing translation does not compile. The areas and sentences of macOS processes are the exception: they are in `src/known.rs`, `src/known/entries.rs` and `src/known/extensions.rs`, beside their sources, with both languages in each entry too. macOS chooses the language, by the same matching it applies to a bundle's localisations. `CFBundleLocalizations` in `scripts/Info.plist` declares both, so what AppKit adds (Services, the Edit menu's own items) follows too.
 
 **To add a text,** add an entry to the table in `src/texts.rs` and use its name:
 
