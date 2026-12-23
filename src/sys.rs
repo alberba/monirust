@@ -333,8 +333,9 @@ pub struct DiskStats {
 /// What [`process_strings`] reads from a process's `KERN_PROCARGS2` block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessStrings {
-    /// What the process calls itself, which can be anything.
-    pub argv0: String,
+    /// What the process calls itself, which can be anything, even empty.
+    /// `None` when it was started without any argument (`argc` 0).
+    pub argv0: Option<String>,
     /// Command-line arguments after `argv[0]`.
     pub args: Vec<String>,
     /// The value of `__CFBundleIdentifier` in the environment, if set.
@@ -376,13 +377,22 @@ pub fn process_strings(pid: pid_t) -> Option<ProcessStrings> {
             0,
         )
     };
-    // A full buffer means the block did not fit, as when the process ran
-    // `exec` in between: the kernel then drops its beginning, not its end.
-    if status != 0 || len >= buf.len() {
+    if status != 0 {
         return None;
     }
-    buf.truncate(len);
-    parse_procargs(&buf)
+    parse_filled(&buf, len)
+}
+
+/// Parses the `len` bytes the kernel wrote to `buf`.
+///
+/// `None` for a full buffer: the block did not fit, as when the process ran
+/// `exec` after its size was read, and the kernel then drops its beginning,
+/// not its end.
+fn parse_filled(buf: &[u8], len: usize) -> Option<ProcessStrings> {
+    if len >= buf.len() {
+        return None;
+    }
+    parse_procargs(&buf[..len])
 }
 
 /// Parses the block `KERN_PROCARGS2` returns: a 4-byte `argc`, the
@@ -423,7 +433,7 @@ fn parse_procargs(buf: &[u8]) -> Option<ProcessStrings> {
     }
     let mut argv = argv.into_iter();
     Some(ProcessStrings {
-        argv0: argv.next().unwrap_or_default(),
+        argv0: argv.next(),
         args: argv.collect(),
         bundle_id,
     })
@@ -1008,11 +1018,11 @@ pub fn home_dir(uid: u32) -> Option<String> {
     passwd_string(uid, |passwd| passwd.pw_dir).filter(|home| !home.is_empty())
 }
 
-/// Command line of `pid` with its `argv[0]`, or `None` when the kernel refuses
-/// it.
+/// Command line of `pid` with its `argv[0]`, empty when it was started without
+/// arguments, or `None` when the kernel refuses it.
 pub fn arguments(pid: pid_t) -> Option<Vec<String>> {
     let strings = process_strings(pid)?;
-    Some([vec![strings.argv0], strings.args].concat())
+    Some(strings.argv0.into_iter().chain(strings.args).collect())
 }
 
 /// Why a signal was not delivered.
@@ -1750,7 +1760,7 @@ mod tests {
             for argv0 in ["node", ""] {
                 let block = procargs(&path, &[argv0, "p.js", "", "hunter2"], &env);
                 let parsed = parse_procargs(&block).expect("parsed");
-                assert_eq!(parsed.argv0, argv0, "{path}");
+                assert_eq!(parsed.argv0.as_deref(), Some(argv0), "{path}");
                 assert_eq!(parsed.args, ["p.js", "", "hunter2"], "{path}");
                 assert_eq!(parsed.bundle_id.as_deref(), Some("com.example.acme"));
             }
@@ -1761,9 +1771,25 @@ mod tests {
         // The kernel leaves out the environment of protected processes.
         let parsed = parse_procargs(&procargs("/bin/ls", &["", "-l"], &[])).unwrap();
         assert_eq!(
-            (&*parsed.argv0, &*parsed.args),
-            ("", &["-l".to_owned()][..])
+            (parsed.argv0.as_deref(), &*parsed.args),
+            (Some(""), &["-l".to_owned()][..])
         );
+        // Started without arguments: the environment follows the path.
+        let parsed = parse_procargs(&procargs("/bin/ls", &[], &env)).unwrap();
+        assert_eq!(parsed.argv0, None);
+        assert!(parsed.args.is_empty());
+        assert_eq!(parsed.bundle_id.as_deref(), Some("com.example.acme"));
+    }
+
+    #[test]
+    fn a_block_that_fills_the_buffer_gives_nothing() {
+        // It parses, but its beginning may be missing.
+        let mut block = procargs("/bin/bash", &["bash", "p.sh"], &[]);
+        let len = block.len();
+        assert!(parse_procargs(&block).is_some());
+        assert_eq!(parse_filled(&block, len), None);
+        block.push(0);
+        assert_eq!(parse_filled(&block, len).unwrap().args, ["p.sh"]);
     }
 
     #[test]
@@ -1813,12 +1839,42 @@ mod tests {
             let _ = child.kill();
             let _ = child.wait();
             let strings = strings.expect("strings");
-            assert_eq!(strings.argv0, "", "{length}");
+            assert_eq!(strings.argv0.as_deref(), Some(""), "{length}");
             assert_eq!(strings.args, ["-u", "-"], "{length}");
             assert_eq!(all.unwrap(), ["", "-u", "-"], "{length}");
         }
         let _ = std::fs::remove_dir_all(&folder);
         assert!(!arguments(std::process::id() as pid_t).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_real_process_without_arguments_has_none() {
+        let mut pid: pid_t = 0;
+        let mut attributes: libc::posix_spawnattr_t = std::ptr::null_mut();
+        let nothing: [*mut libc::c_char; 1] = [std::ptr::null_mut()];
+        // SAFETY: the path is a C string, both lists end in a null pointer
+        // and the attributes are initialised before use. The child starts
+        // suspended, so it runs nothing before it is killed and reaped.
+        let strings = unsafe {
+            assert_eq!(libc::posix_spawnattr_init(&mut attributes), 0);
+            let flags = libc::POSIX_SPAWN_START_SUSPENDED as libc::c_short;
+            assert_eq!(libc::posix_spawnattr_setflags(&mut attributes, flags), 0);
+            let status = libc::posix_spawn(
+                &mut pid,
+                c"/bin/cat".as_ptr(),
+                std::ptr::null(),
+                &attributes,
+                nothing.as_ptr(),
+                nothing.as_ptr(),
+            );
+            libc::posix_spawnattr_destroy(&mut attributes);
+            assert_eq!(status, 0);
+            let strings = arguments(pid);
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
+            strings
+        };
+        assert_eq!(strings, Some(Vec::new()));
     }
 
     #[test]

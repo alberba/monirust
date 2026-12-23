@@ -1180,10 +1180,7 @@ impl Monitor {
         let mut running = None;
         let (args, bundle_id, starter_app, strings_read) = match strings.flatten() {
             Some(strings) => {
-                // After an `exec` in between, these would be the arguments of
-                // another program than `name`. The next sample starts again.
-                running = naming::display_name(&name, &strings.argv0, &strings.args)
-                    .filter(|_| sys::identity(pid) == Some(identity));
+                running = running_name(&name, &strings, identity, || sys::identity(pid));
                 let bundle_id = strings.bundle_id.filter(|id| !id.is_empty());
                 let starter_app = bundle_id.as_deref().and_then(bundle::resolve);
                 (Some(strings.args), bundle_id, starter_app, true)
@@ -2333,6 +2330,22 @@ impl Monitor {
     }
 }
 
+/// The name of what the program `name` runs, read from its arguments.
+///
+/// `identity_now` is only asked when there is one. If it no longer gives the
+/// `identity` that `name` was read for, the process ran `exec` in between and
+/// these may be the arguments of another program: the next sample starts
+/// again.
+fn running_name(
+    name: &str,
+    strings: &sys::ProcessStrings,
+    identity: Identity,
+    identity_now: impl FnOnce() -> Option<Identity>,
+) -> Option<String> {
+    let argv0 = strings.argv0.as_deref().unwrap_or_default();
+    naming::display_name(name, argv0, &strings.args).filter(|_| identity_now() == Some(identity))
+}
+
 /// Whether a standard descriptor can never be abandoned: a file, terminal,
 /// `/dev/null` or a missing descriptor rules the process out for good.
 fn rules_out_stdio(stdio: &[abandoned::Descriptor; 3]) -> bool {
@@ -2684,6 +2697,31 @@ mod tests {
             descriptors[1].kind,
             descriptors[2].kind,
         ]
+    }
+
+    #[test]
+    fn arguments_read_after_an_exec_name_nothing() {
+        let strings = |args: &[&str]| sys::ProcessStrings {
+            argv0: Some("node".to_owned()),
+            args: args.iter().map(|&arg| arg.to_owned()).collect(),
+            bundle_id: None,
+        };
+        let before = Identity {
+            unique_id: 7,
+            version: 1,
+        };
+        let after = Identity {
+            version: 2,
+            ..before
+        };
+        let name = |now| running_name("node", &strings(&["app.js"]), before, || now);
+        assert_eq!(name(Some(before)).as_deref(), Some("app.js"));
+        assert_eq!(name(Some(after)), None);
+        // It exited.
+        assert_eq!(name(None), None);
+        // Without a name there is nothing to check.
+        let unread = || panic!("read the identity");
+        assert_eq!(running_name("node", &strings(&[]), before, unread), None);
     }
 
     #[test]
