@@ -4,6 +4,7 @@
 //! when the process first appears. Each later sample costs one identity check
 //! per process plus one usage read for those the kernel lets us read.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -12,6 +13,7 @@ use std::rc::Rc;
 use libc::pid_t;
 
 use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
+use crate::app_names;
 use crate::bundle;
 use crate::busiest::App;
 use crate::extensions::only_extensions;
@@ -222,10 +224,10 @@ impl TrackedProcess {
         let app = self
             .starter_app
             .as_deref()
-            .map(group::bundle_name)
-            .or(self.bundle_id.as_deref())?;
+            .map(app_names::shown)
+            .or(self.bundle_id.as_deref().map(Cow::Borrowed))?;
         let running = now_ns.saturating_sub(self.started_ns) / 1_000_000_000;
-        Some(abandoned::reason(app, running))
+        Some(abandoned::reason(&app, running))
     }
 
     fn ignore_key(&self) -> Option<IgnoreKey> {
@@ -238,8 +240,11 @@ impl TrackedProcess {
 pub struct TrackedGroup {
     pub id: GroupId,
     pub key: Key,
-    /// Shared with the points of the history graphs that remember it.
+    /// The name of its file, for an app, whatever the language.
     pub name: Rc<str>,
+    /// The name to show in the window: see [`app_names`]. Shared with the
+    /// points of the history graphs that remember it.
+    pub shown_name: Rc<str>,
     pub members: Vec<pid_t>,
     /// Whether it is an app that is not open: macOS only runs its widgets or
     /// other extensions.
@@ -285,7 +290,20 @@ pub struct TrackedGroup {
     lowest_pid: pid_t,
 }
 
+/// The name to show for the group of `key`, called `name`.
+fn shown_name(key: &Key, name: &Rc<str>) -> Rc<str> {
+    match key.bundle().map(app_names::shown) {
+        Some(shown) if *shown != **name => shown.into(),
+        _ => Rc::clone(name),
+    }
+}
+
 impl TrackedGroup {
+    /// Whether `filter` finds it by the name shown or by that of its file.
+    fn matches(&self, filter: &Filter) -> bool {
+        filter.matches(&self.shown_name) || filter.matches(&self.name)
+    }
+
     pub fn kind(&self) -> Kind {
         self.key.kind()
     }
@@ -1549,11 +1567,13 @@ impl Monitor {
                     let id = self.next_group;
                     self.next_group += 1;
                     self.by_key.insert(key.clone(), id);
+                    let name = key.name().into();
                     self.groups.insert(
                         id,
                         TrackedGroup {
                             id,
-                            name: key.name().into(),
+                            shown_name: shown_name(&key, &name),
+                            name,
                             key,
                             members: Vec::new(),
                             only_extensions: false,
@@ -2465,19 +2485,19 @@ impl Monitor {
                 .reduce(|sum, cpu| sum + cpu)?;
             Some(App {
                 id: group.id,
-                name: Rc::clone(&group.name),
+                name: Rc::clone(&group.shown_name),
                 cpu: sum,
             })
         };
         self.groups.values().filter_map(of_group).collect()
     }
 
-    /// Whether the group's own name passes `filter`, as opposed to only
+    /// Whether one of the group's own names passes `filter`, as opposed to only
     /// some of its processes.
     pub fn group_name_matches(&self, id: GroupId, filter: &Filter) -> bool {
         self.groups
             .get(&id)
-            .is_some_and(|group| filter.matches(&group.name))
+            .is_some_and(|group| group.matches(filter))
     }
 
     /// The signature of `path`, read once and shared with the cache that
@@ -2531,7 +2551,7 @@ impl Monitor {
         // No group has the number 0.
         let row = (extensions, 0, &figures);
         let at = open.partition_point(|(id, figures)| {
-            let group = (&*self.groups[id].name, *id, figures);
+            let group = (&*self.groups[id].shown_name, *id, figures);
             compare_groups(group, row, sort).is_lt()
         });
         out.insert(at, TopRow::Extensions);
@@ -2592,8 +2612,8 @@ impl Monitor {
     fn sort_groups(&self, groups: &mut [(GroupId, GroupFigures)], sort: Sort) {
         groups.sort_by(|(a_id, a), (b_id, b)| {
             compare_groups(
-                (&self.groups[a_id].name, *a_id, a),
-                (&self.groups[b_id].name, *b_id, b),
+                (&self.groups[a_id].shown_name, *a_id, a),
+                (&self.groups[b_id].shown_name, *b_id, b),
                 sort,
             )
         });
@@ -2707,7 +2727,7 @@ impl Monitor {
             return;
         }
         let apple_group = self.is_apple_group(group, hidden);
-        let all_match = filter.matches(&group.name);
+        let all_match = group.matches(filter);
         for &pid in members {
             let Some(process) = self.processes.get(&pid) else {
                 continue;
@@ -2763,7 +2783,7 @@ impl Monitor {
             return;
         }
         let apple_group = self.is_apple_group(group, hidden);
-        let all = filter.matches(&group.name);
+        let all = group.matches(filter);
         out.extend(group.members.iter().copied().filter(|pid| {
             let Some(process) = self.processes.get(pid) else {
                 return false;
@@ -4820,11 +4840,13 @@ mod tests {
     }
 
     fn add_group(monitor: &mut Monitor, id: GroupId, key: Key, members: &[pid_t]) {
+        let name = key.name().into();
         monitor.groups.insert(
             id,
             TrackedGroup {
                 id,
-                name: key.name().into(),
+                shown_name: shown_name(&key, &name),
+                name,
                 key,
                 members: members.to_vec(),
                 only_extensions: false,
@@ -5230,6 +5252,98 @@ mod tests {
                 "{column:?}: {values:?}"
             );
         }
+    }
+
+    /// Two of Apple's apps with one name in Spanish, and an app of another
+    /// developer.
+    fn monitor_with_finder_names() -> Monitor {
+        let read = |bundle: &str| match bundle {
+            "/System/Applications/FindMy.app" | "/System/Applications/Seek.app" => {
+                "Buscar.app".to_owned()
+            }
+            other => panic!("asked for {other}"),
+        };
+        app_names::with(read, || {
+            let mut monitor = Monitor::default();
+            for (id, bundle) in [
+                (1, "/System/Applications/FindMy.app"),
+                (2, "/Applications/Calc.app"),
+                (3, "/System/Applications/Seek.app"),
+            ] {
+                let pid = id as pid_t;
+                add_group(&mut monitor, id, Key::App(bundle.to_owned()), &[pid]);
+                let path = format!("{bundle}/Contents/MacOS/main");
+                add_process(&mut monitor, pid, id, &path, Some(1.0), Some(100));
+            }
+            monitor
+        })
+    }
+
+    #[test]
+    fn groups_go_by_the_name_shown_and_are_found_by_either() {
+        let monitor = monitor_with_finder_names();
+        let names = |id| {
+            let group = monitor.group(id).unwrap();
+            (&*group.name, &*group.shown_name)
+        };
+        assert_eq!(names(1), ("FindMy", "Buscar"));
+        assert_eq!(names(2), ("Calc", "Calc"));
+
+        let by_name = Sort {
+            column: Column::Name,
+            ascending: true,
+        };
+        let shown = |text: &str| {
+            let (mut groups, mut top) = (Vec::new(), Vec::new());
+            let (filter, all) = (Filter::new(text), Hidden::default());
+            monitor.visible_groups(by_name, &filter, all, &mut groups);
+            monitor.visible_top(None, "Widgets", by_name, &filter, all, &mut top);
+            let same: Vec<_> = groups.iter().map(|&id| TopRow::Group(id)).collect();
+            assert_eq!(top, same);
+            for &id in &groups {
+                assert!(monitor.group_name_matches(id, &filter));
+                let mut members = Vec::new();
+                monitor.visible_members(id, by_name, &filter, &mut members);
+                assert_eq!(members, [id as pid_t], "{text}");
+            }
+            groups
+        };
+        // By the file it would be Calc, FindMy, Seek. The two of one name stay
+        // apart, by path, and in a fixed order.
+        assert_eq!(shown(""), [1, 3, 2]);
+        assert_eq!(shown("buscar"), [1, 3]);
+        assert_eq!(shown("findmy"), [1]);
+        assert_eq!(shown("seek"), [3]);
+
+        let apps = monitor.visible_group_cpu(Hidden::default(), |process| process.cpu);
+        let app = apps.iter().find(|app| app.id == 1).unwrap();
+        assert_eq!(&*app.name, "Buscar");
+    }
+
+    #[test]
+    fn a_refresh_asks_for_no_name_again() {
+        use std::sync::{Arc, Mutex};
+        let orphan = test_support::spawn_orphan(Some("com.apple.Chess"), Stdio::ClosedPipes);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&asked);
+        let read = move |bundle: &str| {
+            log.lock().unwrap().push(bundle.to_owned());
+            "Ajedrez".to_owned()
+        };
+        app_names::with(read, || {
+            let mut monitor = Monitor::new();
+            for _ in 0..3 {
+                monitor.refresh(ALL_NEEDS);
+                let process = monitor.process(orphan.pid).expect("orphan tracked");
+                let group = monitor.group(process.group).expect("its group exists");
+                assert_eq!((&*group.name, &*group.shown_name), ("Chess", "Ajedrez"));
+                let reason = process.abandoned_reason(sys::now_ns()).expect("abandoned");
+                assert!(reason.starts_with("Started by Ajedrez, "), "{reason}");
+            }
+        });
+        let asked = asked.lock().unwrap();
+        let chess = asked.iter().filter(|path| path.ends_with("/Chess.app"));
+        assert_eq!(chess.count(), 1);
     }
 
     #[test]

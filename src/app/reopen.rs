@@ -88,7 +88,7 @@ fn target(controller: &Controller) -> Option<Target> {
         return None;
     }
     Some(Target {
-        name: group.name.to_string(),
+        name: group.shown_name.to_string(),
         bundle: bundle.to_owned(),
         pid: process.pid,
         identity: process.identity,

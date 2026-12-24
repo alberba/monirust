@@ -99,7 +99,7 @@ impl NamedApp {
             .map(|process| process.identity.unique_id)
             .collect();
         Some(NamedApp {
-            name: group.name.to_string(),
+            name: group.shown_name.to_string(),
             bundle: bundle.to_owned(),
             mains,
         })
@@ -193,7 +193,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 .map_or(0, |figures| figures.members);
             Target::Project {
                 name: project.name.clone(),
-                app: group.name.to_string(),
+                app: group.shown_name.to_string(),
                 others: all.len() - members.len(),
                 hidden: all.len().saturating_sub(shown),
                 members,
@@ -219,7 +219,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 &mut shown,
             );
             Target::Group {
-                name: group.name.to_string(),
+                name: group.shown_name.to_string(),
                 kind: group.kind(),
                 others: all.clone().count() - members.len(),
                 hidden: all.count().saturating_sub(shown.len()),

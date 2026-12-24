@@ -73,7 +73,8 @@ impl Key {
         }
     }
 
-    /// Name shown to the user.
+    /// The name of its file, for an app. The window can show another: see
+    /// [`crate::app_names`].
     pub fn name(&self) -> String {
         match self {
             Key::App(bundle) => bundle_name(bundle).to_owned(),
@@ -100,7 +101,7 @@ const SYSTEM_PREFIXES: [&str; 5] = [
     "/Library/Apple/",
 ];
 
-/// Name of an app shown for its bundle path, without `.app`.
+/// Name of the file of an app, without `.app`.
 pub fn bundle_name(bundle: &str) -> &str {
     let file = bundle.rsplit('/').next().unwrap_or(bundle);
     file.strip_suffix(".app").unwrap_or(file)

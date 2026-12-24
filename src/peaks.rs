@@ -86,7 +86,9 @@ impl Top {
             GraphKind::Gpu => (TrackedGroup::readable_gpu, 0.05),
         };
         Top::of(
-            monitor.groups().map(|group| (&group.name, figure(group))),
+            monitor
+                .groups()
+                .map(|group| (&group.shown_name, figure(group))),
             floor,
         )
     }
@@ -395,6 +397,10 @@ mod tests {
             .unwrap();
         let (name, figure) = top.apps().next().unwrap();
         assert_eq!(figure, largest as f32);
-        assert!(monitor.groups().any(|group| Rc::ptr_eq(&group.name, name)));
+        assert!(
+            monitor
+                .groups()
+                .any(|group| Rc::ptr_eq(&group.shown_name, name))
+        );
     }
 }
