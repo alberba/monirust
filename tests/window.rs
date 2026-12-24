@@ -495,8 +495,8 @@ impl Drop for Bundle {
     }
 }
 
-/// A process of ours that joins an app of macOS by its environment, without
-/// opening the app. It must be nobody's child and answer for itself, or it
+/// A process of ours, at work in an invented repository, that joins an app of
+/// macOS by its environment, without opening the app. It must be nobody's child and answer for itself, or it
 /// would join whatever opened the tests.
 struct Joined(libc::pid_t);
 
@@ -509,13 +509,17 @@ impl Joined {
             ) -> libc::c_int;
         }
         let output = bundle.folder.join("pid");
+        let repository = bundle.folder.join("shop");
+        fs::create_dir_all(repository.join(".git")).unwrap();
+        fs::write(repository.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
         let text = |text: &str| CString::new(text).unwrap();
         let arguments = [
             text("sh"),
             text("-c"),
-            text("\"$0\" 120 </dev/null >/dev/null 2>&1 & echo $! >\"$1\""),
+            text("cd \"$2\"; \"$0\" 120 </dev/null >/dev/null 2>&1 & echo $! >\"$1\""),
             text(bundle.folder.join("sleep").to_str().unwrap()),
             text(output.to_str().unwrap()),
+            text(repository.to_str().unwrap()),
         ];
         let environment = [text(&format!("__CFBundleIdentifier={identifier}"))];
         let pointers = |texts: &[CString]| -> Vec<*mut libc::c_char> {
@@ -594,6 +598,24 @@ fn an_app_of_apple_has_the_name_finder_gives_it() {
             let line = format!("{label}: {NAME}");
             assert!(text.lines().any(|found| found == line), "{label}");
         }
+
+        // What the sheets that quit it would say.
+        let project = || {
+            let state = controller.state();
+            state.monitor.process(joined.0)?.project
+        };
+        wait_until("the repository is not seen", || {
+            controller.refresh();
+            project().is_some()
+        });
+        let (question, _, app) = quit::preview(&controller, row).unwrap();
+        assert!(question.contains(NAME) && app.as_deref() == Some(NAME));
+        let row = Row::Project(project().unwrap());
+        let (_, info, _) = quit::preview(&controller, row).unwrap();
+        assert!(info.contains(&texts::app_keeps_running(NAME)));
+        controller.show_app(group().unwrap());
+        assert!(reopen::preview(&controller, joined.0).as_deref() == Some(NAME));
+
         controller.apply_search("");
         controller.ui().window.orderOut(None);
         let_go(&controller);

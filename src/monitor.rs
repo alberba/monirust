@@ -3415,7 +3415,7 @@ fn compare_processes(a: &TrackedProcess, b: &TrackedProcess, sort: Sort) -> Orde
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::abandoned::DescriptorKind;
     use crate::lang::{self, Lang};
@@ -5256,7 +5256,7 @@ mod tests {
 
     /// Two of Apple's apps with one name in Spanish, and an app of another
     /// developer.
-    fn monitor_with_finder_names() -> Monitor {
+    pub(crate) fn monitor_with_finder_names() -> Monitor {
         let read = |bundle: &str| match bundle {
             "/System/Applications/FindMy.app" | "/System/Applications/Seek.app" => {
                 "Buscar.app".to_owned()
@@ -5274,6 +5274,8 @@ mod tests {
                 add_group(&mut monitor, id, Key::App(bundle.to_owned()), &[pid]);
                 let path = format!("{bundle}/Contents/MacOS/main");
                 add_process(&mut monitor, pid, id, &path, Some(1.0), Some(100));
+                let group = monitor.groups.get_mut(&id).unwrap();
+                (group.memory, group.memory_readable) = (100, 1);
             }
             monitor
         })
@@ -6630,6 +6632,27 @@ mod tests {
             ascending: false,
         };
         assert_eq!(inside(&monitor, by_name, "", Hidden::default()), [7, 6]);
+    }
+
+    #[test]
+    fn a_search_finds_an_app_in_the_row_of_extensions_by_either_name() {
+        const APP: &str = "/System/Applications/FindMy.app";
+        let mut monitor = fake_monitor();
+        app_names::with(
+            |_| "Buscar".to_owned(),
+            || add_group(&mut monitor, 8, Key::App(APP.to_owned()), &[30]),
+        );
+        // Its process has neither name.
+        let widget = format!("{APP}/Contents/PlugIns/People.appex/Contents/MacOS/People");
+        add_process(&mut monitor, 30, 8, &widget, Some(0.5), Some(800));
+        monitor.projects_stale = true;
+        monitor.find_extension_apps();
+        let (sort, all) = (Sort::default(), Hidden::default());
+        for text in ["buscar", "findmy"] {
+            assert_eq!(top(&monitor, sort, text, all), [TopRow::Extensions]);
+            assert_eq!(inside(&monitor, sort, text, all), [8], "{text}");
+        }
+        assert!(top(&monitor, sort, "lamps", all).is_empty());
     }
 
     #[test]

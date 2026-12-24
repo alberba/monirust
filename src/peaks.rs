@@ -383,6 +383,14 @@ mod tests {
     }
 
     #[test]
+    fn a_point_names_the_apps_as_the_table_does() {
+        let monitor = crate::monitor::tests::monitor_with_finder_names();
+        let top = Top::read(GraphKind::Memory, &monitor);
+        let expected = [("Buscar", 100.0), ("Buscar", 100.0), ("Calc", 100.0)];
+        assert_eq!(names(&top), expected);
+    }
+
+    #[test]
     fn the_groups_of_this_mac_give_their_names() {
         let mut monitor = Monitor::new();
         monitor.refresh(GraphKind::Memory.needs().union(crate::monitor::Needs {

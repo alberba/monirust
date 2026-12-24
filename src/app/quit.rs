@@ -364,6 +364,17 @@ pub(super) fn line_list(
     objc2::rc::Retained::into_super(scroll)
 }
 
+/// What the sheet of `row` asks and explains, and the app it would name if a
+/// new copy opened meanwhile, without showing it. For `tests/window.rs`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn preview(controller: &Controller, row: Row) -> Option<(String, String, Option<String>)> {
+    let target = target(controller, row)?;
+    let (question, info) = describe(&target);
+    let app = NamedApp::new(controller, row, &target);
+    Some((question, info, app.map(|app| app.name)))
+}
+
 fn describe(target: &Target) -> (String, String) {
     let loss = texts::FORCE_QUIT_LOSS;
     match target {
