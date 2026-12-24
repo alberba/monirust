@@ -143,21 +143,22 @@ if command == "permissions" {
     exit(0)
 }
 
-// measure SECONDS NAME=PID...: CPU and memory of each process, sampled together.
+// measure SECONDS NAME=PID...: instructions, CPU and memory of each process, sampled together.
 if command == "measure" {
     // Three refreshes of the window, so that every sample holds the same number.
     let step = 6.0
     guard arguments.count > 2, let seconds = Double(arguments[1]) else { fail("measure needs SECONDS and processes") }
     var timebase = mach_timebase_info_data_t()
     mach_timebase_info(&timebase)
-    func usage(_ pid: pid_t) -> (cpu: Double, memory: Double) {
+    func usage(_ pid: pid_t) -> (instructions: Double, cpu: Double, memory: Double) {
         var info = rusage_info_v4()
         let result = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         }
         if result != 0 { fail("process \(pid) ended while it was measured") }
         let ticks = Double(info.ri_user_time + info.ri_system_time)
-        return (ticks * Double(timebase.numer) / Double(timebase.denom) / 1e9, Double(info.ri_phys_footprint) / 1_048_576)
+        return (Double(info.ri_instructions) / 1e6, ticks * Double(timebase.numer) / Double(timebase.denom) / 1e9,
+                Double(info.ri_phys_footprint) / 1_048_576)
     }
     func summary(_ values: [Double], _ unit: String) -> String {
         let mean = values.reduce(0, +) / Double(values.count)
@@ -169,7 +170,7 @@ if command == "measure" {
         guard parts.count == 2, let pid = pid_t(parts[1]) else { fail("bad process \(text)") }
         return (String(parts[0]), pid)
     }
-    var cpu = copies.map { _ in [Double]() }, memory = cpu
+    var instructions = copies.map { _ in [Double]() }, cpu = instructions, memory = instructions
     var last = copies.map { usage($0.pid) }, time = ProcessInfo.processInfo.systemUptime
     let count = Int(seconds / step)
     for _ in 0..<count {
@@ -177,6 +178,7 @@ if command == "measure" {
         let now = ProcessInfo.processInfo.systemUptime
         for (index, copy) in copies.enumerated() {
             let current = usage(copy.pid)
+            instructions[index].append((current.instructions - last[index].instructions) / (now - time))
             cpu[index].append((current.cpu - last[index].cpu) / (now - time) * 100)
             memory[index].append(current.memory)
             last[index] = current
@@ -184,13 +186,15 @@ if command == "measure" {
         time = now
     }
     print("average ± standard deviation (lowest to highest) of \(count) samples of \(Int(step)) s; 100 % is one core")
+    let unit = "million instructions/s"
     for (index, copy) in copies.enumerated() {
-        print("\(copy.name): CPU \(summary(cpu[index], "%")), memory \(summary(memory[index], "MiB"))")
+        print("\(copy.name): \(summary(instructions[index], unit)), "
+            + "CPU \(summary(cpu[index], "%")), memory \(summary(memory[index], "MiB"))")
     }
     if copies.count == 2 {
         let difference = { (values: [[Double]]) in zip(values[0], values[1]).map { $0 - $1 } }
-        print("\(copies[0].name) minus \(copies[1].name): CPU \(summary(difference(cpu), "%")), "
-            + "memory \(summary(difference(memory), "MiB"))")
+        print("\(copies[0].name) minus \(copies[1].name): \(summary(difference(instructions), unit)), "
+            + "CPU \(summary(difference(cpu), "%")), memory \(summary(difference(memory), "MiB"))")
     }
     exit(0)
 }

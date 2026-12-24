@@ -27,9 +27,14 @@ Usage: scripts/try-window.sh COMMAND
   menu RUN [SECONDS]        Open the menu of that item, for 5 seconds by default,
                             and list its rows, which are of REAL apps
   measure RUN [SECONDS] [closed]
-                            CPU and memory, over 60 seconds by default, 12
-                            at least; fails when a window was covered or, with
-                            `closed`, when it was sampled as if it were not
+                            Instructions, CPU and memory, over 60 seconds by
+                            default, 12 at least; fails when a window was
+                            covered or, with `closed`, when it was sampled as
+                            if it were not. Compare two builds by their
+                            instructions, as CPU also varies with the clock
+                            speed and the kind of core. Both vary with what the
+                            Mac does, and more just after opening: measure
+                            again, and trust no difference within the spread
   stop RUN                  Quit the copy and remove all it left
   self-test                 Check the rule that decides what `press` refuses
   clean                     Remove what earlier runs of this script left, and
