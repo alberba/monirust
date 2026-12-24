@@ -58,6 +58,11 @@ const ABANDONED_RECHECK_SAMPLES: u64 = 5;
 /// (~10 s at the two-second refresh interval).
 const NETWORK_BACKOFF_REFRESHES: u32 = 5;
 
+/// Age of the first reading of a process at which the next refresh checks it,
+/// once. That reading can come while macOS replaces the program the process
+/// runs (see [`was_misread`]), which was seen to take up to 4 ms.
+const SETTLE_NS: u64 = 100_000_000;
+
 pub struct TrackedProcess {
     pub pid: pid_t,
     pub uid: u32,
@@ -80,6 +85,8 @@ pub struct TrackedProcess {
     /// Processes folded in this one's row.
     pub held: Vec<pid_t>,
     pub identity: Identity,
+    /// When to check what was read of it, until that is done.
+    check_at: Option<u64>,
     /// CPU usage over the last interval, where 100 is one full core. `None`
     /// when the kernel denies access or the view does not show it.
     pub cpu: Option<f32>,
@@ -934,6 +941,7 @@ impl GroupFigures {
 struct Fresh {
     running: Option<String>,
     identity: Identity,
+    check_at: Option<u64>,
     cpu_ns: u64,
     cpu_time: Option<u64>,
     threads: Option<u32>,
@@ -1140,12 +1148,11 @@ impl Monitor {
                 continue;
             };
             if let Some(process) = self.processes.get_mut(&pid)
-                && process.identity == identity
+                && runs_the_same(process, identity, now, self.uid)
             {
                 process.seen = self.generation;
                 continue;
             }
-            self.forget(pid);
             self.discover(pid, identity, now, true, true, Needs::NONE);
         }
         self.drop_exited();
@@ -1206,27 +1213,24 @@ impl Monitor {
             let Some(identity) = sys::identity(pid) else {
                 continue;
             };
-            match self.processes.get_mut(&pid) {
-                Some(process) if process.identity == identity => {
-                    process.seen = generation;
-                    if process.readable && reads_usage {
-                        update_usage(
-                            process,
-                            now,
-                            self.sampled_at,
-                            baseline,
-                            disk_baseline,
-                            keep_rates,
-                            needs,
-                        );
-                    } else if !reads_usage {
-                        clear_process_figures(process);
-                    }
-                    continue;
+            if let Some(process) = self.processes.get_mut(&pid)
+                && runs_the_same(process, identity, now, self.uid)
+            {
+                process.seen = generation;
+                if process.readable && reads_usage {
+                    update_usage(
+                        process,
+                        now,
+                        self.sampled_at,
+                        baseline,
+                        disk_baseline,
+                        keep_rates,
+                        needs,
+                    );
+                } else if !reads_usage {
+                    clear_process_figures(process);
                 }
-                // The pid was reused or the process ran `exec`.
-                Some(_) => self.forget(pid),
-                None => {}
+                continue;
             }
             self.discover(pid, identity, now, baseline, disk_baseline, needs);
         }
@@ -1359,14 +1363,30 @@ impl Monitor {
         });
     }
 
-    fn forget(&mut self, pid: pid_t) {
-        if let Some(process) = self.processes.remove(&pid) {
-            detach(&mut self.groups, process.group, pid);
-            self.projects_stale = true;
+    /// Forgets what was known of `pid`, if anything: its number was reused, it
+    /// ran `exec` or it was misread. Returns whether it was misread, and so
+    /// has this same `identity`.
+    fn forget(&mut self, pid: pid_t, identity: Identity) -> bool {
+        let Some(old) = self.processes.remove(&pid) else {
+            return false;
+        };
+        detach(&mut self.groups, old.group, pid);
+        self.projects_stale = true;
+        if old.identity != identity {
+            return false;
         }
+        // The ones it started were compared with that reading, and
+        // its identity will not tell them that it changed.
+        for process in self.processes.values_mut() {
+            if process.ppid == pid {
+                process.parent_identity = None;
+            }
+        }
+        true
     }
 
-    /// Reads what does not change for a newly seen process.
+    /// Reads what does not change for a newly seen process, or for one that
+    /// runs another program than the one known.
     fn discover(
         &mut self,
         pid: pid_t,
@@ -1376,6 +1396,9 @@ impl Monitor {
         disk_baseline: bool,
         needs: Needs,
     ) {
+        let misread = self.forget(pid, identity);
+        // By the time a misreading is found, what is read is settled.
+        let check_at = (!misread).then(|| sys::now_ns().saturating_add(SETTLE_NS));
         let Some(info) = sys::short_info(pid) else {
             return;
         };
@@ -1449,6 +1472,7 @@ impl Monitor {
         self.fresh_state.push(Fresh {
             running,
             identity,
+            check_at,
             cpu_ns: usage.as_ref().map_or(0, |usage| usage.cpu_ns),
             cpu_time,
             threads,
@@ -1507,6 +1531,7 @@ impl Monitor {
             let Fresh {
                 running,
                 identity,
+                check_at,
                 cpu_ns,
                 cpu_time,
                 threads,
@@ -1603,6 +1628,7 @@ impl Monitor {
                     branch: None,
                     folder_read: false,
                     identity,
+                    check_at,
                     cpu: process.cpu,
                     cpu_time,
                     threads,
@@ -2945,6 +2971,47 @@ fn running_name(
 ) -> Option<String> {
     let argv0 = strings.argv0.as_deref().unwrap_or_default();
     naming::display_name(name, argv0, &strings.args).filter(|_| identity_now() == Some(identity))
+}
+
+/// Whether `process` still runs the program it was read for, `now` that its
+/// pid has this `identity`. Only a new process is read for it, once.
+fn runs_the_same(process: &mut TrackedProcess, identity: Identity, now: u64, uid: u32) -> bool {
+    if process.identity != identity {
+        return false;
+    }
+    if process.check_at.is_none_or(|at| now < at) {
+        return true;
+    }
+    process.check_at = None;
+    !was_misread(process, uid)
+}
+
+/// Whether what is known of `process` is from the program it ran before: the
+/// one of its parent, for a process just started.
+///
+/// `exec` and `posix_spawn` change the version of a process first, and its
+/// path and arguments a moment later. Read in between, they are the old ones
+/// under the new identity, which does not change again. No flag tells: the one
+/// that says a process ran `exec` is also set before.
+fn was_misread(process: &TrackedProcess, uid: u32) -> bool {
+    let path = sys::path(process.pid);
+    if path.is_some() && path != process.path {
+        return true;
+    }
+    if process.uid != uid || !needs_strings(&process.name, path.as_deref(), process.ppid) {
+        return false;
+    }
+    // The same file can be running something else, as a shell does.
+    let Some(strings) = sys::process_strings(process.pid) else {
+        return false;
+    };
+    let Some(args) = &process.args else {
+        return true;
+    };
+    // A program can also rewrite its own arguments. Those that were its
+    // parent's were not its own.
+    *args != strings.args
+        && sys::process_strings(process.ppid).is_none_or(|parent| parent.args == *args)
 }
 
 /// Whether a standard descriptor can never be abandoned: a file, terminal,
@@ -4814,6 +4881,7 @@ mod tests {
                     unique_id: pid as u64,
                     version: 1,
                 },
+                check_at: None,
                 cpu,
                 cpu_time: None,
                 threads: None,
@@ -5505,6 +5573,187 @@ mod tests {
         assert_eq!(helper.as_deref(), Some("Acme"));
     }
 
+    /// A copy of this program at `path` of an invented app.
+    fn copy_in_app(folder: &std::path::Path, path: &str) -> std::path::PathBuf {
+        let program = folder.join("Acme.app/Contents").join(path);
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        program
+    }
+
+    /// Makes `monitor` believe that it read `pid`, just started, in the middle
+    /// of an `exec`: it has the identity that `exec` left and, as it is, what
+    /// was read before. It is due for its check. No process can be stopped there.
+    fn misread(monitor: &mut Monitor, pid: pid_t) {
+        let process = monitor.processes.get_mut(&pid).unwrap();
+        process.identity = sys::identity(pid).unwrap();
+        process.check_at = Some(0);
+    }
+
+    #[test]
+    fn a_process_seen_before_its_exec_gets_its_own_name_and_group() {
+        let folder = std::env::temp_dir().join(format!("monirust-exec-{}", std::process::id()));
+        let program = copy_in_app(&folder, "Frameworks/Acme Helper");
+        let own_name = std::env::current_exe().unwrap();
+        let own_name = own_name.file_name().unwrap().to_str().unwrap();
+        // Whether its version is read before `exec` changes it, or after.
+        let seen = [false, true].map(|late| {
+            let mut command = std::process::Command::new(&program);
+            command
+                .args(["--exact", "test_support::waits_for_input_to_close"])
+                .args(["--ignored", "--", "--type=gpu-process"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            let held = crate::test_support::spawn_held(command);
+            let pid = held.pid;
+            let mut monitor = Monitor::new();
+            monitor.refresh(Needs::NONE);
+            let seen = |monitor: &Monitor| {
+                let process = monitor.process(pid)?;
+                let bundle = monitor.group(process.group)?.key.bundle();
+                Some((
+                    process.display_name().to_owned(),
+                    process.path.clone(),
+                    bundle.is_some_and(|bundle| bundle.ends_with("/Acme.app")),
+                ))
+            };
+            let before = seen(&monitor);
+            let mut child = held.release();
+            if late {
+                misread(&mut monitor, pid);
+            }
+            monitor.refresh(Needs::NONE);
+            let after = seen(&monitor);
+            let path = sys::path(pid);
+            let _ = child.kill();
+            let _ = child.wait();
+            (late, before, after, path)
+        });
+        let _ = std::fs::remove_dir_all(&folder);
+        for (late, before, after, path) in seen {
+            let (name, _, in_app) = before.expect("it was listed before its exec");
+            assert_eq!((&*name, in_app), (own_name, false), "late: {late}");
+            let expected = ("Acme Helper (GPU)".to_owned(), path, true);
+            assert_eq!(after, Some(expected), "late: {late}");
+        }
+    }
+
+    #[test]
+    fn arguments_of_the_parent_are_not_kept_but_rewritten_ones_change_nothing() {
+        let folder = std::env::temp_dir().join(format!("monirust-args-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = folder.join("night.sh");
+        std::fs::write(&script, "read -r _\n").unwrap();
+        let mut child = crate::test_support::spawn(
+            std::process::Command::new("/bin/bash")
+                .arg(&script)
+                .stdin(std::process::Stdio::piped()),
+        );
+        let pid = child.id() as pid_t;
+        let mut monitor = Monitor::new();
+        let mut shown_after = |args: Option<Vec<String>>| {
+            monitor.refresh(Needs::NONE);
+            misread(&mut monitor, pid);
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.running = Some("day.sh".to_owned());
+            process.args = args;
+            monitor.refresh(Needs::NONE);
+            monitor.processes[&pid].display_name().to_owned()
+        };
+        let parents = sys::process_strings(std::process::id() as pid_t).unwrap();
+        let from_parent = shown_after(Some(parents.args));
+        let unread = shown_after(None);
+        let rewritten = shown_after(Some(vec!["day.sh".to_owned()]));
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(from_parent, "night.sh");
+        assert_eq!(unread, "night.sh");
+        assert_eq!(rewritten, "day.sh");
+    }
+
+    #[test]
+    fn correcting_a_process_corrects_the_ones_it_started() {
+        let folder = std::env::temp_dir().join(format!("monirust-heirs-{}", std::process::id()));
+        let program = copy_in_app(&folder, "MacOS/Acme");
+        let mut first = crate::test_support::spawn(
+            std::process::Command::new(&program)
+                .args(["--exact", "test_support::starts_itself", "--ignored"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        );
+        let pid = first.id() as pid_t;
+        let mut monitor = Monitor::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let second = loop {
+            monitor.refresh(Needs::NONE);
+            let second = monitor
+                .processes()
+                .find(|other| other.ppid == pid && other.display_name() == "Acme (Helper)");
+            if second.is_some() || std::time::Instant::now() > deadline {
+                break second.map(|second| second.pid);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let names = second.map(|second| {
+            misread(&mut monitor, pid);
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.path = Some("/opt/bin/tool".to_owned());
+            process.name = "tool".to_owned();
+            monitor.name_helper(second);
+            let name = |monitor: &Monitor, pid| monitor.processes[&pid].display_name().to_owned();
+            let before = name(&monitor, second);
+            monitor.refresh(Needs::NONE);
+            (before, name(&monitor, pid), name(&monitor, second))
+        });
+        // Closing its input ends the second one, which ends the first.
+        drop(first.stdin.take());
+        let _ = first.wait();
+        let _ = std::fs::remove_dir_all(&folder);
+        let (before, first, second) = names.expect("the app started itself");
+        assert_eq!(before, "Acme");
+        assert_eq!((&*first, &*second), ("Acme", "Acme (Helper)"));
+    }
+
+    #[test]
+    fn a_new_process_is_read_again_only_once_and_not_too_soon() {
+        let mut child = crate::test_support::spawn(
+            std::process::Command::new("/bin/cat").stdin(std::process::Stdio::piped()),
+        );
+        let pid = child.id() as pid_t;
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        let due = monitor.processes[&pid].check_at;
+        let read_at = monitor.sampled_at;
+        // Whether a refresh notices that the path is wrong.
+        let mut corrects = |check_at: Option<u64>| {
+            let process = monitor.processes.get_mut(&pid).unwrap();
+            process.path = Some("/opt/bin/tool".to_owned());
+            if check_at.is_some() {
+                process.check_at = check_at;
+            }
+            monitor.refresh(Needs::NONE);
+            monitor.processes[&pid].path.as_deref() == Some("/bin/cat")
+        };
+        let early = corrects(Some(u64::MAX));
+        let on_time = corrects(Some(0));
+        // A misreading that was corrected is not checked again.
+        let again = corrects(None);
+        let after_wrong = monitor.processes[&pid].check_at;
+        // Nor is one that was right.
+        monitor.processes.get_mut(&pid).unwrap().path = Some("/bin/cat".to_owned());
+        misread(&mut monitor, pid);
+        monitor.refresh(Needs::NONE);
+        let after_right = monitor.processes[&pid].check_at;
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(due.is_some_and(|due| due >= read_at + SETTLE_NS));
+        assert_eq!((early, on_time, again), (false, true, false));
+        assert_eq!((after_wrong, after_right), (None, None));
+    }
+
     #[test]
     fn a_script_names_its_shell_without_moving_its_group() {
         let folder = std::env::temp_dir().join(format!("monirust-name-{}", std::process::id()));
@@ -5816,6 +6065,7 @@ mod tests {
                     unique_id: pid as u64,
                     version: 1,
                 },
+                check_at: None,
                 cpu_ns: 0,
                 cpu_time: None,
                 threads: None,
@@ -6359,7 +6609,7 @@ mod tests {
         let mut monitor = Monitor::new();
         monitor.refresh(Needs::NONE);
         // The test may run outside any app: put the shell in one.
-        monitor.forget(pid);
+        monitor.forget(pid, sys::identity(pid).unwrap());
         let app = GroupId::MAX;
         add_group(&mut monitor, app, Key::App("/A.app".to_owned()), &[pid]);
         monitor.by_key.insert(Key::App("/A.app".to_owned()), app);
