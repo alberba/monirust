@@ -7,7 +7,7 @@
 //! runs for an extension.
 //!
 //! Without them, three more: an app's executable named after a release channel
-//! ([`channel_app`]), an app extension with a generic name ([`Extensions`]) and
+//! ([`channel_app`]), an app extension with a generic name ([`extension_name`]) and
 //! an app's second process of the same executable ([`helper_name`]).
 //!
 //! Arguments can hold passwords and tokens, so nothing here copies one as it
@@ -23,10 +23,7 @@
 //! of each interpreter, and one mistake there shows an argument. So
 //! `python -u app.py` stays `python`, like anything else in doubt.
 
-use std::collections::HashMap;
-use std::path::Path;
-
-use crate::{group, known, project};
+use crate::group;
 
 /// Longest script name shown; anything longer is unlikely to be a name.
 const MAX_LENGTH: usize = 64;
@@ -388,61 +385,28 @@ const EXTENSION_KINDS: [(&str, &str); 8] = [
     ("com.apple.share-services", "Share"),
 ];
 
-/// Names app extensions with a generic name after the kind their bundle
-/// declares, reading each bundle once.
-#[derive(Default)]
-pub struct Extensions {
-    /// Our word by path, also when there is none to say. Few get here.
-    kinds: HashMap<String, Option<&'static str>>,
-}
-
-impl Extensions {
-    /// The name of the extension `executable` that runs the file at `path`,
-    /// if there is more to say.
-    pub fn name(&mut self, executable: &str, path: &str) -> Option<String> {
-        self.name_with(executable, path, |contents| {
-            // The file can be a link to a guarded folder, so its path alone is
-            // not enough. That is still checked first.
-            project::can_read(contents.join("Info.plist").to_str()?)
-                .then(|| known::declared_point(contents))
-                .flatten()
-        })
+/// The name of the app extension `executable`, if it is a generic one and the
+/// extension point its bundle declares says more. Only then is `point` asked.
+pub fn extension_name<'p>(
+    executable: &str,
+    point: impl FnOnce() -> Option<&'p str>,
+) -> Option<String> {
+    if !matches!(
+        executable,
+        "ServiceExtension"
+            | "NotificationService"
+            | "Extension"
+            | "Intents"
+            | "Widget"
+            | "ShareExtension"
+    ) {
+        return None;
     }
-
-    fn name_with(
-        &mut self,
-        executable: &str,
-        path: &str,
-        declared: impl FnOnce(&Path) -> Option<String>,
-    ) -> Option<String> {
-        if !matches!(
-            executable,
-            "ServiceExtension"
-                | "NotificationService"
-                | "Extension"
-                | "Intents"
-                | "Widget"
-                | "ShareExtension"
-        ) {
-            return None;
-        }
-        let contents = known::extension_contents(path)?;
-        let kind = match self.kinds.get(path) {
-            Some(&kind) => kind,
-            None => {
-                let point = declared(contents);
-                let kind = EXTENSION_KINDS
-                    .iter()
-                    .find(|(known, _)| Some(*known) == point.as_deref())
-                    .map(|&(_, kind)| kind);
-                self.kinds.insert(path.to_owned(), kind);
-                kind
-            }
-        }?;
-        // `NotificationService` says Notifications.
-        let says = executable.contains(kind.trim_end_matches('s'));
-        (!says).then(|| format!("{executable} ({kind})"))
-    }
+    let point = point()?;
+    let &(_, kind) = EXTENSION_KINDS.iter().find(|(known, _)| *known == point)?;
+    // `NotificationService` says Notifications.
+    let says = executable.contains(kind.trim_end_matches('s'));
+    (!says).then(|| format!("{executable} ({kind})"))
 }
 
 /// The words of `text`, in lower case.
@@ -590,15 +554,6 @@ mod tests {
         }
     }
 
-    fn extension(executable: &str, point: Option<&str>) -> Option<String> {
-        let path =
-            format!("/Applications/Acme.app/Contents/PlugIns/A.appex/Contents/MacOS/{executable}");
-        Extensions::default().name_with(executable, &path, |contents| {
-            assert!(contents.ends_with("A.appex/Contents"));
-            point.map(str::to_owned)
-        })
-    }
-
     #[test]
     fn a_generic_extension_says_its_kind() {
         for (executable, point, wanted) in [
@@ -621,7 +576,10 @@ mod tests {
                 "NotificationService (Siri)",
             ),
         ] {
-            assert_eq!(extension(executable, Some(point)).as_deref(), Some(wanted));
+            assert_eq!(
+                extension_name(executable, || Some(point)).as_deref(),
+                Some(wanted)
+            );
         }
         for (executable, point) in [
             // It already says so.
@@ -632,66 +590,21 @@ mod tests {
             ("Extension", "com.apple.share-services.hunter2"),
             ("Extension", "hunter2"),
         ] {
-            assert_eq!(extension(executable, Some(point)), None, "{executable}");
-        }
-        assert_eq!(extension("Extension", None), None);
-    }
-
-    #[test]
-    fn only_generic_extensions_are_read_and_only_once() {
-        for (executable, path) in [
-            ("Lamps", "/opt/A.appex/Contents/MacOS/Lamps"),
-            ("Extension2", "/opt/A.appex/Contents/MacOS/Extension2"),
-            ("Extension", "/opt/A.app/Contents/MacOS/Extension"),
-            ("Extension", "/opt/A.appex/Contents/Resources/Extension"),
-            ("Extension", "/opt/bin/Extension"),
-        ] {
-            let read = |_: &Path| panic!("{path} was read");
             assert_eq!(
-                Extensions::default().name_with(executable, path, read),
-                None
+                extension_name(executable, || Some(point)),
+                None,
+                "{executable}"
             );
         }
-        for point in [Some("com.apple.share-services"), Some("hunter2"), None] {
-            let mut extensions = Extensions::default();
-            let mut reads = 0;
-            for _ in 0..3 {
-                extensions.name_with("Extension", "/opt/A.appex/Contents/MacOS/Extension", |_| {
-                    reads += 1;
-                    point.map(str::to_owned)
-                });
-            }
-            assert_eq!(reads, 1, "{point:?}");
-        }
+        assert_eq!(extension_name("Extension", || None), None);
     }
 
-    /// What the bundle declares is a link out of the startup disk, to a file
-    /// that can be read there without asking anyone: this program's own.
     #[test]
-    fn an_extension_that_leads_out_of_the_startup_disk_is_not_read() {
-        use std::os::fd::AsRawFd;
-        let folder = std::env::temp_dir().join(format!("monirust-kind-{}", std::process::id()));
-        let contents = folder.join("A.appex/Contents");
-        std::fs::create_dir_all(&contents).unwrap();
-        let declaration = contents.join("Info.plist");
-        std::fs::write(
-            &declaration,
-            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
-            <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key>
-            <string>com.apple.share-services</string></dict></dict></plist>"#,
-        )
-        .unwrap();
-        let path = contents.join("MacOS/Extension");
-        let named = || Extensions::default().name("Extension", path.to_str().unwrap());
-        let here = named();
-        let open = std::fs::File::open(&declaration).unwrap();
-        std::fs::remove_file(&declaration).unwrap();
-        let elsewhere = format!("/dev/fd/{}", open.as_raw_fd());
-        std::os::unix::fs::symlink(elsewhere, &declaration).unwrap();
-        let away = named();
-        let _ = std::fs::remove_dir_all(&folder);
-        assert_eq!(here.as_deref(), Some("Extension (Share)"));
-        assert_eq!(away, None);
+    fn only_generic_extensions_are_read() {
+        for executable in ["Lamps", "Extension2", "extension", "WidgetExtension", ""] {
+            let name = extension_name(executable, || panic!("{executable} was read"));
+            assert_eq!(name, None);
+        }
     }
 
     #[test]

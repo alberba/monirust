@@ -783,7 +783,7 @@ little about what is running:
 | `node`, `python`, `ruby`, `perl`, `sh`, `bash`, `zsh` | the file name of the script, when it comes first | `node` → `e2e-server.mjs` |
 | The same, running a tool monirust knows | the tool, with its subcommand when that is known too | `node` → `playwright test` |
 | Started with a known Chromium `--type=`, as the helpers of many apps are | the executable and its role | `Acme Helper` → `Acme Helper (GPU)` |
-| Started by a browser for one of its extensions | the executable and Browser Extension | `acme` → `acme (Browser Extension)` |
+| Started by a browser for one of its extensions, unless it is a tool inside an app | the executable and Browser Extension | `acme` → `acme (Browser Extension)` |
 | An app's own, named after a release channel (`stable`, `beta`, `nightly`…) | the name of the app | `stable` → `Acme` |
 | Inside an app, started by another process of the same file | the name and Helper, while that process runs | `Acme` → `Acme (Helper)` |
 | An app extension with a generic name | the executable and what it is for: Notifications, Siri, Widget or Share | `ServiceExtension` → `ServiceExtension (Notifications)` |

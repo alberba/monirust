@@ -962,7 +962,6 @@ pub struct Monitor {
     groups: HashMap<GroupId, TrackedGroup>,
     by_key: HashMap<Key, GroupId>,
     explanations: known::Finder,
-    extensions: naming::Extensions,
     next_group: GroupId,
     projects: HashMap<ProjectId, TrackedProject>,
     project_ids: HashMap<(GroupId, TopicKey), ProjectId>,
@@ -1443,9 +1442,10 @@ impl Monitor {
             }
             None => (None, None, None, false),
         };
-        let running = running
-            .or_else(|| channel.map(str::to_owned))
-            .or_else(|| self.extensions.name(&name, path.as_deref()?));
+        let running = running.or_else(|| channel.map(str::to_owned)).or_else(|| {
+            let path = path.as_deref()?;
+            naming::extension_name(&name, || self.explanations.point(path))
+        });
         self.fresh_state.push(Fresh {
             running,
             identity,
