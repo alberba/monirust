@@ -275,6 +275,19 @@ fn a_broken_or_huge_reply_gives_nothing() {
     assert_eq!(fake.socket.read(true), Some(Vec::new()));
 }
 
+#[test]
+fn a_reply_is_read_after_the_engine_has_closed() {
+    let home = TestFolder::new();
+    let socket = Socket::new(&*home);
+    let mut client = Client::new(&socket, READ_LIMIT);
+    let (mut ours, mut engines) = UnixStream::pair().unwrap();
+    engines.write_all(b"[]").unwrap();
+    drop(engines);
+    assert_eq!(client.fill(&mut ours), Some(2));
+    assert_eq!(client.fill(&mut ours), Some(0));
+    assert_eq!(client.pending, b"[]");
+}
+
 /// Small enough to arrive long before the time limit, which would end them too.
 #[test]
 fn a_head_or_a_chunk_size_that_does_not_end_is_refused() {
