@@ -30,8 +30,9 @@ next to the copy they use every day.
 
 ## Where things are
 
-- [DESIGN.md](DESIGN.md): before changing anything on screen. Its
-  implementation map says which file holds each part.
+- [DESIGN.md](DESIGN.md): before changing what monirust shows, reads or does.
+  Read that index, then only the topic files in `docs/design/` that its table
+  gives for the files you change.
 - [CODING_STANDARDS.md](CODING_STANDARDS.md): before writing or reviewing code.
 - [README.md](README.md#development): the four checks to run before a push.
 - [release-notes/README.md](release-notes/README.md): before writing one.

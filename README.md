@@ -813,7 +813,8 @@ cargo test --locked
 scripts/bundle.sh
 ```
 
-How the app looks and behaves, and why, is in [DESIGN.md](DESIGN.md).
+How the app looks and behaves, and why, is in [DESIGN.md](DESIGN.md), an index
+of the topic files in [`docs/design/`](docs/design).
 User-facing release notes for each version live in
 [`release-notes/`](release-notes/README.md), where their writing rules are
 documented too. Agents start at [AGENTS.md](AGENTS.md), and reviews follow
