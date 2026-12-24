@@ -4,9 +4,9 @@
 //! repository of its own. Only small files are read; `git` is never run.
 //!
 //! Looking inside some folders makes macOS ask the user for access, so
-//! [`Finder`] decides from the path alone whether it may touch the disk
-//! there ([`is_private`], [`on_startup_disk`]). A folder it may not touch has
-//! no project.
+//! [`Finder`] decides from its path whether it may touch the disk there
+//! ([`is_private`], [`on_startup_disk`]), one step at a time, as any of them
+//! can be a link. A folder it may not touch has no project.
 
 use std::collections::HashMap;
 use std::fs;
@@ -106,9 +106,8 @@ pub fn can_read(path: &str) -> bool {
 }
 
 fn leads_to_allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
-    path.starts_with('/')
-        // Some of what opens a path tidies its `..` as text first.
-        && allowed(path, homes, mounts)
+    // Some of what opens a path tidies its `..` as text first.
+    allowed(path, homes, mounts)
         && without_links(path, homes, mounts).is_ok_and(|real| allowed(&real, homes, mounts))
 }
 
@@ -163,25 +162,12 @@ impl Finder {
         }
     }
 
-    /// The repository containing `folder`, an absolute path without symbolic
-    /// links, as the kernel reports it. `sample` counts from 1.
+    /// The repository containing `folder`, an absolute path that the kernel
+    /// reports or that someone wrote down. Either can go through symbolic
+    /// links: the kernel goes on reporting a deleted folder by its old path,
+    /// whatever is there now. They are followed only as far as we may look.
+    /// `sample` counts from 1.
     pub fn find(&mut self, folder: &str, sample: u64) -> Found {
-        if let Some((read, found)) = self.cache.get(folder)
-            && sample.saturating_sub(*read) < REUSE_SAMPLES
-        {
-            return found.clone();
-        }
-        self.read_mounts(sample);
-        let found = find(folder, &self.homes, &self.mounts);
-        self.cache
-            .insert(folder.to_owned(), (sample, found.clone()));
-        found
-    }
-
-    /// Like [`Self::find`] for a `folder` that someone wrote down, which can
-    /// go through symbolic links. They are followed only as far as we may
-    /// look.
-    pub fn find_written(&mut self, folder: &str, sample: u64) -> Found {
         if let Some((read, found)) = self.cache.get(folder)
             && sample.saturating_sub(*read) < REUSE_SAMPLES
         {
@@ -275,6 +261,9 @@ fn homes(home: &str, mounts: &[String]) -> Vec<String> {
 /// has the rest as written, with `..` removed as text, so it no longer shows
 /// what the path goes through: it is never a path to open.
 fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<String, String> {
+    if !path.starts_with('/') {
+        return Err(path.to_owned());
+    }
     let mut real = String::from("/");
     let mut rest = path.to_owned();
     // As many links as the kernel follows.
@@ -325,10 +314,9 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
     }
 }
 
+/// The repository containing `folder`, a path from [`without_links`].
 fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
-    let folder = without_data_volume(folder);
-    let allowed = |path: &str| allowed(path, homes, mounts);
-    if !folder.starts_with('/') || contains_home(folder, homes) || !allowed(folder) {
+    if contains_home(folder, homes) || !allowed(folder, homes, mounts) {
         return Found::Nothing;
     }
     if fs::symlink_metadata(folder).is_err_and(|error| error.kind() == ErrorKind::NotFound) {
@@ -733,7 +721,7 @@ mod tests {
             homes: vec![root.path("home")],
             ..Finder::default()
         };
-        let mut name = |folder: &str| match finder.find_written(&root.path(folder), 1) {
+        let mut name = |folder: &str| match finder.find(&root.path(folder), 1) {
             Found::Repository(repository, _) => Some(repository.name.clone()),
             _ => None,
         };
@@ -743,6 +731,49 @@ mod tests {
         assert_eq!(name("home/way-in"), None);
         assert_eq!(name("home/Documents/secret"), None);
         assert_eq!(name("gone"), None);
+    }
+
+    #[test]
+    fn a_link_in_place_of_a_working_folder_is_not_trusted() {
+        struct Sleep(std::process::Child);
+        impl Drop for Sleep {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        let root = Folder::new();
+        root.repository("home/Documents/code/api");
+        root.repository("home/code/api");
+        root.repository("work/api");
+        let folder = root.path("work/api");
+        let mut sleep = std::process::Command::new("/bin/sleep");
+        let process = Sleep(crate::test_support::spawn(
+            sleep.arg("60").current_dir(&folder),
+        ));
+        let pid = libc::pid_t::try_from(process.0.id()).unwrap();
+        let look = || {
+            // What the kernel says does not change with what is there.
+            assert_eq!(sys::working_folder(pid).as_deref(), Some(&*folder));
+            let mut finder = Finder {
+                homes: vec![root.path("home")],
+                ..Finder::default()
+            };
+            finder.find(&folder, 1)
+        };
+        assert!(matches!(look(), Found::Repository(..)));
+        fs::remove_dir_all(root.path("work")).unwrap();
+        assert_eq!(look(), Found::Gone);
+        for (inside, cleared) in [("Documents/code", false), ("code", true)] {
+            let target = root.path(&format!("home/{inside}"));
+            std::os::unix::fs::symlink(target, root.path("work")).unwrap();
+            let found = look();
+            assert_eq!(matches!(found, Found::Repository(..)), cleared, "{inside}");
+            if !cleared {
+                assert_eq!(found, Found::Nothing);
+            }
+            fs::remove_file(root.path("work")).unwrap();
+        }
     }
 
     #[test]
@@ -1126,7 +1157,7 @@ mod tests {
                 for path in [&first, &chain] {
                     assert!(leads(path), "{target}");
                     assert!(leads(&format!("{path}/.git/HEAD")), "{target}");
-                    let found = finder.find_written(path, 1);
+                    let found = finder.find(path, 1);
                     assert!(matches!(found, Found::Repository(..)), "{target}");
                     let git_dir = format!("{path}/.git");
                     assert!(read_head(&git_dir, &homes, &mounts).is_some(), "{target}");
@@ -1150,7 +1181,7 @@ mod tests {
                     for path in [&first, &chain, &after] {
                         assert!(!leads(path), "{target}");
                         assert!(!leads(&format!("{path}/.git/HEAD")), "{target}");
-                        assert_eq!(finder.find_written(path, 1), Found::Nothing, "{target}");
+                        assert_eq!(finder.find(path, 1), Found::Nothing, "{target}");
                         let git_dir = format!("{path}/.git");
                         assert_eq!(read_head(&git_dir, &homes, &mounts), None, "{target}");
                     }
@@ -1220,7 +1251,7 @@ mod tests {
             ..Finder::default()
         };
         let mut check = |number: usize, path: &str, cleared: bool| {
-            let found = finder.find_written(path, 1);
+            let found = finder.find(path, 1);
             assert_eq!(matches!(found, Found::Repository(..)), cleared, "{path}");
             let git_dir = format!("{path}/.git");
             let head = read_head(&git_dir, &homes, &[]);
@@ -1272,7 +1303,7 @@ mod tests {
             let walked = without_links(path, &homes, &[]);
             assert_eq!(walked.is_ok(), cleared, "{path}");
             assert_eq!(leads_to_allowed(path, &homes, &[]), cleared, "{path}");
-            let found = finder.find_written(path, 1);
+            let found = finder.find(path, 1);
             assert_eq!(matches!(found, Found::Repository(..)), cleared, "{path}");
         };
 
@@ -1346,7 +1377,7 @@ mod tests {
             let path = root.path(link);
             assert_eq!(fs::metadata(&path).is_ok(), cleared, "{link}, the kernel");
             assert_eq!(leads_to_allowed(&path, &[], &[]), cleared, "{link}");
-            let found = finder.find_written(&path, 1);
+            let found = finder.find(&path, 1);
             assert_eq!(matches!(found, Found::Repository(..)), cleared, "{link}");
         }
     }
