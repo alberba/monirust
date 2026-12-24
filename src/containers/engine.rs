@@ -408,7 +408,11 @@ impl<'s> Client<'s> {
     /// Reads what has arrived, or waits for it; returns how much.
     fn fill(&mut self, stream: &mut UnixStream) -> Option<usize> {
         let mut buffer = [0; 16 * 1024];
-        stream.set_read_timeout(Some(self.left()?)).ok()?;
+        if stream.set_read_timeout(Some(self.left()?)).is_err() {
+            // macOS refuses it once the engine has closed the connection, but
+            // what it sent before can still be read. Never wait without a limit.
+            stream.set_nonblocking(true).ok()?;
+        }
         let count = stream.read(&mut buffer).ok()?;
         self.pending.extend_from_slice(&buffer[..count]);
         Some(count)
