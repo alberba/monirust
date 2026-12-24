@@ -1,7 +1,8 @@
 //! Builds monirust's own window, with its real controller, and checks what
 //! joins the history graphs to it: the apps of each sample, the Tab key and
-//! the clicks; and the menu bar item, which keeps the app without a window. What
-//! the graph does by itself is in `tests/graph.rs`.
+//! the clicks; the menu bar item, which keeps the app without a window; and how
+//! the table cuts long names. What the graph does by itself is in
+//! `tests/graph.rs`.
 //!
 //! AppKit only works on the main thread, which the usual test harness does not
 //! give, so this is a plain program. Its window is never seen: it is on screen
@@ -48,6 +49,7 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use cells::Col;
 use controller::Controller;
 use graph::GraphView;
 use menu_bar::MenuBar;
@@ -61,8 +63,8 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationTerminateReply, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSWindow,
+    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSWindow,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDate, NSDefaultRunLoopMode, NSIndexSet, NSPoint, NSRunLoop,
@@ -800,6 +802,66 @@ fn the_selector_fits(mtm: MainThreadMarker) {
     }
 }
 
+/// What a cell draws, without a window.
+fn drawn(cell: &NSTableCellView) -> Vec<u8> {
+    let bounds = cell.bounds();
+    let image = cell.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+    cell.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
+    image.TIFFRepresentation().unwrap().to_vec()
+}
+
+/// Names that differ only at their end are drawn differently at the default
+/// width, also in a cell that had another name before.
+fn long_names_keep_their_end(mtm: MainThreadMarker) {
+    // What the outline takes from the column for a row two levels down.
+    const INDENT: f64 = 40.0;
+    let make = || Col::Name.make_cell(Col::Name.width() - INDENT, mtm);
+    let write = |cell: &NSTableCellView, name: &str| {
+        // SAFETY: reading the outlet set up in `Col::make_cell`.
+        let text = unsafe { cell.textField() }.unwrap();
+        text.setStringValue(&NSString::from_str(name));
+        text.intrinsicContentSize().width > text.frame().size.width
+    };
+    let reused = make();
+    let helper = "Acme Browser Helper (Beta Renderer)";
+    let ends = [
+        "Acme Browser Helper (Beta Renderer, Extension)",
+        "Acme Browser Helper (Beta Renderer) — Abandoned",
+        "Acme Browser Helper (Beta Renderer) — new-menu",
+    ];
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for name in [helper].into_iter().chain(ends) {
+        let new = make();
+        assert!(write(&new, name), "{name} fits, and proves nothing");
+        assert!(!write(&reused, "Acme"));
+        write(&reused, name);
+        let image = drawn(&new);
+        assert!(image == drawn(&reused), "{name} in a reused cell");
+        assert!(!seen.contains(&image), "{name} looks like another name");
+        seen.push(image);
+    }
+}
+
+/// Only the names are cut in the middle, in the cells of the real table.
+fn only_names_are_cut_in_the_middle(controller: &Controller) {
+    let outline = &controller.ui().outline;
+    let columns = outline.tableColumns();
+    assert!(outline.numberOfRows() > 0 && columns.len() > 1);
+    for (index, column) in columns.iter().enumerate() {
+        let view = outline
+            .viewAtColumn_row_makeIfNecessary(index as isize, 0, true)
+            .unwrap();
+        let cell = view.downcast::<NSTableCellView>().unwrap();
+        // SAFETY: reading the outlet set up in `Col::make_cell`.
+        let text = unsafe { cell.textField() }.unwrap();
+        let expected = match Col::from_identifier(&column.identifier()).unwrap() {
+            Col::Name => NSLineBreakMode::ByTruncatingMiddle,
+            _ => NSLineBreakMode::ByTruncatingTail,
+        };
+        assert_eq!(text.lineBreakMode(), expected, "column {index}");
+    }
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -819,6 +881,8 @@ fn main() {
         "a sample of the visible window has no apps"
     );
 
+    long_names_keep_their_end(mtm);
+    only_names_are_cut_in_the_middle(&controller);
     tab_reaches_the_graphs(&controller, &[GraphKind::Cpu, GraphKind::Memory]);
 
     the_menu_bar_item_keeps_the_app(&controller);
