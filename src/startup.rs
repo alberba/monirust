@@ -365,18 +365,21 @@ fn is_folder(path: &Path) -> bool {
     path.to_str().is_some_and(disk::may_read) && path.is_dir()
 }
 
+/// What is in `folder`: nothing if it is not one, or may not be read.
+fn inside(folder: &Path) -> Vec<PathBuf> {
+    let entries = is_folder(folder).then(|| std::fs::read_dir(folder).ok());
+    let entries = entries.flatten().into_iter().flatten();
+    entries.flatten().map(|entry| entry.path()).collect()
+}
+
 /// The apps in `folder` and in the folders right inside it, by developer.
 fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
     let is_app = |path: &Path| path.extension().is_some_and(|extension| extension == "app");
-    let inside = |folder: &Path| -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(folder).into_iter().flatten();
-        entries.flatten().map(|entry| entry.path()).collect()
-    };
     let mut paths = Vec::new();
     for path in inside(folder) {
         if is_app(&path) {
             paths.push(path);
-        } else if is_folder(&path) {
+        } else {
             paths.extend(inside(&path).into_iter().filter(|path| is_app(path)));
         }
     }
@@ -1014,9 +1017,9 @@ mod tests {
             signatures.insert(app, signed("T1", "Acme").unwrap());
             assert_eq!(app_signature(app, &mut signatures), None);
         }
-        assert!(!is_folder(&folder.join("Suite")));
+        assert!(inside(&folder.join("Suite")).is_empty());
         assert!(installed_apps(&folder, &mut signatures).is_empty());
-        assert!(is_folder(&folder));
+        assert_eq!(inside(&folder).len(), 2);
     }
 
     #[test]
