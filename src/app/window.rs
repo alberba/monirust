@@ -13,9 +13,9 @@ use objc2_app_kit::{
     NSAutoresizingMaskOptions, NSBackingStoreType, NSBorderType, NSBox, NSBoxType, NSColor, NSFont,
     NSFontAttributeName, NSFontWeightRegular, NSForegroundColorAttributeName,
     NSMutableParagraphStyle, NSOutlineView, NSParagraphStyleAttributeName, NSScrollView,
-    NSTableViewColumnAutoresizingStyle, NSTableViewRowSizeStyle, NSTableViewStyle, NSTextAlignment,
-    NSTextField, NSToolbar, NSToolbarDisplayMode, NSView, NSWindow, NSWindowStyleMask,
-    NSWindowToolbarStyle,
+    NSSegmentedControl, NSTableViewColumnAutoresizingStyle, NSTableViewRowSizeStyle,
+    NSTableViewStyle, NSTextAlignment, NSTextField, NSToolbar, NSToolbarDisplayMode, NSView,
+    NSWindow, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSMutableAttributedString, NSPoint, NSRange, NSRect, NSSet, NSSize,
@@ -127,6 +127,27 @@ pub struct Ui {
     pub content: Retained<NSView>,
     /// Rebuilt when the view changes, since each view has its own panels.
     pub summary: RefCell<SummaryBar>,
+}
+
+/// Room beside the title of each segment of the view selector, both sides
+/// added. AppKit leaves about 24 points, too much for seven views in a window
+/// of the default width; with 8, it cuts the titles.
+const SEGMENT_PADDING: f64 = 11.0;
+
+/// Makes each segment of `control` as wide as its title needs.
+pub fn fit_segments(control: &NSSegmentedControl) {
+    let font = control
+        .font()
+        .unwrap_or_else(|| NSFont::systemFontOfSize(NSFont::systemFontSize()));
+    for segment in 0..control.segmentCount() {
+        if let Some(title) = control.labelForSegment(segment) {
+            let title = NSTextField::labelWithString(&title, control.mtm());
+            title.setFont(Some(&font));
+            let width = title.intrinsicContentSize().width;
+            control.setWidth_forSegment(width.ceil() + SEGMENT_PADDING, segment);
+        }
+    }
+    control.sizeToFit();
 }
 
 /// Centers `identifier` in the toolbar. `centeredItemIdentifiers` is macOS

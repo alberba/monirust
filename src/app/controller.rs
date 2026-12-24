@@ -107,6 +107,8 @@ struct Shown {
     received_rate: Option<Rate>,
     power: Option<Power>,
     preventing_sleep: Option<bool>,
+    gpu: Option<Cpu>,
+    gpu_time: Option<CpuTime>,
     count: usize,
     /// A change adds or removes the "Abandoned" mark on the name.
     abandoned: bool,
@@ -405,7 +407,14 @@ impl State {
         } else {
             self.figures(row)
                 .filter(|figures| figures.unreadable > 0)
-                .map(|figures| texts::figures_left_out(figures.unreadable, figures.members))
+                .map(|figures| {
+                    let text = if self.view().needs().gpu {
+                        texts::gpu_figures_left_out
+                    } else {
+                        texts::figures_left_out
+                    };
+                    text(figures.unreadable, figures.members)
+                })
         };
         match (own, note) {
             (Some(own), Some(note)) => Some(format!("{own}\n{note}")),
@@ -472,6 +481,8 @@ impl State {
                     received_rate: figures.readable_network_received_rate().map(Rate::new),
                     power: figures.readable_power().map(Power::new),
                     preventing_sleep: figures.preventing_sleep,
+                    gpu: figures.readable_gpu().map(Cpu::new),
+                    gpu_time: figures.readable_gpu_time().map(CpuTime::new),
                     count: figures.members,
                     name: match row {
                         Row::Project(id) => {
@@ -500,6 +511,8 @@ impl State {
                     received_rate: process.network_received_rate.map(Rate::new),
                     power: process.power.map(Power::new),
                     preventing_sleep: process.preventing_sleep,
+                    gpu: process.gpu.map(Cpu::new),
+                    gpu_time: process.gpu_time.map(CpuTime::new),
                     ..Shown::default()
                 },
                 None => Shown::default(),
@@ -645,6 +658,20 @@ impl State {
             },
             Col::Power => match shown.power {
                 Some(power) => power.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::Gpu => match shown.gpu {
+                Some(gpu) => gpu.write(out, decimal),
+                None => {
+                    out.push_str(MISSING);
+                    return true;
+                }
+            },
+            Col::GpuTime => match shown.gpu_time {
+                Some(time) => time.write(out, decimal),
                 None => {
                     out.push_str(MISSING);
                     return true;
@@ -1039,8 +1066,8 @@ define_class!(
             self.refresh();
             self.start_timer();
             let needs = views::VIEWS[index].needs();
-            if needs.system_disk || needs.energy {
-                // The first machine disk or energy sample only sets the
+            if needs.system_disk || needs.energy || needs.gpu {
+                // The first machine disk, energy or GPU sample only sets the
                 // baseline; take a fresh interval shortly after so rates
                 // appear at once.
                 self.refresh_after(RESUME_DELAY);
@@ -1311,7 +1338,7 @@ define_class!(
                     )
                 };
                 control.setSelectedSegment(self.state().view_index as NSInteger);
-                control.sizeToFit();
+                window::fit_segments(&control);
                 control.setToolTip(Some(&ns(texts::SWITCH_VIEW)));
                 control.setAccessibilityLabel(Some(&ns(texts::VIEW)));
                 let item =
@@ -2420,8 +2447,9 @@ impl Controller {
             || (!old_needs.system_disk && new_needs.system_disk)
             || (!old_needs.network && new_needs.network)
             || (!old_needs.energy && new_needs.energy)
+            || (!old_needs.gpu && new_needs.gpu)
         {
-            // The first machine CPU, disk, network or energy sample after another
+            // The first machine CPU, disk, network, energy or GPU sample after another
             // view is only a baseline; take a fresh interval shortly after.
             self.refresh_after(RESUME_DELAY);
         }
@@ -2622,8 +2650,9 @@ struct OutlineState {
     scroll: NSPoint,
 }
 
-/// Width of the toolbar's search field, in points.
-const SEARCH_WIDTH: f64 = 180.0;
+/// Width of the toolbar's search field, in points. If it is
+/// any narrower, macOS shows only its icon.
+const SEARCH_WIDTH: f64 = 160.0;
 
 fn default_toolbar_items() -> Retained<NSArray<NSString>> {
     // SAFETY: reading an AppKit constant.

@@ -68,6 +68,7 @@ const IDENTIFIERS: &[&str] = &[
     "disk",
     "network",
     "energy",
+    "gpu",
     "quit",
     "views",
     "update",

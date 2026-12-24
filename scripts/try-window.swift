@@ -88,7 +88,7 @@ func staysInside(_ target: Target) -> Bool {
     }
     guard holders.contains(kAXToolbarRole) && holders.contains(kAXWindowRole) else { return false }
     if role == kAXRadioButtonRole {
-        return ["All", "Todos", "CPU", "Memory", "Memoria", "Disk", "Disco", "Network", "Red", "Energy", "Energía"].contains(name)
+        return ["All", "Todos", "CPU", "Memory", "Memoria", "Disk", "Disco", "Network", "Red", "Energy", "Energía", "GPU"].contains(name)
     }
     // Both only open the sheet that asks.
     return role == kAXButtonRole && ["Quit", "Salir", "Clean Up", "Limpieza"].contains(plain)

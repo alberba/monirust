@@ -18,6 +18,7 @@ The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives
 | Leftovers / Unknown / Startup | Olvidados / Desconocidos / Inicio automático | | Turn Off / Turn On | Desactivar / Activar |
 | Threads | Subprocesos | | CPU Time | Tiempo de CPU |
 | Compressed Memory | Memoria comprimida | | Preventing Sleep | Impedir entrada en reposo |
+| GPU Time | Tiempo de GPU | | GPU Use | Uso de la GPU |
 | Get Info | Obtener información | | Show in Finder | Mostrar en el Finder |
 | Container | Contenedor | | Stop (a container) | Detener |
 

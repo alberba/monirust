@@ -39,6 +39,8 @@ pub enum Col {
     ReceivedRate,
     Power,
     PreventingSleep,
+    Gpu,
+    GpuTime,
     Count,
     Pid,
 }
@@ -62,6 +64,8 @@ impl Col {
             Col::ReceivedRate => "received-rate",
             Col::Power => "power",
             Col::PreventingSleep => "preventing-sleep",
+            Col::Gpu => "gpu",
+            Col::GpuTime => "gpu-time",
             Col::Count => "count",
             Col::Pid => "pid",
         }
@@ -85,6 +89,8 @@ impl Col {
             Col::ReceivedRate => ns_string!("received-rate"),
             Col::Power => ns_string!("power"),
             Col::PreventingSleep => ns_string!("preventing-sleep"),
+            Col::Gpu => ns_string!("gpu"),
+            Col::GpuTime => ns_string!("gpu-time"),
             Col::Count => ns_string!("count"),
             Col::Pid => ns_string!("pid"),
         }
@@ -113,6 +119,8 @@ impl Col {
             Col::ReceivedRate,
             Col::Power,
             Col::PreventingSleep,
+            Col::Gpu,
+            Col::GpuTime,
             Col::Count,
             Col::Pid,
         ]
@@ -138,6 +146,8 @@ impl Col {
             Column::ReceivedRate => Col::ReceivedRate,
             Column::Power => Col::Power,
             Column::PreventingSleep => Col::PreventingSleep,
+            Column::Gpu => Col::Gpu,
+            Column::GpuTime => Col::GpuTime,
             Column::Processes => Col::Count,
             Column::Pid => Col::Pid,
         }
@@ -161,6 +171,8 @@ impl Col {
             Col::ReceivedRate => texts::RECEIVED_RATE,
             Col::Power => texts::POWER,
             Col::PreventingSleep => texts::PREVENTING_SLEEP,
+            Col::Gpu => texts::GPU_PERCENT,
+            Col::GpuTime => texts::GPU_TIME,
             Col::Count => texts::PROCESSES,
             Col::Pid => texts::PID,
         }
@@ -180,7 +192,7 @@ impl Col {
         if lang == Lang::Es {
             // Only where the Spanish title needs more.
             match self {
-                Col::CpuTime => return 104.0,
+                Col::CpuTime | Col::GpuTime => return 104.0,
                 Col::Threads => return 92.0,
                 Col::SentBytes => return 98.0,
                 Col::ReceivedRate => return 84.0,
@@ -190,8 +202,8 @@ impl Col {
         }
         match self {
             Col::Name => 280.0,
-            Col::Cpu => 64.0,
-            Col::CpuTime => 88.0,
+            Col::Cpu | Col::Gpu => 64.0,
+            Col::CpuTime | Col::GpuTime => 88.0,
             Col::Threads => 64.0,
             Col::Memory => 84.0,
             Col::CompressedMemory => 132.0,
@@ -232,6 +244,8 @@ impl Col {
             Col::ReceivedRate => Column::ReceivedRate,
             Col::Power => Column::Power,
             Col::PreventingSleep => Column::PreventingSleep,
+            Col::Gpu => Column::Gpu,
+            Col::GpuTime => Column::GpuTime,
             Col::Count => Column::Processes,
             Col::Pid => Column::Pid,
         }
@@ -324,7 +338,7 @@ mod tests {
     use super::super::lang::text_width;
     use super::*;
 
-    const COLUMNS: [Col; 18] = [
+    const COLUMNS: [Col; 20] = [
         Col::Name,
         Col::Cpu,
         Col::CpuTime,
@@ -341,6 +355,8 @@ mod tests {
         Col::ReceivedRate,
         Col::Power,
         Col::PreventingSleep,
+        Col::Gpu,
+        Col::GpuTime,
         Col::Count,
         Col::Pid,
     ];

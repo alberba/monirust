@@ -81,25 +81,27 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   the machine's disk throughput and totals; Network adds bytes sent and
   received and their rates per second, per process and app; Energy adds the
   average power each process and app draws, in watts, and which ones keep the
-  Mac from sleeping. The whole machine stays below the table.
+  Mac from sleeping; GPU adds each one's share of the GPU and its GPU time. The whole machine stays below the table.
 - **The whole machine at a glance.** Each view has its own bottom panel: CPU
   split, memory used, cached files and swap in All; CPU split, threads and
   processes in CPU; physical memory, memory used, cached files and swap in
   Memory; data read and written per second and since boot in Disk;
   whole-machine network rates and totals in Network; the summed power of the
   processes macOS discloses it for, and the battery's charge and remaining
-  time on a laptop, in Energy. Beside the figures, a
+  time on a laptop, in Energy; how busy the GPU is and how many processes use
+  it, in GPU. Beside the figures, a
   history graph scrolls one point per sample: CPU load with system and user
   stacked, memory pressure (the share the system reports as under pressure)
   coloured green, orange or red by the system's pressure level, disk
   throughput with reads and writes stacked, network rates with bytes sent and
-  received overlaid, and the power of the readable processes.
+  received overlaid, the power of the readable processes, and the use of the
+  GPU.
 
 ## Views
 
-The toolbar's All / CPU / Memory / Disk / Network / Energy selector (also
-View › All / CPU / Memory / Disk / Network / Energy, ⌘1 to ⌘6) shows the same
-processes in six ways. It sits centred in the toolbar as in Activity Monitor, moving
+The toolbar's All / CPU / Memory / Disk / Network / Energy / GPU selector (also
+View › All / CPU / Memory / Disk / Network / Energy / GPU, ⌘1 to ⌘7) shows the same
+processes in seven ways. It sits centred in the toolbar as in Activity Monitor, moving
 into the toolbar's overflow menu when the window is too narrow:
 
 | View | Columns | Bottom panel |
@@ -110,6 +112,7 @@ into the toolbar's overflow menu when the window is too narrow:
 | **Disk** | Name, Bytes Written, Bytes Read, Write/s, Read/s, Processes, PID | Data Read/s, Data Written/s, Data Read, Data Written; disk throughput graph |
 | **Network** | Name, Sent Bytes, Received Bytes, Sent/s, Received/s, Processes, PID | Sent/s, Received/s, Data Sent, Data Received; network rate graph |
 | **Energy** | Name, Power, Preventing Sleep, Processes, PID | Readable Processes, Their Power; on a laptop, Battery Charge and Time Remaining; power graph |
+| **GPU** | Name, % GPU, GPU Time, Processes, PID | GPU Use, Processes Using It; GPU use graph |
 
 Group rows still sum their processes. Each view remembers its own sort, column
 widths and order, and the selected view is remembered between launches.
@@ -162,6 +165,24 @@ time until full, `Calculating…` while macOS works it out, and `Not Charging`
 or `Fully Charged` when it is connected to power and not charging. A desktop
 Mac shows no battery lines.
 
+% GPU is the share of the last interval in which the GPU worked for a process.
+100 % is the whole GPU, not one core. GPU Time is what it has used in all, and
+0 means that it does not use it; other users' processes and those of macOS have
+figures too. Both come from the I/O Registry, where the graphics driver lists
+the clients of the GPU and the time of each; an app's are the sums of its
+processes. When a client closes, its time stays in the process's total if
+monirust had seen it, and is not known otherwise. So GPU Time starts from what
+the clients open at the time have used, not always from the start of the process. The first
+reading after launch, after the window was hidden or after another view gives
+GPU Time and "—" for % GPU.
+
+GPU Use, in the bottom panel and the graph, is the figure the driver gives for
+the whole machine. It is not the sum of the processes: it covers a brief moment, so with
+work that comes in bursts it jumps between low and high while % GPU stays
+steady. Processes Using It counts those that have the GPU open, also when idle.
+All of it is read only while the GPU view is shown and the window is visible;
+out of sight, only GPU Use is, for the graph.
+
 The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start from a zero baseline at launch and after a view switch. They
 keep filling while the window is hidden, minimised or covered: every 10 to 15
@@ -179,8 +200,8 @@ cliff at the first sample: the part before the first sample is flat at 0 from
 the left edge and rises to the first value with the normal slope, a gap in the
 history is bridged by linear interpolation, and a gap at the newest end holds
 the last value. All shows both graphs when there is room, or only the CPU
-graph when the window is too narrow for both; CPU, Memory, Disk, Network
-and Energy each show their own graph. CPU and memory pressure have fixed scales; the disk
+graph when the window is too narrow for both; CPU, Memory, Disk, Network, Energy
+and GPU each show their own graph. CPU, memory pressure and GPU have fixed scales; the disk
 graph scales to the peak of its visible history with a 1 MB/s floor, and the
 network graph with a 1 KB/s floor and the power graph with a 1 W floor; all
 three label the top at the top-left in small text (for example `1.2 MB/s`).
@@ -211,7 +232,8 @@ A monitor should not show up in its own list.
 | CPU, All view visible | **0.9 %** of one core (release build, 760 pt; median 0.5 %, 0.0–5.3 % per second) | 2.6 % (in the background) |
 | CPU, Network view visible | **0.8 %** of one core (release build, 900 pt, default sort; median 0.5 %, 0.0–4.5 % per second) | — |
 | CPU, Energy view visible | **2.3 %** of one core (release build, 900 pt, default sort; 41 MB of memory) | — |
-| CPU, window hidden | **~0 %** of one core (0.01 % in the All view, 0.04 % in the Energy view), only the graphs' counters are read | — |
+| CPU, GPU view visible | **1.9–4.1 %** of one core (release build, 900 pt, default sort; 42 MB of memory) | — |
+| CPU, window hidden | **~0 %** of one core (0.01 % in the All view, 0.04 % in the Energy view, 0.03 % in the GPU view), only the graphs' counters are read | — |
 | CPU, window closed with the menu bar icon on | **~0 %** of one core (0.01–0.02 %), the same as hidden: nothing is read for the icon | — |
 | CPU, window closed and the icon's menu open | **1.2 %** of one core, only while it is open | — |
 
@@ -219,6 +241,9 @@ A monitor should not show up in its own list.
 other builds ran on the shared Mac. Your numbers will differ. The figure is the main process.
 The Energy row was measured later, on a busier Mac with about 580 processes, where the All view took
 1.7 % instead of 0.9 %.
+The GPU row is from three runs of 60 s on a busy Mac with about 750 processes, where the All view
+took 1.5–2.5 % at the same time. Reading the GPU takes about 1 ms each time; the rest is moving the
+rows of apps that change places by a tenth of a percent.
 The hidden row was measured over 60 s with the app hidden and about 590 processes; without any hidden
 sampling the same views took 0.004 % and 0.015 %.
 The two rows of the menu bar icon were measured in the All view, twice over 60 s each, with about
@@ -339,7 +364,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 
 | Action | How |
 | --- | --- |
-| Switch views | The centred All / CPU / Memory / Disk / Network / Energy selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy (⌘1 to ⌘6) |
+| Switch views | The centred All / CPU / Memory / Disk / Network / Energy / GPU selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy / GPU (⌘1 to ⌘7) |
 | See an app's processes and projects | Click the disclosure triangle; a project has its own, and so does a process that started others in it |
 | See what a macOS process does | Open the **macOS** group and an area in it, then leave the pointer on the process, or use Get Info |
 | Sort | Click a column header; click again to reverse |
@@ -802,6 +827,14 @@ could be private; the menu says which name it will search for.
 - **Intel Macs show no power figures.** Their kernel does not count energy per
   process, so the Energy view's Power column shows "—" for every process, as it
   does on a macOS too old to have the counter.
+- **GPU figures come from keys that Apple does not document.** They were checked
+  only on an M1 Pro with macOS 27. Another chip, an Intel Mac or a later macOS
+  may lack them or name them differently; the GPU view then shows "—". A Mac with several GPUs,
+  which could not be tried either, adds up the time of all of them, so there a
+  process can reach 100 % for each one, and GPU Use is that of the busiest.
+- **Short GPU work can be missed.** What a client does between the last reading
+  and closing is not counted. A single piece of work counts when it ends: one that takes
+  longer than two seconds shows nothing until then, and at most 100 % after.
 - **Preventing Sleep names the process that holds the assertion**, as `pmset`
   does. Some system services hold one on behalf of an app: while an app plays
   audio, `coreaudiod` in the **macOS** group is the one that says Yes.

@@ -47,6 +47,7 @@ use graph::GraphView;
 use menu_bar::MenuBar;
 use monirust::busiest::Usage;
 use monirust::format::MISSING;
+use monirust::lang::{Lang, with};
 use monirust::texts;
 use monirust::views::{GraphKind, VIEWS};
 use objc2::rc::Retained;
@@ -55,10 +56,11 @@ use objc2::{DefinedClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationTerminateReply, NSEvent,
     NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
-    NSWindow,
+    NSSegmentSwitchTracking, NSSegmentedControl, NSWindow,
 };
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSIndexSet, NSPoint, NSRunLoop, NSString,
+    MainThreadMarker, NSArray, NSDate, NSDefaultRunLoopMode, NSIndexSet, NSPoint, NSRunLoop,
+    NSString,
 };
 use rows::Row;
 
@@ -436,6 +438,39 @@ fn the_menu_shares_the_sample_of_the_window() {
     let_go(&controller);
 }
 
+/// The view selector leaves room for the other items of the toolbar at the
+/// default width of the window, in every language. At the minimum width macOS
+/// moves it to the overflow menu, as it did before.
+fn the_selector_fits(mtm: MainThreadMarker) {
+    const WINDOW: f64 = 900.0;
+    // The title, the quit button, the filter, the search field, and what the
+    // toolbar adds around each item, measured on macOS 27.
+    const OTHERS: f64 = 566.0;
+    for language in Lang::ALL {
+        let width = with(language, || {
+            let titles: Vec<_> = VIEWS
+                .iter()
+                .map(|view| NSString::from_str(view.title.get()))
+                .collect();
+            let titles = NSArray::from_retained_slice(&titles);
+            // SAFETY: a control without a target or an action.
+            let control = unsafe {
+                NSSegmentedControl::segmentedControlWithLabels_trackingMode_target_action(
+                    &titles,
+                    NSSegmentSwitchTracking::SelectOne,
+                    None,
+                    None,
+                    mtm,
+                )
+            };
+            window::fit_segments(&control);
+            control.frame().size.width
+        });
+        assert!(width + OTHERS <= WINDOW, "{language:?}: {width}");
+        println!("the selector takes {width} points in {language:?}");
+    }
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -469,6 +504,7 @@ fn main() {
     let cpu = VIEWS.iter().find(|view| view.key == "cpu").unwrap();
     window::replace_summary(controller.ui(), cpu, mtm);
     tab_reaches_the_graphs(&controller, &[GraphKind::Cpu]);
+    the_selector_fits(mtm);
 
     // Last, as the click stays the current event of the app. AppKit gives a
     // click only to a window on screen that takes itself for the key one; the

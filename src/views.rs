@@ -33,6 +33,8 @@ pub enum Panel {
     /// Summed power of the readable processes and, on a Mac with a battery,
     /// its charge and remaining time.
     Energy,
+    /// How busy the GPU is, and how many processes have it open.
+    Gpu,
 }
 
 impl Panel {
@@ -46,6 +48,7 @@ impl Panel {
             Panel::Processes => texts::PROCESSES_LABEL.to_string(),
             Panel::Disk => texts::DISK_LABELS.to_string(),
             Panel::Network => texts::NETWORK_LABELS.to_string(),
+            Panel::Gpu => texts::GPU_LABELS.to_string(),
             Panel::Energy => format!(
                 "{}\n{}\n{}",
                 texts::POWER_LABELS,
@@ -80,6 +83,7 @@ impl Panel {
             Panel::Disk => 76.0,
             Panel::Network => 88.0,
             Panel::Energy => 84.0,
+            Panel::Gpu => 48.0,
         }
     }
 
@@ -110,6 +114,11 @@ impl Panel {
                 energy: true,
                 system_power: true,
                 battery: true,
+                ..Needs::NONE
+            },
+            Panel::Gpu => Needs {
+                gpu: true,
+                system_gpu: true,
                 ..Needs::NONE
             },
             Panel::Counts | Panel::Processes => Needs::NONE,
@@ -201,6 +210,13 @@ impl Panel {
                     out.push('\n');
                     Memory::new(bytes).write(&mut out, decimal);
                 }
+            }
+            Panel::Gpu => {
+                let gpu = summary.gpu;
+                let whole = |figure: Option<String>| figure.unwrap_or_else(|| MISSING.to_owned());
+                out.push_str(&whole(gpu.usage.map(|usage| format!("{usage:.0} %"))));
+                out.push('\n');
+                out.push_str(&whole(gpu.processes.map(|count| count.to_string())));
             }
             Panel::Energy => {
                 let power = summary.power;
@@ -329,6 +345,8 @@ pub enum GraphKind {
     Network,
     /// Summed power of the readable processes over time, in watts.
     Power,
+    /// How busy the whole GPU is over time, in percent.
+    Gpu,
 }
 
 impl GraphKind {
@@ -382,6 +400,15 @@ impl GraphKind {
                 scale: Scale::PeakOfHistory { floor: 1.0 },
                 unit: crate::format::readable_power,
             },
+            GraphKind::Gpu => GraphSpec {
+                asleep: Asleep::Zero,
+                mode: Mode::Stacked,
+                series: 1,
+                inks: &[Ink::Blue],
+                per_sample_ink: false,
+                scale: Scale::Fixed(100.0),
+                unit: crate::format::percent,
+            },
         }
     }
 
@@ -393,7 +420,13 @@ impl GraphKind {
             GraphKind::Disk => texts::DISK_GRAPH,
             GraphKind::Network => texts::NETWORK_GRAPH,
             GraphKind::Power => texts::POWER_GRAPH,
+            GraphKind::Gpu => texts::GPU_GRAPH,
         }
+    }
+
+    /// What is written on it, when nothing beside it says what it plots.
+    pub fn caption(self) -> Option<Text> {
+        (self == GraphKind::Gpu).then_some(texts::GPU_CAPTION)
     }
 
     /// One sample of this graph from the current whole-machine summary, as
@@ -446,6 +479,10 @@ impl GraphKind {
                 Some(watts) if fresh => Reading::new(&[watts], 0),
                 _ => Reading::no_value(0),
             },
+            GraphKind::Gpu => match summary.gpu.usage {
+                Some(usage) if fresh => Reading::new(&[usage], 0),
+                _ => Reading::no_value(0),
+            },
         }
     }
 
@@ -471,6 +508,10 @@ impl GraphKind {
             GraphKind::Power => Needs {
                 energy: true,
                 system_power: true,
+                ..Needs::NONE
+            },
+            GraphKind::Gpu => Needs {
+                system_gpu: true,
                 ..Needs::NONE
             },
         }
@@ -564,6 +605,10 @@ impl Column {
             },
             Column::PreventingSleep => Needs {
                 sleep: true,
+                ..Needs::NONE
+            },
+            Column::Gpu | Column::GpuTime => Needs {
+                gpu: true,
                 ..Needs::NONE
             },
         }
@@ -697,8 +742,28 @@ pub const ENERGY: View = View {
     graphs: &[GraphKind::Power],
 };
 
+/// GPU-focused view with each process's share of the GPU and its GPU time.
+pub const GPU: View = View {
+    key: "gpu",
+    title: texts::GPU,
+    shortcut: "7",
+    columns: &[
+        Column::Name,
+        Column::Gpu,
+        Column::GpuTime,
+        Column::Processes,
+        Column::Pid,
+    ],
+    default_sort: Sort {
+        column: Column::Gpu,
+        ascending: false,
+    },
+    panels: &[Panel::Gpu],
+    graphs: &[GraphKind::Gpu],
+};
+
 /// Every view, in toolbar and View menu order.
-pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK, NETWORK, ENERGY];
+pub const VIEWS: &[View] = &[ALL, CPU, MEMORY, DISK, NETWORK, ENERGY, GPU];
 
 /// Index of the view with `key`, if it is one this build knows about.
 pub fn find(key: &str) -> Option<usize> {
@@ -722,7 +787,7 @@ fn write_percent(out: &mut String, value: f32, decimal: char) -> std::fmt::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::monitor::{DiskSummary, NetworkSummary, PowerSummary};
+    use crate::monitor::{DiskSummary, GpuSummary, NetworkSummary, PowerSummary};
     use crate::sys::{Battery, MemoryStats};
 
     #[test]
@@ -763,12 +828,31 @@ mod tests {
         });
         // The keys the defaults store do not change with the language.
         let keys: Vec<_> = VIEWS.iter().map(|view| view.key).collect();
-        assert_eq!(keys, ["all", "cpu", "memory", "disk", "network", "energy"]);
+        assert_eq!(
+            keys,
+            ["all", "cpu", "memory", "disk", "network", "energy", "gpu"]
+        );
     }
 
     #[test]
-    fn views_match_the_six_tables() {
-        assert_eq!(VIEWS.len(), 6);
+    fn views_match_the_seven_tables() {
+        assert_eq!(VIEWS.len(), 7);
+        assert_eq!(GPU.title.en, "GPU");
+        assert_eq!(GPU.shortcut, "7");
+        assert_eq!(VIEWS.last().unwrap().key, "gpu");
+        assert_eq!(
+            GPU.columns,
+            &[
+                Column::Name,
+                Column::Gpu,
+                Column::GpuTime,
+                Column::Processes,
+                Column::Pid
+            ]
+        );
+        assert_eq!(GPU.default_sort.column, Column::Gpu);
+        assert_eq!(GPU.panels, &[Panel::Gpu]);
+        assert_eq!(GPU.graphs, &[GraphKind::Gpu]);
         assert_eq!(ALL.title.en, "All");
         assert_eq!(CPU.title.en, "CPU");
         assert_eq!(MEMORY.title.en, "Memory");
@@ -913,6 +997,7 @@ mod tests {
             GraphKind::Disk,
             GraphKind::Network,
             GraphKind::Power,
+            GraphKind::Gpu,
         ] {
             assert_eq!(kind.spec().asleep, Asleep::Zero);
         }
@@ -1106,6 +1191,7 @@ mod tests {
         assert_eq!(find("disk"), Some(3));
         assert_eq!(find("network"), Some(4));
         assert_eq!(find("energy"), Some(5));
+        assert_eq!(find("gpu"), Some(6));
         assert_eq!(find("missing"), None);
     }
 
@@ -1195,6 +1281,25 @@ mod tests {
             assert!(!view.needs().sleep, "{} reads no assertions", view.key);
             assert!(!view.needs().battery, "{} reads no battery", view.key);
             assert!(!view.needs().system_power);
+        }
+
+        let gpu = Needs {
+            gpu: true,
+            system_gpu: true,
+            ..Needs::NONE
+        };
+        assert_eq!(GPU.needs(), gpu);
+        // Out of sight, only the machine's figure: no client is listed.
+        assert_eq!(
+            GPU.graph_needs(),
+            Needs {
+                system_gpu: true,
+                ..Needs::NONE
+            }
+        );
+        for view in VIEWS.iter().filter(|view| view.key != GPU.key) {
+            let needs = view.needs();
+            assert!(!needs.gpu && !needs.system_gpu, "{} reads no GPU", view.key);
         }
     }
 
@@ -1356,6 +1461,30 @@ mod tests {
         summary.fresh = GraphKind::Power.needs();
         summary.power.watts = None;
         assert!(GraphKind::Power.reading(&summary).gap);
+    }
+
+    #[test]
+    fn gpu_panel_and_graph_tell_unknown_from_zero() {
+        let read = |usage, processes| {
+            let mut summary = Summary {
+                gpu: GpuSummary { usage, processes },
+                ..Summary::default()
+            };
+            summary.fresh.system_gpu = usage.is_some();
+            let reading = GraphKind::Gpu.reading(&summary);
+            let lines = Panel::Gpu.lines(&summary, Counts::default(), HiddenCounts::default(), ',');
+            (lines.0, lines.1, reading.gap, reading.values[0])
+        };
+        lang::with(Lang::Es, || {
+            let (labels, values, gap, value) = read(Some(74.0), Some(58));
+            assert_eq!(labels, "Uso de la GPU:\nProcesos que la usan:");
+            assert_eq!((values.as_str(), gap, value), ("74 %\n58", false, 74.0));
+        });
+        let (_, values, gap, _) = read(Some(0.0), Some(0));
+        assert_eq!((values.as_str(), gap), ("0 %\n0", false));
+        let (_, values, gap, _) = read(None, None);
+        assert_eq!((values.as_str(), gap), ("—\n—", true));
+        assert_eq!(GraphKind::Gpu.spec().scale, Scale::Fixed(100.0));
     }
 
     #[test]

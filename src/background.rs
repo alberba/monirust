@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use libc::pid_t;
 
+use crate::gpu;
 use crate::monitor::{
     DiskSummary, Needs, NetworkSummary, PowerSummary, Summary, bytes_per_second, cpu_shares,
 };
@@ -162,6 +163,11 @@ impl Sampler {
         } else {
             summary.pressure = MemoryPressure::default();
         }
+        if self.needs.system_gpu {
+            // Like the pressure, it is a level: one reading is enough.
+            summary.gpu.usage = gpu::usage();
+            summary.fresh.system_gpu = summary.gpu.usage.is_some();
+        }
         summary
     }
 }
@@ -269,8 +275,13 @@ mod tests {
             assert_eq!(read.network.is_some(), needs.system_network);
             assert!(needs.system_power || read.energy.is_empty());
             assert!(!needs.network, "never the NetworkStatistics manager");
+            assert!(!needs.gpu, "never one entry for each process");
             let summary = Sampler::new(needs).sample();
             assert_eq!(summary.fresh.system_memory, needs.system_memory);
+            assert_eq!(summary.gpu.processes, None);
+            assert_eq!(summary.fresh.system_gpu, summary.gpu.usage.is_some());
+            let discloses = needs.system_gpu && gpu::usage().is_some();
+            assert_eq!(summary.fresh.system_gpu, discloses, "{}", view.title);
         }
     }
 }
