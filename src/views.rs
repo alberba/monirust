@@ -33,7 +33,7 @@ pub enum Panel {
     /// Summed power of the readable processes and, on a Mac with a battery,
     /// its charge and remaining time.
     Energy,
-    /// How busy the GPU is, and how many processes have it open.
+    /// Share of the GPU in use, and how many processes have it open.
     Gpu,
 }
 
@@ -345,7 +345,7 @@ pub enum GraphKind {
     Network,
     /// Summed power of the readable processes over time, in watts.
     Power,
-    /// How busy the whole GPU is over time, in percent.
+    /// Share of the GPU used by all the processes over time.
     Gpu,
 }
 

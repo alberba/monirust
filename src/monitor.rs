@@ -461,7 +461,8 @@ pub struct PowerSummary {
 /// What the whole machine does with the GPU.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct GpuSummary {
-    /// How busy it is, from 0 to 100, as its driver gives it.
+    /// Share used by all the processes over the last interval, from 0 to 100;
+    /// `None` without a reading before, or when that of any is unknown.
     pub usage: Option<f32>,
     /// Processes with a client of the GPU open.
     pub processes: Option<usize>,
@@ -539,7 +540,8 @@ pub struct Needs {
     pub battery: bool,
     /// Per-process GPU use and time (one registry entry for each client).
     pub gpu: bool,
-    /// How busy the whole GPU is (one registry entry).
+    /// Share of the GPU used by all the processes (one registry entry for each
+    /// client, but no list of processes).
     pub system_gpu: bool,
 }
 
@@ -984,8 +986,8 @@ pub struct Monitor {
     reads_network_last: bool,
     /// Whether the previous sample read the GPU's clients.
     reads_gpu_last: bool,
-    /// When that was and its [`Clients::newest`], if it could be read.
-    gpu_reading: Option<(u64, u64)>,
+    /// When that was and what it gave, if it could be read.
+    gpu_reading: Option<(u64, Clients)>,
     /// Live private-framework manager, only while the Network view needs it.
     network: Option<NetworkStatistics>,
     /// Previous machine-wide interface counters for the next rate.
@@ -1249,15 +1251,13 @@ impl Monitor {
     /// processes: one that ends in between and gives its pid to another is
     /// found out by the next sample, which starts the other from nothing.
     fn sample_gpu(&mut self, needs: Needs, resuming: bool, keep_rates: bool) {
-        self.summary.gpu = GpuSummary {
-            usage: needs.system_gpu.then(gpu::usage).flatten(),
-            processes: None,
-        };
-        if needs.gpu {
+        if needs.gpu || needs.system_gpu {
             let now = sys::now_ns();
-            self.apply_gpu(gpu::clients().as_ref(), now, resuming, keep_rates);
+            self.apply_gpu(gpu::clients(), now, resuming, keep_rates);
         } else if std::mem::take(&mut self.reads_gpu_last) {
             self.gpu_reading = None;
+            self.summary.gpu = GpuSummary::default();
+            self.summary.fresh.system_gpu = false;
             for process in self.processes.values_mut() {
                 process.gpu = None;
                 process.gpu_time = None;
@@ -1265,24 +1265,31 @@ impl Monitor {
         }
     }
 
-    /// Shares `clients`, read at `now`, out among the processes.
-    fn apply_gpu(&mut self, clients: Option<&Clients>, now: u64, resuming: bool, keep_rates: bool) {
+    /// Shares `clients`, read at `now`, out among the processes, and adds them
+    /// up for the whole machine.
+    pub(crate) fn apply_gpu(
+        &mut self,
+        clients: Option<Clients>,
+        now: u64,
+        resuming: bool,
+        keep_rates: bool,
+    ) {
         self.reads_gpu_last = true;
-        self.summary.gpu.processes = clients.and_then(Clients::processes);
         let last = self.gpu_reading.take().filter(|_| !resuming);
         let Some(clients) = clients else {
+            self.summary.gpu = GpuSummary::default();
             for process in self.processes.values_mut() {
                 process.gpu = None;
                 process.gpu_time = None;
             }
             return;
         };
+        let newest = last.as_ref().map(|(_, last)| last.newest());
+        let elapsed = last.as_ref().map(|&(at, _)| now.saturating_sub(at));
         for process in self.processes.values_mut() {
-            let newest = last.map(|(_, newest)| newest);
-            let spent = process.gpu_ledger.update(clients, process.pid, newest);
-            let measured = last
-                .zip(spent.since_last)
-                .and_then(|((at, _), ns)| gpu::percent(ns, now.saturating_sub(at), clients.gpus));
+            let spent = process.gpu_ledger.update(&clients, process.pid, newest);
+            let measured =
+                elapsed.and_then(|elapsed| gpu::percent(spent.since_last?, elapsed, clients.gpus));
             process.gpu = if keep_rates {
                 process.gpu.filter(|_| measured.is_some())
             } else {
@@ -1290,7 +1297,18 @@ impl Monitor {
             };
             process.gpu_time = spent.total;
         }
-        self.gpu_reading = Some((now, clients.newest()));
+        let used = last
+            .as_ref()
+            .and_then(|(at, last)| clients.used_since(last, now.saturating_sub(*at)));
+        self.summary.gpu = GpuSummary {
+            usage: if keep_rates {
+                self.summary.gpu.usage.filter(|_| used.is_some())
+            } else {
+                used
+            },
+            processes: clients.processes(),
+        };
+        self.gpu_reading = Some((now, clients));
     }
 
     /// Marks which processes prevent system sleep, if the view shows it.
@@ -2171,7 +2189,7 @@ impl Monitor {
             self.disk_sampled_last = false;
         }
         self.sample_power(needs, keep_rates);
-        self.summary.fresh.system_gpu = self.summary.gpu.usage.is_some();
+        self.summary.fresh.system_gpu = self.summary.gpu.usage.is_some() && !keep_rates;
         self.summary.fresh.system_network = false;
         if needs.system_network {
             self.sample_network(baseline, keep_rates, now);
@@ -4372,46 +4390,51 @@ mod tests {
     fn gpu_use_needs_two_readings_and_reads_zero_without_clients() {
         let mut monitor = fake_monitor();
         let first = gpu::tests::reading(&[(1, 4, 3 * SECOND)]);
-        monitor.apply_gpu(Some(&first), 10 * SECOND, false, false);
+        monitor.apply_gpu(Some(first.clone()), 10 * SECOND, false, false);
         assert_eq!(gpu_of(&monitor, 4), (None, Some(3 * SECOND)));
         assert_eq!(gpu_of(&monitor, 6), (None, Some(0)));
         assert_eq!(monitor.summary().gpu.processes, Some(1));
+        assert_eq!(monitor.summary().gpu.usage, None, "only a baseline");
 
         // Two clients of one process, one of them just opened.
         let second = gpu::tests::reading(&[(1, 4, 3 * SECOND + SECOND / 2), (2, 4, SECOND / 2)]);
-        monitor.apply_gpu(Some(&second), 12 * SECOND, false, false);
+        monitor.apply_gpu(Some(second.clone()), 12 * SECOND, false, false);
         assert_eq!(gpu_of(&monitor, 4), (Some(50.0), Some(4 * SECOND)));
         assert_eq!(gpu_of(&monitor, 6), (Some(0.0), Some(0)));
         monitor.add_up();
         let group = &monitor.groups[&monitor.processes[&4].group];
         assert_eq!(group.readable_gpu(), Some(50.0));
         assert_eq!(group.readable_gpu_time(), Some(4 * SECOND));
+        // The whole says the same as the rows, however brief its bursts.
+        assert_eq!(monitor.summary().gpu.usage, Some(50.0));
 
         // A switch too soon to measure keeps the figure; a pause does not.
-        monitor.apply_gpu(Some(&second), 12 * SECOND + 1, false, true);
+        monitor.apply_gpu(Some(second.clone()), 12 * SECOND + 1, false, true);
         assert_eq!(gpu_of(&monitor, 4).0, Some(50.0));
+        assert_eq!(monitor.summary().gpu.usage, Some(50.0));
         let third = gpu::tests::reading(&[(1, 4, 90 * SECOND)]);
-        monitor.apply_gpu(Some(&third), 200 * SECOND, true, false);
+        monitor.apply_gpu(Some(third.clone()), 200 * SECOND, true, false);
         assert_eq!(gpu_of(&monitor, 4).0, None, "no average over the pause");
+        assert_eq!(monitor.summary().gpu.usage, None);
     }
 
     #[test]
     fn an_unreadable_gpu_is_unknown_and_not_measured_over() {
         let mut monitor = fake_monitor();
         let reading = |time| gpu::tests::reading(&[(1, 4, time)]);
-        monitor.apply_gpu(Some(&reading(0)), 10 * SECOND, false, false);
+        monitor.apply_gpu(Some(reading(0)), 10 * SECOND, false, false);
         monitor.apply_gpu(None, 12 * SECOND, false, false);
         monitor.add_up();
         for pid in [4, 6] {
             assert_eq!(gpu_of(&monitor, pid), (None, None));
         }
-        assert_eq!(monitor.summary().gpu.processes, None);
+        assert_eq!(monitor.summary().gpu, GpuSummary::default());
         for group in monitor.groups.values() {
             assert_eq!(group.readable_gpu(), None);
             assert_eq!(group.readable_gpu_time(), None);
             assert_eq!(group.unreadable, group.members.len());
         }
-        monitor.apply_gpu(Some(&reading(SECOND)), 14 * SECOND, false, false);
+        monitor.apply_gpu(Some(reading(SECOND)), 14 * SECOND, false, false);
         assert_eq!(gpu_of(&monitor, 4), (None, Some(SECOND)));
     }
 
@@ -4421,13 +4444,13 @@ mod tests {
         let pid = std::process::id() as pid_t;
         monitor.refresh(Needs::NONE);
         let first = gpu::tests::reading(&[(1, pid, 500 * SECOND)]);
-        monitor.apply_gpu(Some(&first), 10 * SECOND, false, false);
+        monitor.apply_gpu(Some(first.clone()), 10 * SECOND, false, false);
         monitor.processes.get_mut(&pid).unwrap().identity.unique_id += 1;
         monitor.refresh(Needs::NONE);
         monitor.reads_gpu_last = true;
-        monitor.gpu_reading = Some((10 * SECOND, first.newest()));
+        monitor.gpu_reading = Some((10 * SECOND, first));
         let second = gpu::tests::reading(&[(2, pid, SECOND)]);
-        monitor.apply_gpu(Some(&second), 12 * SECOND, false, false);
+        monitor.apply_gpu(Some(second.clone()), 12 * SECOND, false, false);
         assert_eq!(gpu_of(&monitor, pid), (Some(50.0), Some(SECOND)));
     }
 

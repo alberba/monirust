@@ -71,6 +71,40 @@ impl Clients {
         (!self.unattributed).then_some(count)
     }
 
+    /// Share of the GPU used by all the clients in the `elapsed_ns` since
+    /// `before`, as in [`percent`]. By the same rules as a [`Ledger`], but by
+    /// client alone, so it needs no list of processes. `None` when the use of
+    /// any process is unknown: the sum would leave it out.
+    pub fn used_since(&self, before: &Clients, elapsed_ns: u64) -> Option<f32> {
+        if self.unattributed || before.unattributed {
+            return None;
+        }
+        let newest = before.newest();
+        let mut spent = 0u64;
+        for process in self.list.chunk_by(|a, b| a.pid == b.pid) {
+            let mut known = false;
+            for client in process {
+                let last = before
+                    .of(client.pid)
+                    .iter()
+                    .find(|last| last.id == client.id);
+                let new = match (client.counter, last.map(|last| last.counter)) {
+                    (Counter::Time(time), Some(Counter::Time(last))) => time.checked_sub(last)?,
+                    (Counter::Time(time), None) if client.id > newest => time,
+                    // A surface, that never had a counter.
+                    (Counter::Absent, None | Some(Counter::Absent)) => continue,
+                    _ => return None,
+                };
+                known = true;
+                spent = spent.saturating_add(new);
+            }
+            if !known {
+                return None;
+            }
+        }
+        percent(spent, elapsed_ns, self.gpus)
+    }
+
     /// The highest client number: one opened later has a higher one.
     pub fn newest(&self) -> u64 {
         self.list.iter().map(|client| client.id).max().unwrap_or(0)
@@ -166,12 +200,13 @@ impl Ledger {
     }
 }
 
-/// Share of the GPU used over an interval, where 100 is all of one GPU. A
-/// piece of work counts whole when it ends, however long it took: the limit
-/// keeps one longer than the interval from reading as more than there is.
+/// Share of the GPU used over an interval, where 100 is all of it, or all of
+/// them together when there are several. A piece of work counts whole when it
+/// ends, however long it took: the limit keeps one longer than the interval
+/// from reading as more than there is.
 pub fn percent(spent_ns: u64, elapsed_ns: u64, gpus: usize) -> Option<f32> {
-    let share = spent_ns as f64 / elapsed_ns as f64 * 100.0;
-    (elapsed_ns > 0).then(|| share.min(100.0 * gpus as f64) as f32)
+    let share = spent_ns as f64 / elapsed_ns as f64 / gpus as f64 * 100.0;
+    (elapsed_ns > 0 && gpus > 0).then(|| share.min(100.0) as f32)
 }
 
 /// Lists the clients of every GPU, or `None` when there is no GPU to ask or
@@ -205,19 +240,6 @@ pub fn clients() -> Option<Clients> {
         })
     })?;
     Some(Clients::new(list, unattributed, gpus))
-}
-
-/// How busy the GPU is, from 0 to 100, as its driver gives it; the busiest one
-/// when there are several. `None` when any of them does not say. It lists no
-/// client.
-pub fn usage() -> Option<f32> {
-    let mut busiest = 0.0f32;
-    for_each_gpu(|gpu| {
-        let statistics = gpu.property(c"PerformanceStatistics");
-        busiest = busiest.max(parse_usage(raw(&statistics))?);
-        Some(())
-    })?;
-    Some(busiest)
 }
 
 fn read_client(entry: &Entry) -> Option<Client> {
@@ -255,11 +277,6 @@ fn parse_app_usage(value: CFTypeRef) -> Counter {
         })
     });
     sum.map_or(Counter::Unexpected, Counter::Time)
-}
-
-fn parse_usage(statistics: CFTypeRef) -> Option<f32> {
-    let percent = dictionary_u64(statistics, "Device Utilization %")?;
-    (percent <= 100).then_some(percent as f32)
 }
 
 /// A number of a dictionary that is not negative; `None` for any other type of
@@ -482,27 +499,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn machine_usage_is_a_percentage_or_unknown() {
-        let parse = |value: &str| {
-            let body = format!("<dict><key>Device Utilization %</key>{value}</dict>");
-            parse_usage(plist(&body).0)
-        };
-        assert_eq!(parse("<integer>74</integer>"), Some(74.0));
-        assert_eq!(parse("<integer>0</integer>"), Some(0.0));
-        for value in [
-            "<integer>101</integer>",
-            "<integer>-1</integer>",
-            "<string>74</string>",
-            "<array/>",
-        ] {
-            assert_eq!(parse(value), None, "{value}");
-        }
-        assert_eq!(parse_usage(plist("<dict/>").0), None);
-        assert_eq!(parse_usage(plist("<array/>").0), None);
-        assert_eq!(parse_usage(ptr::null()), None);
-    }
-
-    #[test]
     fn several_clients_are_one_process() {
         let first = reading(&[(3, 20, 5), (1, 10, 100), (2, 10, 40)]);
         assert_eq!(first.processes(), Some(2));
@@ -596,10 +592,48 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_whole_is_the_sum_of_the_clients() {
+        let used = |now: &Clients, before: &Clients| now.used_since(before, 1_000);
+        // 900 and 800 before; one closes, another opens, a pid is reused.
+        let before = reading(&[(1, 10, 900), (2, 20, 800), (3, 30, 5_000)]);
+        let now = reading(&[(1, 10, 1_100), (4, 10, 50), (5, 30, 30)]);
+        assert_eq!(used(&now, &before), Some(28.0));
+        assert_eq!(used(&reading(&[]), &before), Some(0.0));
+        // Work of several clients that ends at once stays at all of it.
+        let much = reading(&[(1, 10, 1_800), (2, 20, 1_600), (3, 30, 5_000)]);
+        assert_eq!(used(&much, &before), Some(100.0));
+        // Neither goes back, nor was there without being seen.
+        assert_eq!(used(&reading(&[(1, 10, 899)]), &before), None);
+        let seen_late = reading(&[(2, 20, 800), (3, 30, 5_000)]);
+        assert_eq!(used(&before, &seen_late), None);
+    }
+
+    #[test]
+    fn the_whole_is_unknown_when_a_process_is() {
+        let first = client(1, 10, Counter::Time(100));
+        let then = client(1, 10, Counter::Time(200));
+        let used = |now: &[Client], before: &[Client]| list(now).used_since(&list(before), 1_000);
+        assert_eq!(used(&[then], &[first]), Some(10.0));
+        let nameless = Clients::new(vec![then], true, 1);
+        assert_eq!(nameless.used_since(&list(&[first]), 1_000), None);
+        assert_eq!(list(&[then]).used_since(&nameless, 1_000), None);
+        for lost in [Counter::Absent, Counter::Unexpected] {
+            let lost_client = client(1, 10, lost);
+            assert_eq!(used(&[lost_client], &[first]), None);
+            assert_eq!(used(&[then], &[lost_client]), None);
+        }
+        // A surface matters only if its process has nothing else.
+        let surface = |pid| client(2, pid, Counter::Absent);
+        assert_eq!(used(&[then, surface(10)], &[first]), Some(10.0));
+        assert_eq!(used(&[then, surface(20)], &[first]), None);
+    }
+
+    #[test]
     fn percent_never_passes_the_whole_gpu() {
         assert_eq!(percent(500, 2_000, 1), Some(25.0));
         assert_eq!(percent(9_000, 2_000, 1), Some(100.0));
-        assert_eq!(percent(3_000, 2_000, 2), Some(150.0));
+        assert_eq!(percent(3_000, 2_000, 2), Some(75.0));
+        assert_eq!(percent(9_000, 2_000, 2), Some(100.0));
         assert_eq!(percent(1, 0, 1), None);
     }
 
@@ -632,11 +666,10 @@ pub(crate) mod tests {
             ) -> c_int;
             fn vm_deallocate(task: u32, address: usize, size: usize) -> c_int;
         }
-        let read = || (clients(), usage());
-        read();
+        clients();
         let before = ports();
         for _ in 0..50 {
-            read();
+            clients();
         }
         // Other tests open ports of their own meanwhile, but not one for each
         // of the clients read here.
@@ -645,7 +678,6 @@ pub(crate) mod tests {
 
     #[test]
     fn this_macs_gpu_reads_within_its_limits() {
-        assert!(usage().is_none_or(|percent| (0.0..=100.0).contains(&percent)));
         if let Some(clients) = clients() {
             assert!(clients.gpus > 0);
             assert!(clients.list.is_sorted_by_key(|client| client.pid));

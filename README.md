@@ -88,8 +88,8 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   Memory; data read and written per second and since boot in Disk;
   whole-machine network rates and totals in Network; the summed power of the
   processes macOS discloses it for, and the battery's charge and remaining
-  time on a laptop, in Energy; how busy the GPU is and how many processes use
-  it, in GPU. Beside the figures, a
+  time on a laptop, in Energy; how much of the GPU is in use and by how many
+  processes, in GPU. Beside the figures, a
   history graph scrolls one point per sample: CPU load with system and user
   stacked, memory pressure (the share the system reports as under pressure)
   coloured green, orange or red by the system's pressure level, disk
@@ -176,12 +176,12 @@ the clients open at the time have used, not always from the start of the process
 reading after launch, after the window was hidden or after another view gives
 GPU Time and "—" for % GPU.
 
-GPU Use, in the bottom panel and the graph, is the figure the driver gives for
-the whole machine. It is not the sum of the processes: it covers a brief moment, so with
-work that comes in bursts it jumps between low and high while % GPU stays
-steady. Processes Using It counts those that have the GPU open, also when idle.
-All of it is read only while the GPU view is shown and the window is visible;
-out of sight, only GPU Use is, for the graph.
+GPU Use, in the bottom panel and the graph, adds up what all the processes used
+over the interval, up to 100 %. If that of any of them is not known it shows
+"—", and the graph a gap, rather than a sum that leaves it out. Processes Using
+It counts those that have the GPU open, also when idle. All of it is read only
+while the GPU view is the chosen one: out of sight, only the clients' times are,
+every 10 to 15 seconds, for the graph.
 
 The history graphs keep one 2-second point per point of graph width, newest at
 the right, and start from a zero baseline at launch and after a view switch. They
@@ -233,7 +233,7 @@ A monitor should not show up in its own list.
 | CPU, Network view visible | **0.8 %** of one core (release build, 900 pt, default sort; median 0.5 %, 0.0–4.5 % per second) | — |
 | CPU, Energy view visible | **2.3 %** of one core (release build, 900 pt, default sort; 41 MB of memory) | — |
 | CPU, GPU view visible | **1.9–4.1 %** of one core (release build, 900 pt, default sort; 42 MB of memory) | — |
-| CPU, window hidden | **~0 %** of one core (0.01 % in the All view, 0.04 % in the Energy view, 0.03 % in the GPU view), only the graphs' counters are read | — |
+| CPU, window hidden | **~0 %** of one core (0.01 % in the All view, 0.04 % in the Energy view, 0.04–0.05 % in the GPU view), only the graphs' counters are read | — |
 | CPU, window closed with the menu bar icon on | **~0 %** of one core (0.01–0.02 %), the same as hidden: nothing is read for the icon | — |
 | CPU, window closed and the icon's menu open | **1.2 %** of one core, only while it is open | — |
 
@@ -263,7 +263,8 @@ search fields, and `SetStoreUpdateService`.</sub>
   covered, a slow timer (every 10 seconds, or up to 15 when macOS batches
   wake-ups) reads only the machine counters behind the current view's graphs.
   Nothing is drawn, the table is not touched, and no process is read, except
-  for each one's energy counter while the Energy view is selected.
+  for each one's energy counter while the Energy view is selected, and the GPU
+  time of those that use it while the GPU view is.
 - **Read once, reuse.** A process's name, path, group, icon, arguments and
   environment are read when it first appears; standard descriptors are checked
   only for candidate orphans, re-checked every few samples, and a process
@@ -830,8 +831,8 @@ could be private; the menu says which name it will search for.
 - **GPU figures come from keys that Apple does not document.** They were checked
   only on an M1 Pro with macOS 27. Another chip, an Intel Mac or a later macOS
   may lack them or name them differently; the GPU view then shows "—". A Mac with several GPUs,
-  which could not be tried either, adds up the time of all of them, so there a
-  process can reach 100 % for each one, and GPU Use is that of the busiest.
+  which could not be tried either, adds up the time of all of them, and 100 % is
+  all of them together: with two, one that is fully busy reads 50 %.
 - **Short GPU work can be missed.** What a client does between the last reading
   and closing is not counted. A single piece of work counts when it ends: one that takes
   longer than two seconds shows nothing until then, and at most 100 % after.
