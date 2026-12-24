@@ -16,7 +16,6 @@ use crate::candidates::{self, Reason, Thresholds};
 use crate::group::Kind;
 use crate::lang::Text;
 use crate::monitor::{Monitor, Needs, TrackedGroup, TrackedProcess};
-use crate::project;
 use crate::signature::{Signature, SignatureCache};
 use crate::sys::{self, Identity, SignalError};
 use crate::terminate::{self, Blocked, Refusal, Safety, Sent};
@@ -291,11 +290,7 @@ pub fn read_unknown() -> Vec<Item> {
     let mut monitor = Monitor::new();
     monitor.refresh(unknown::NEEDS);
     let mut cache = SignatureCache::default();
-    let found = unknown::find(&monitor, |bundle, _| {
-        project::can_look_at(bundle)
-            .then(|| cache.get(bundle).cloned())
-            .flatten()
-    });
+    let found = unknown::find(&monitor, |bundle, _| cache.get(bundle).cloned());
     let safety = Safety::current();
     found
         .into_iter()

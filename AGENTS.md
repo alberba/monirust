@@ -23,7 +23,8 @@ next to the copy they use every day.
 ## Limits of the app
 
 - **macOS must never ask for access because of monirust.** Clear a path with
-  `project::can_look_at` before any disk access, `stat` included.
+  `disk::may_read` before any disk access, `stat` included, or with
+  `project::can_look_at` if the access follows no link.
 - **A raw argument can hold a password.** It is shown only where someone asks
   for one process's details: Get Info and `inspect`. Names, lists, JSON, logs
   and web searches carry the cleaned name.

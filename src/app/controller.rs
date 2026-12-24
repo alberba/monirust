@@ -20,6 +20,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use monirust::background::Sampler;
 use monirust::busiest::{Reader, Usage};
 use monirust::containers::{self as engine, Entry, Figures, Machine, Tracker};
+use monirust::disk;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
@@ -817,9 +818,7 @@ impl State {
             return Some(icon.clone());
         }
         let icon = match (group.kind(), group.key.bundle()) {
-            (Kind::App, Some(bundle)) => {
-                NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(bundle))
-            }
+            (Kind::App, Some(bundle)) => app_icon(bundle),
             (Kind::System, _) => NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 ns_string!("apple.logo"),
                 Some(ns_string!("macOS")),
@@ -2822,6 +2821,17 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
     }
 }
 
+/// The icon of the app at `bundle`, or that of any app where the disk may not
+/// be read.
+fn app_icon(bundle: &str) -> Retained<NSImage> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    if disk::may_read_icon(bundle) {
+        return workspace.iconForFile(&NSString::from_str(bundle));
+    }
+    #[expect(deprecated, reason = "its successor needs one more dependency")]
+    workspace.iconForFileType(ns_string!("app"))
+}
+
 /// What a process does, if known, and its file.
 fn process_tooltip(known: Option<&Known>, path: Option<&str>) -> Option<String> {
     let lines: Vec<&str> = known
@@ -2842,6 +2852,21 @@ mod tests {
     use monirust::monitor::Needs;
 
     use super::{Col, Row, Shown, State, process_tooltip, shown_age};
+
+    #[test]
+    fn an_app_that_may_not_be_read_gets_the_icon_of_any_app() {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::ns_string;
+
+        #[expect(deprecated, reason = "as in `app_icon`")]
+        let any = NSWorkspace::sharedWorkspace().iconForFileType(ns_string!("app"));
+        let any = any.TIFFRepresentation().unwrap();
+        let drawn = |app| super::app_icon(app).TIFFRepresentation().unwrap();
+        // Safari, the second time by a path that is refused although it can be
+        // read: see `disk::may_read`.
+        assert!(drawn("/Applications/Safari.app") != any);
+        assert!(drawn("/System/Cryptexes/App/../App/System/Applications/Safari.app") == any);
+    }
 
     /// One at a time: a process started by a parallel test could otherwise
     /// inherit the pipe of this one and keep it open.

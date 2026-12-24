@@ -19,7 +19,7 @@ Usage: monirust-cli unknown [--json]
 Finds:
   - processes that belong neither to an app nor to macOS (standalone groups);
   - apps that are unsigned or signed ad hoc, or whose signature could not be
-    read without following a link where macOS could ask for access;
+    read, as macOS could ask for access or it is on another volume;
   - apps running from a temporary directory, a Downloads directory or a hidden
     directory.
 

@@ -2593,8 +2593,8 @@ impl Monitor {
     }
 
     /// The signature of `path`, read once and shared with the cache that
-    /// decides the visibility options, so other views reuse it. `None` when it
-    /// cannot be read without leaving the bundle for a place we must not touch.
+    /// decides the visibility options, so other views reuse it. `None` when
+    /// the disk may not be read there.
     pub fn signature(&self, path: &str) -> Option<Signature> {
         self.signatures.borrow_mut().get(path).cloned()
     }

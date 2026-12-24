@@ -8,8 +8,8 @@ use std::path::Path;
 
 use block2::RcBlock;
 use libc::pid_t;
+use monirust::disk;
 use monirust::group::Kind;
-use monirust::project;
 use monirust::reopen::{self, LIMIT_SECONDS, Main, Step};
 use monirust::sys::{self, Identity};
 use monirust::terminate::ask_app_to_quit;
@@ -107,7 +107,7 @@ fn is_open_again(bundle: &str, old: Identity) -> bool {
 /// prompt or a wait: in a guarded folder or on another volume it is taken to
 /// be, and opening it says otherwise.
 fn may_exist(bundle: &str) -> bool {
-    !project::can_look_at(bundle) || Path::new(bundle).is_dir()
+    !disk::may_read(bundle) || Path::new(bundle).is_dir()
 }
 
 /// Asks for confirmation for the current row in a sheet, then starts.
@@ -292,5 +292,23 @@ mod stand_in {
                 identity.iter().map(|now| now.unique_id).collect()
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_folder::TestFolder;
+
+    #[test]
+    fn an_app_replaced_by_a_link_is_not_followed_where_it_may_not() {
+        let folder = TestFolder::new();
+        std::fs::create_dir_all(folder.join("There.app")).unwrap();
+        // Not a folder, and not on the startup disk: saying that no app is
+        // there would take following the link.
+        std::os::unix::fs::symlink("/dev/null", folder.join("Away.app")).unwrap();
+        let seen = ["There.app", "Away.app", "Gone.app"]
+            .map(|app| may_exist(folder.join(app).to_str().unwrap()));
+        assert_eq!(seen, [true, true, false]);
     }
 }

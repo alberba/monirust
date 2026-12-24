@@ -7,6 +7,7 @@
 
 use libc::pid_t;
 
+use crate::disk;
 use crate::group::Kind;
 use crate::lang::Text;
 use crate::monitor::{Monitor, Needs, TrackedGroup};
@@ -98,17 +99,10 @@ pub fn app_reasons(bundle: &str, signature: &Signature) -> Vec<Reason> {
 /// suspicious for being unread.
 pub fn unread_reasons(path: &str) -> Vec<Reason> {
     let mut reasons = location_reasons(path);
-    if !is_macos_own(path) {
+    if !disk::is_part_of_macos(path) {
         reasons.push(Reason::SignatureNotChecked);
     }
     reasons
-}
-
-/// Only the exact spelling the kernel gives: in a launch item anyone can write
-/// the path, and the disk takes many others for the same place.
-fn is_macos_own(path: &str) -> bool {
-    path.starts_with("/System/Volumes/Preboot/Cryptexes/")
-        && !path.split('/').any(|name| name == "..")
 }
 
 fn signature_reasons(signature: &Signature) -> Vec<Reason> {

@@ -619,9 +619,26 @@ pub fn path_on_disk(folder: &str) -> Option<String> {
     Some(path.to_string_lossy().into_owned())
 }
 
-/// Where every volume is mounted, from what the kernel already knows: no
-/// volume is asked, so a network one that does not answer cannot block.
+/// A volume as the kernel describes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mount {
+    /// The folder where it is.
+    pub on: String,
+    /// The kind of file system, such as `apfs`.
+    pub kind: String,
+    pub read_only: bool,
+    /// Kept out of the Finder.
+    pub hidden: bool,
+}
+
+/// Where every volume is mounted.
 pub fn mount_points() -> Vec<String> {
+    mounts().into_iter().map(|mount| mount.on).collect()
+}
+
+/// Every volume, from what the kernel already knows: none is asked, so a
+/// network one that does not answer cannot block.
+pub fn mounts() -> Vec<Mount> {
     // SAFETY: a null buffer asks only for the number of mounts.
     let count = unsafe { libc::getfsstat(ptr::null_mut(), 0, libc::MNT_NOWAIT) };
     // Headroom for volumes mounted between the two calls.
@@ -635,9 +652,18 @@ pub fn mount_points() -> Vec<String> {
     mounts
         .iter()
         .map(|mount| {
-            // SAFETY: the name is a NUL-terminated C string in the entry.
-            let name = unsafe { CStr::from_ptr(mount.f_mntonname.as_ptr()) };
-            name.to_string_lossy().into_owned()
+            let text = |field: &[libc::c_char]| {
+                // SAFETY: each name is a NUL-terminated C string in the entry.
+                let name = unsafe { CStr::from_ptr(field.as_ptr()) };
+                name.to_string_lossy().into_owned()
+            };
+            let has = |flag: c_int| mount.f_flags & flag as u32 != 0;
+            Mount {
+                on: text(&mount.f_mntonname),
+                kind: text(&mount.f_fstypename),
+                read_only: has(libc::MNT_RDONLY),
+                hidden: has(libc::MNT_DONTBROWSE),
+            }
         })
         .collect()
 }
@@ -1742,6 +1768,17 @@ fn sysctl_value<T>(name: &CStr) -> Option<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tells_what_the_kernel_says_of_a_volume() {
+        let mounts = mounts();
+        let find = |on: &str| mounts.iter().find(|mount| mount.on == on).unwrap();
+        let system = find("/");
+        assert!(system.read_only && !system.hidden && system.kind == "apfs");
+        let data = find(DATA_VOLUME);
+        assert!(!data.read_only && data.hidden);
+        assert_eq!(mount_points().len(), mounts.len());
+    }
 
     #[test]
     fn reads_its_own_process() {

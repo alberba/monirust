@@ -3,8 +3,10 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
+use crate::disk;
 use crate::lang::Text;
 use crate::signature::Signature;
 use crate::texts;
@@ -167,30 +169,13 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
         if dir.is_empty() {
             continue;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
+        let mut paths = if scope != Scope::UserAgent {
+            machine_plists_in(&dir)
+        } else if may_read_user_agents(home) {
+            plists_in(Path::new(&dir), false)
+        } else {
+            Vec::new()
         };
-        let mut paths: Vec<_> = entries
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| {
-                // In the user's folder a symlink is skipped: a link there
-                // pointing elsewhere (for example at a `/Library` plist) must
-                // not become a user agent anyone may change. Root-owned
-                // folders follow links, since macOS ships Apple agents as
-                // links into its cryptexes; the item keeps the link's path.
-                let is_file = if scope == Scope::UserAgent {
-                    std::fs::symlink_metadata(path)
-                        .is_ok_and(|metadata| metadata.file_type().is_file())
-                } else {
-                    path.is_file()
-                };
-                is_file
-                    && path
-                        .extension()
-                        .is_some_and(|extension| extension == "plist")
-            })
-            .collect();
         paths.sort();
         for path in paths {
             let Some(path_text) = path.to_str() else {
@@ -211,6 +196,75 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
             .then_with(|| a.plist.cmp(&b.plist))
     });
     items
+}
+
+/// The property lists in `folder`, which may be read. In the user's folder
+/// links are not followed: one pointing elsewhere, for example at a `/Library`
+/// plist, must not become a user agent anyone may change. Root-owned folders
+/// follow them, since macOS ships Apple agents as links into its cryptexes; the
+/// item keeps the link's path.
+fn plists_in(folder: &Path, follow_links: bool) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            let path = entry.path();
+            let is_plist = path
+                .extension()
+                .is_some_and(|extension| extension == "plist");
+            is_plist
+                && entry.file_type().is_ok_and(|kind| {
+                    kind.is_file()
+                        || (follow_links
+                            && kind.is_symlink()
+                            && path.to_str().is_some_and(disk::may_read)
+                            && path.is_file())
+                })
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// The same in a root-owned folder, if it may be read.
+fn machine_plists_in(folder: &str) -> Vec<PathBuf> {
+    if !disk::may_read(folder) {
+        return Vec::new();
+    }
+    plists_in(Path::new(folder), true)
+}
+
+/// Whether the launch agents of the user whose home is `home` may be read. They
+/// are in a folder macOS does not guard, although `Library` holds others it
+/// does, so what counts is where the home and a link in its place lead. In a
+/// home on another volume there is nothing that may be read.
+pub(crate) fn may_read_user_agents(home: &str) -> bool {
+    if !disk::may_read(home) {
+        return false;
+    }
+    let Ok(home) = Path::new(home).canonicalize() else {
+        // Nothing to read.
+        return true;
+    };
+    let library = home.join("Library");
+    for (folder, name, rest) in [
+        (&home, "Library", "LaunchAgents"),
+        (&library, "LaunchAgents", ""),
+    ] {
+        match std::fs::read_link(folder.join(name)) {
+            Ok(target) => {
+                return disk::resolve(folder, &target)
+                    .is_some_and(|target| target.join(rest).to_str().is_some_and(disk::may_read));
+            }
+            // Not a link, or not there.
+            Err(error) if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+            }
+            // It could be one.
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 /// Reads every launch item in all known directories.
@@ -263,16 +317,19 @@ pub fn is_apple_cryptex(path: &str) -> bool {
         .any(|prefix| path.starts_with(prefix))
 }
 
-/// Whether `reported` and `expected` name the same property list after
-/// canonicalising both paths.
+/// Whether `reported`, by launchd, is the property list `expected`, one that was
+/// read, also under another name. One that may not be looked at is not.
 pub fn same_plist_path(reported: &str, expected: &str) -> bool {
-    match (
-        Path::new(reported).canonicalize(),
-        Path::new(expected).canonicalize(),
-    ) {
-        (Ok(reported), Ok(expected)) => reported == expected,
-        _ => false,
-    }
+    let Ok(real) = Path::new(expected).canonicalize() else {
+        return false;
+    };
+    let reported = Path::new(reported);
+    reported == Path::new(expected)
+        || reported == real
+        || (reported.to_str().is_some_and(disk::may_read)
+            && reported
+                .canonicalize()
+                .is_ok_and(|reported| reported == real))
 }
 
 /// Why a launch item's program is flagged.
@@ -343,6 +400,14 @@ pub fn classify_program(
 /// path alone gives.
 pub fn classify_path(program: &str) -> Vec<Reason> {
     unknown::location_reasons(program)
+        .into_iter()
+        .map(Reason::Unknown)
+        .collect()
+}
+
+/// The same for one that could not be looked at, although it should.
+pub fn classify_unread(program: &str) -> Vec<Reason> {
+    unknown::unread_reasons(program)
         .into_iter()
         .map(Reason::Unknown)
         .collect()
@@ -835,6 +900,86 @@ mod tests {
 
     fn agents_display(home: &std::path::Path) -> String {
         format!("{}/Library/LaunchAgents/test.plist", home.display())
+    }
+
+    #[test]
+    fn links_are_followed_only_where_the_disk_may_be_read() {
+        use crate::test_support::{REFUSED_AGENTS, Scratch};
+        use std::os::unix::fs::symlink;
+
+        let refused = std::fs::read_dir(REFUSED_AGENTS)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .find(|name| name.ends_with(".plist"))
+            .expect("Safari has launch agents");
+        let root = Scratch::new();
+        let folder = root.path("agents");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(root.path("real.plist"), XML).unwrap();
+        symlink("../real.plist", root.path("agents/near.plist")).unwrap();
+        let away = format!("{REFUSED_AGENTS}/{refused}");
+        symlink(&away, root.path("agents/away.plist")).unwrap();
+        // As macOS writes those of Safari.
+        let safari = format!("/System/Cryptexes/App/System/Library/LaunchAgents/{refused}");
+        symlink(safari, root.path("agents/safari.plist")).unwrap();
+        assert!(Path::new(&root.path("agents/away.plist")).is_file());
+        assert!(machine_plists_in(REFUSED_AGENTS).is_empty());
+        let mut found = machine_plists_in(&folder);
+        found.sort();
+        let paths = ["near", "safari"].map(|name| root.path(&format!("agents/{name}.plist")));
+        assert_eq!(found, paths.map(PathBuf::from));
+
+        // launchd can report any path.
+        assert!(!same_plist_path(&away, &root.path("agents/away.plist")));
+    }
+
+    #[test]
+    fn a_link_in_place_of_the_users_agents_is_followed_only_where_it_may() {
+        use crate::test_support::{REFUSED_AGENTS, Scratch};
+        use std::os::unix::fs::symlink;
+
+        let root = Scratch::new();
+        std::fs::create_dir_all(root.path("dotfiles/LaunchAgents")).unwrap();
+        std::fs::write(root.path("dotfiles/LaunchAgents/a.plist"), XML).unwrap();
+        let above = REFUSED_AGENTS.strip_suffix("/LaunchAgents").unwrap();
+        for (home, link, target, count) in [
+            (
+                "one",
+                "Library/LaunchAgents",
+                "../../dotfiles/LaunchAgents",
+                1,
+            ),
+            ("two", "Library", "../dotfiles", 1),
+            ("three", "Library/LaunchAgents", REFUSED_AGENTS, 0),
+            ("four", "Library", above, 0),
+        ] {
+            let link = root.path(&format!("{home}/{link}"));
+            std::fs::create_dir_all(Path::new(&link).parent().unwrap()).unwrap();
+            symlink(target, &link).unwrap();
+            let folder = root.path(&format!("{home}/Library/LaunchAgents"));
+            assert!(std::fs::read_dir(folder).unwrap().count() > 0, "{home}");
+            let found = discover_in(&root.path(home), &[Scope::UserAgent]);
+            assert_eq!(found.len(), count, "{home}");
+        }
+
+        // The home itself: above it, the parent of `Library` again.
+        let above = Path::new(REFUSED_AGENTS).ancestors().nth(2).unwrap();
+        symlink(above, root.path("six")).unwrap();
+        let folder = root.path("six/Library/LaunchAgents");
+        assert!(std::fs::read_dir(folder).unwrap().count() > 0);
+        assert!(discover_in(&root.path("six"), &[Scope::UserAgent]).is_empty());
+
+        // Without a way in, nobody can tell whether it is a link.
+        use std::os::unix::fs::PermissionsExt;
+        let library = root.path("five/Library");
+        std::fs::create_dir_all(&library).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&library, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o600);
+        let cleared = may_read_user_agents(&root.path("five"));
+        set_mode(0o755);
+        assert!(!cleared);
     }
 
     #[test]

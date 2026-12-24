@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use crate::lang::Text;
-use crate::{plist, project};
+use crate::{disk, plist};
 
 /// What a macOS process works on. Each area is a row in the macOS group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -127,7 +127,7 @@ impl Finder {
         self.point_with(path, |contents| {
             // Another program's can lead anywhere, also through a link.
             let info = contents.join("Info.plist");
-            (is_protected(path) || project::can_read(info.to_str()?))
+            (is_protected(path) || disk::may_read(info.to_str()?))
                 .then(|| declared_point(contents))
                 .flatten()
         })

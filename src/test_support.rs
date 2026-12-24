@@ -759,3 +759,32 @@ pub fn wait_for_test_started(fd: RawFd, helper: &str) -> bool {
     }
     false
 }
+
+/// An app that is there and that `disk::may_read` refuses, although reading it
+/// asks the user for nothing: Safari, on a volume that is not the startup disk,
+/// written with a `..` so that it does not pass for a part of macOS.
+pub const REFUSED_APP: &str = "/System/Cryptexes/App/../App/System/Applications/Safari.app";
+
+/// The launch agents beside [`REFUSED_APP`].
+pub const REFUSED_AGENTS: &str = "/System/Cryptexes/App/../App/System/Library/LaunchAgents";
+
+/// A folder for the files of a test, by its real path: `can_read` follows the
+/// links on the way.
+pub struct Scratch {
+    folder: std::path::PathBuf,
+    _files: crate::test_folder::TestFolder,
+}
+
+impl Scratch {
+    pub fn new() -> Self {
+        let files = crate::test_folder::TestFolder::new();
+        Scratch {
+            folder: files.canonicalize().unwrap(),
+            _files: files,
+        }
+    }
+
+    pub fn path(&self, name: &str) -> String {
+        self.folder.join(name).to_str().unwrap().to_owned()
+    }
+}

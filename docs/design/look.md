@@ -28,7 +28,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 ## Iconography
 
-- **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
+- **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. An app in a folder macOS guards or on another volume gets the icon of any app, as its bundle is not read: `NSRunningApplication` reads it too. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Project rows:** the SF Symbol `folder`, at the size of a group icon.
 - **Widgets and Extensions:** the SF Symbol `puzzlepiece.extension`.
 - **Area rows:** the SF Symbol `square.grid.2x2`, the same for all.

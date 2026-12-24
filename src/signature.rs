@@ -11,7 +11,8 @@ use std::iter;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::{plist, project, texts};
+use crate::disk::{self, BUNDLE_FOLDERS, BUNDLE_ROOTS, DECLARATIONS};
+use crate::{plist, texts};
 
 /// Who signed the code at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,44 +98,22 @@ impl SignatureCache {
     }
 }
 
-/// Reads the code signature of `path`, an app bundle or an executable that may
-/// be read itself. `None` when that would follow its bundle's own links to a
-/// place that [`project::can_read`] does not clear.
+/// Reads the code signature of `path`, an app bundle or an executable. `None`
+/// when that would read, also through a link of its bundle, a place that
+/// [`disk::may_read`] does not clear: nothing is known of it then, not even
+/// that it is unsigned.
 pub fn classify(path: &str) -> Option<Signature> {
-    classify_with(path, &project::can_read)
+    classify_with(path, &disk::may_read)
 }
 
 fn classify_with(path: &str, may_read: &dyn Fn(&str) -> bool) -> Option<Signature> {
-    if path.starts_with('/') && !path.contains('\0') && !is_sealed(path) {
+    // An empty path is no place to guard.
+    if !path.is_empty() {
+        may_read(path).then_some(())?;
         Parts { may_read }.judge(Path::new(path))?;
     }
     Some(read(path))
 }
-
-/// Whether `path` is in a framework of macOS, which nobody can change. Some lead
-/// to another of its own volumes, which never asks for access. Not the rest of
-/// `/System/Library`: a few of its folders are on the data volume.
-fn is_sealed(path: &str) -> bool {
-    let folders = [
-        "/System/Library/Frameworks/",
-        "/System/Library/PrivateFrameworks/",
-    ];
-    folders.iter().any(|folder| path.starts_with(folder))
-        && !path.split('/').any(|name| name == "..")
-}
-
-/// Folders, inside a bundle, that can hold its declaration, its loose
-/// signature or its executable. The first is the bundle itself.
-const FOLDERS: [&str; 5] = [
-    "",
-    "Contents",
-    "Resources",
-    "Support Files",
-    "Support Files/Executables",
-];
-
-/// What declares a bundle, the most specific first.
-const DECLARATIONS: [&str; 2] = ["Info-macos.plist", "Info.plist"];
 
 const EXECUTABLE_KEYS: [&str; 3] = [
     "CFBundleExecutable-macos",
@@ -158,14 +137,12 @@ impl Parts<'_> {
     fn judge(&self, path: &Path) -> Option<()> {
         let bundle = bundle_of(path)?;
         let own_name = bundle.file_stem().and_then(|name| name.to_str());
-        // An iPhone app is wrapped in another folder, and a framework keeps
-        // its versions apart.
-        for inner in ["", "WrappedBundle", "Versions/Current"] {
+        for inner in BUNDLE_ROOTS {
             let Some(root) = self.reach(bundle, inner)? else {
                 continue;
             };
             let mut folders = Vec::new();
-            for folder in FOLDERS {
+            for folder in BUNDLE_FOLDERS {
                 folders.extend(self.reach(&root, folder)?);
             }
             let mut names: Vec<String> = own_name.map(str::to_owned).into_iter().collect();
@@ -778,12 +755,25 @@ mod tests {
 
     #[test]
     fn frameworks_on_another_volume_of_macos_are_read() {
-        let refuse = |_: &str| false;
         let webkit = "/System/Library/Frameworks/WebKit.framework";
-        assert!(classify_with(webkit, &refuse).is_some());
-        for other in ["Frameworks/../../Volumes/Data/App.app", "Caches/App.app"] {
-            assert!(!is_sealed(&format!("/System/Library/{other}")), "{other}");
+        assert!(classify(webkit).is_some());
+    }
+
+    #[test]
+    fn says_nothing_of_what_may_not_be_read() {
+        use crate::test_support::{REFUSED_APP, Scratch};
+        assert_eq!(read(REFUSED_APP), Signature::Apple, "it is there");
+        let root = Scratch::new();
+        std::os::unix::fs::symlink(REFUSED_APP, root.path("Link.app")).unwrap();
+        let mut cache = SignatureCache::default();
+        for path in [REFUSED_APP, &root.path("Link.app")] {
+            assert_eq!(classify(path), None);
+            assert_eq!(cache.get(path), None);
+            assert_eq!(cache.get(path), None);
         }
+        assert_eq!(cache.len(), 2, "looked into only once");
+        let app = "/System/Cryptexes/App/System/Applications/Safari.app";
+        assert_eq!(classify(app), Some(Signature::Apple));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::disk;
 use crate::launch_items::{self as rules, LaunchItem, Reason, Refusal, Resolution, Scope};
 use crate::signature::{Signature, SignatureCache};
 use crate::sys;
@@ -128,6 +129,10 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
     } else {
         format!("{trimmed}/Library/LaunchAgents")
     };
+    if !rules::may_read_user_agents(home) {
+        // As when it cannot be read: none of its items is listed or changed.
+        return Ok(PathBuf::from(dir));
+    }
     let canonical = rules::canonical_path(Path::new(&dir)).ok_or_else(|| HomeError {
         exit_code: 1,
         reason: "home_unavailable",
@@ -182,7 +187,8 @@ pub struct ListedItem {
 }
 
 /// The launch items of `scopes` in the folders of `home`. The disk is read for
-/// a program only where `may_look` says so; elsewhere it is judged by its path.
+/// a program only where it may be and `may_look` agrees; elsewhere it is judged
+/// by its path.
 pub fn list(
     home: &str,
     uid: u32,
@@ -204,14 +210,17 @@ fn list_in(
         .into_iter()
         .map(|item| {
             let program = item.program.as_deref();
-            let checked = program.is_none_or(&may_look);
+            let checked =
+                program.is_none_or(|program| may_look(program) && disk::may_read(program));
             let exists = checked && program.is_some_and(rules::program_exists);
             // Reading anything else, such as a pipe, could wait for ever.
             let signature = program
                 .filter(|program| checked && Path::new(program).is_file())
                 .and_then(|program| cache.get(program).cloned());
             let reasons = match program {
-                Some(program) if !checked => rules::classify_path(program),
+                // Those of macOS are not suspicious for being unread.
+                Some(program) if !checked && item.scope.is_apple() => rules::classify_path(program),
+                Some(program) if !checked => rules::classify_unread(program),
                 _ => rules::classify_program(program, exists, signature.as_ref()),
             };
             let (read, services, disabled_map) = if item.scope.is_gui() {
@@ -602,7 +611,9 @@ fn loaded_mismatch_result(item: &LaunchItem, reported: Option<&str>, home: &str)
             .and_then(rules::refusal)
             .or_else(|| rules::is_apple_cryptex(path).then_some(Refusal::Apple))
             .or_else(|| {
-                rules::canonical_path(Path::new(path)).and_then(|canonical| {
+                let canonical =
+                    disk::may_read(path).then(|| rules::canonical_path(Path::new(path)));
+                canonical.flatten().and_then(|canonical| {
                     match rules::protected_root_containing(&canonical) {
                         Some(root) if root.starts_with("/System/Library") => Some(Refusal::Apple),
                         Some(_) => Some(Refusal::MachineWide),
@@ -1168,5 +1179,47 @@ mod tests {
         let ids: Vec<_> = listed[0].reasons.iter().map(|reason| reason.id()).collect();
         assert!(ids.contains(&"signature_not_checked"), "{ids:?}");
         assert!(ids.contains(&"hidden_directory"), "{ids:?}");
+    }
+
+    #[test]
+    fn a_program_that_may_not_be_read_is_not_checked() {
+        let program = format!("{}/Contents/MacOS/Safari", crate::test_support::REFUSED_APP);
+        let home = TempHome::new();
+        let link = home.root.join("tool");
+        std::os::unix::fs::symlink(program, &link).unwrap();
+        assert!(link.is_file());
+        let path = write_agent(&home, "away.plist", "away");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("/bin/sleep", link.to_str().unwrap())).unwrap();
+        write_agent(&home, "near.plist", "near");
+        let listed = list_in(&empty_state(), home.text(), &[Scope::UserAgent], |_| true);
+        let seen = listed.iter().map(|listed| {
+            let ids: Vec<_> = listed.reasons.iter().map(|reason| reason.id()).collect();
+            (listed.checked, listed.signature.is_some(), ids)
+        });
+        let expected = [
+            (
+                false,
+                false,
+                vec!["temporary_directory", "signature_not_checked"],
+            ),
+            (true, true, vec![]),
+        ];
+        assert_eq!(seen.collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn a_reported_path_that_may_not_be_read_is_not_followed() {
+        let home = TempHome::new();
+        write_agent(&home, "mine.plist", "mine");
+        let items = rules::discover_in(home.text(), &[Scope::UserAgent]);
+        // Out of another volume, to a place that would be recognised.
+        let link = home.root.join("away");
+        std::os::unix::fs::symlink("/System/Cryptexes/App", &link).unwrap();
+        let reported = link.join("../../../../../Library/LaunchAgents/x.plist");
+        let canonical = rules::canonical_path(&reported).unwrap();
+        assert!(canonical.starts_with("/Library"), "{canonical:?}");
+        let result = loaded_mismatch_result(&items[0], reported.to_str(), home.text());
+        assert_eq!(result.reason, Some("plist_mismatch"));
     }
 }

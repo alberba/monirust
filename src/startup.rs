@@ -12,10 +12,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::app_names;
+use crate::disk;
 use crate::lang::Text;
 use crate::launch_control::{self, Action, HomeError, Listed, ListedItem};
 use crate::launch_items::{self, Locked, Reason, Refusal, Scope};
-use crate::project;
 use crate::signature::{Signature, SignatureCache};
 use crate::sys;
 use crate::texts;
@@ -252,7 +252,7 @@ pub fn unchanged(action: Action, asked: &[Part], now: &[Thing]) -> Vec<Part> {
 pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
     let home = launch_control::current_home()?;
     let scopes = [Scope::UserAgent, Scope::LocalAgent, Scope::LocalDaemon];
-    let listed = launch_control::list(&home, sys::current_uid(), &scopes, project::can_read);
+    let listed = launch_control::list(&home, sys::current_uid(), &scopes, |_| true);
     // Whether a label is only the user's takes knowing them all.
     let items = launch_items::discover(&home);
     let mut signatures = SignatureCache::default();
@@ -262,8 +262,7 @@ pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
             locked: launch_items::locked(&items, &listed.item),
             program: program_of(&listed),
             opens: opened_app(&listed).and_then(|bundle| {
-                let may_read = project::can_read(&bundle) && Path::new(&bundle).is_dir();
-                let signature = may_read.then(|| signatures.get(&bundle).cloned())??;
+                let signature = app_signature(&bundle, &mut signatures)?;
                 Some((bundle, signature))
             }),
             listed,
@@ -288,7 +287,7 @@ pub fn list_macos() -> Result<Vec<Thing>, HomeError> {
 /// The same with who signed each program. There are hundreds, and reading them
 /// can take many seconds the first time; it stops early once `cancelled`.
 pub fn read_macos(cancelled: &AtomicBool) -> Result<Vec<Thing>, HomeError> {
-    macos(|path| !cancelled.load(Ordering::Relaxed) && project::can_read(path))
+    macos(|_| !cancelled.load(Ordering::Relaxed))
 }
 
 fn macos(may_look: impl Fn(&str) -> bool) -> Result<Vec<Thing>, HomeError> {
@@ -354,26 +353,41 @@ fn opened_app(listed: &ListedItem) -> Option<String> {
     named
 }
 
+/// Who signed the app at `bundle`, if it is there for all we may see.
+fn app_signature(bundle: &str, signatures: &mut SignatureCache) -> Option<Signature> {
+    is_folder(Path::new(bundle))
+        .then(|| signatures.get(bundle).cloned())
+        .flatten()
+}
+
+/// Whether there is a folder at `path`, as far as the disk may be read.
+fn is_folder(path: &Path) -> bool {
+    path.to_str().is_some_and(disk::may_read) && path.is_dir()
+}
+
+/// What is in `folder`: nothing if it is not one, or may not be read.
+fn inside(folder: &Path) -> Vec<PathBuf> {
+    let entries = is_folder(folder).then(|| std::fs::read_dir(folder).ok());
+    let entries = entries.flatten().into_iter().flatten();
+    entries.flatten().map(|entry| entry.path()).collect()
+}
+
 /// The apps in `folder` and in the folders right inside it, by developer.
 fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
     let is_app = |path: &Path| path.extension().is_some_and(|extension| extension == "app");
-    let inside = |folder: &Path| -> Vec<PathBuf> {
-        let entries = std::fs::read_dir(folder).into_iter().flatten();
-        entries.flatten().map(|entry| entry.path()).collect()
-    };
-    let may_look = |path: &Path| path.to_str().is_some_and(project::can_read);
     let mut paths = Vec::new();
     for path in inside(folder) {
         if is_app(&path) {
             paths.push(path);
-        } else if may_look(&path) && path.is_dir() {
+        } else {
             paths.extend(inside(&path).into_iter().filter(|path| is_app(path)));
         }
     }
     let mut apps = Apps::new();
-    for path in paths.iter().filter(|path| may_look(path) && path.is_dir()) {
+    for path in &paths {
         let Some(path) = path.to_str() else { continue };
-        if let Some((team, _)) = signatures.get(path).and_then(developer) {
+        let signature = app_signature(path, signatures);
+        if let Some((team, _)) = signature.as_ref().and_then(developer) {
             let names = apps.entry(team).or_default();
             names.push(app_names::shown(path).into_owned());
         }
@@ -980,6 +994,32 @@ mod tests {
         let mut names = found.remove("T1").unwrap();
         names.sort();
         assert_eq!(names, ["One", "Two"]);
+    }
+
+    #[test]
+    fn an_app_that_may_not_be_read_is_not_looked_for() {
+        use crate::test_support::REFUSED_APP;
+        use std::os::unix::fs::symlink;
+
+        let folder = crate::test_folder::TestFolder::new();
+        symlink(REFUSED_APP, folder.join("Away.app")).unwrap();
+        symlink(
+            Path::new(REFUSED_APP).parent().unwrap(),
+            folder.join("Suite"),
+        )
+        .unwrap();
+        let mut signatures = SignatureCache::default();
+        // As if it had been read, to see that nobody gets to ask for it.
+        for app in ["Away.app", "Suite/Safari.app"] {
+            let app = folder.join(app);
+            assert!(app.is_dir() && !is_folder(&app));
+            let app = app.to_str().unwrap();
+            signatures.insert(app, signed("T1", "Acme").unwrap());
+            assert_eq!(app_signature(app, &mut signatures), None);
+        }
+        assert!(inside(&folder.join("Suite")).is_empty());
+        assert!(installed_apps(&folder, &mut signatures).is_empty());
+        assert_eq!(inside(&folder).len(), 2);
     }
 
     #[test]
