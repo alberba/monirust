@@ -44,6 +44,71 @@ pub fn spawn(command: &mut Command) -> Child {
     command.spawn().expect("spawn child")
 }
 
+/// A process held between its `fork` and its `exec`: it still runs the program
+/// of the test. Dropping it lets it go on.
+pub struct Held {
+    pub pid: pid_t,
+    gate: std::io::PipeWriter,
+    child: std::thread::JoinHandle<Child>,
+}
+
+impl Held {
+    /// Lets it run its program and returns once macOS gives that program's
+    /// path and arguments, which can be a moment after its `exec` closes the
+    /// pipe that `Command` waits for.
+    pub fn release(self) -> Child {
+        let arguments = |pid| sys::process_strings(pid).map(|strings| strings.args);
+        let own = std::process::id() as pid_t;
+        let (own_path, own_arguments) = (sys::path(own), arguments(own));
+        drop(self.gate);
+        let child = self.child.join().expect("start the held program");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while Instant::now() < deadline
+            && (sys::path(self.pid) == own_path
+                || arguments(self.pid).is_none_or(|now| Some(now) == own_arguments))
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        child
+    }
+}
+
+/// Starts `command` and holds it before its `exec`. No other test can start a
+/// process meanwhile.
+pub fn spawn_held(mut command: Command) -> Held {
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let ((mut wait, gate), (mut told, mut tell)) = {
+        let _guard = spawn_lock();
+        (
+            std::io::pipe().expect("pipe"),
+            std::io::pipe().expect("pipe"),
+        )
+    };
+    let gate_fd = gate.as_raw_fd();
+    // SAFETY: the closure only calls `close`, `write`, `read` and `getpid`,
+    // all allowed after a `fork`. `gate_fd` is open: `Held` keeps it until
+    // the process has its own copy.
+    unsafe {
+        command.pre_exec(move || {
+            // Its own copy would keep the pipe open.
+            libc::close(gate_fd);
+            tell.write_all(&libc::getpid().to_ne_bytes())?;
+            // Nothing is written: it ends when the gate closes.
+            wait.read(&mut [0]).map(|_| ())
+        });
+    }
+    let child = std::thread::spawn(move || spawn(&mut command));
+    let mut pid = [0; size_of::<pid_t>()];
+    told.read_exact(&mut pid).expect("the process started");
+    Held {
+        pid: pid_t::from_ne_bytes(pid),
+        gate,
+        child,
+    }
+}
+
 unsafe extern "C" {
     /// Private libSystem call: make the next spawn its own responsible
     /// process instead of inheriting our app's responsibility.
