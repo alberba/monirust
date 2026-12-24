@@ -209,7 +209,7 @@ fn list_in(
             // Reading anything else, such as a pipe, could wait for ever.
             let signature = program
                 .filter(|program| checked && Path::new(program).is_file())
-                .map(|program| cache.get(program).clone());
+                .and_then(|program| cache.get(program).cloned());
             let reasons = match program {
                 Some(program) if !checked || (exists && signature.is_none()) => {
                     rules::classify_path(program)

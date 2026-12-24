@@ -2516,9 +2516,10 @@ impl Monitor {
     }
 
     /// The signature of `path`, read once and shared with the cache that
-    /// decides the visibility options, so other views reuse it.
-    pub fn signature(&self, path: &str) -> Signature {
-        self.signatures.borrow_mut().get(path).clone()
+    /// decides the visibility options, so other views reuse it. `None` when it
+    /// cannot be read without leaving the bundle for a place we must not touch.
+    pub fn signature(&self, path: &str) -> Option<Signature> {
+        self.signatures.borrow_mut().get(path).cloned()
     }
 
     /// Fills `out` with the groups that have visible members passing `filter`
@@ -2672,17 +2673,21 @@ impl Monitor {
     fn is_apple_group(&self, group: &TrackedGroup, hidden: Hidden) -> bool {
         hidden.apple
             && group.kind() == Kind::App
-            && group
-                .key
-                .bundle()
-                .is_some_and(|bundle| self.signatures.borrow_mut().get(bundle).is_apple())
+            && group.key.bundle().is_some_and(|bundle| {
+                self.signatures
+                    .borrow_mut()
+                    .get(bundle)
+                    .is_some_and(Signature::is_apple)
+            })
     }
 
     fn process_is_apple(&self, process: &TrackedProcess) -> bool {
-        process
-            .path
-            .as_deref()
-            .is_some_and(|path| self.signatures.borrow_mut().get(path).is_apple())
+        process.path.as_deref().is_some_and(|path| {
+            self.signatures
+                .borrow_mut()
+                .get(path)
+                .is_some_and(Signature::is_apple)
+        })
     }
 
     fn member_hidden(
@@ -6562,7 +6567,7 @@ mod tests {
         monitor.refresh(ALL_NEEDS);
         assert_eq!(monitor.signatures.borrow().len(), 1);
         assert!(
-            monitor.signature(&own_path).is_apple(),
+            monitor.signature(&own_path) == Some(Signature::Apple),
             "kept the answer for a path still in use"
         );
     }

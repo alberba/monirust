@@ -695,10 +695,10 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                     || MISSING.to_owned(),
                     |arguments| format_arguments(&arguments),
                 );
-            let signature = path.as_deref().map_or_else(
-                || MISSING.to_owned(),
-                |path| state.monitor.signature(path).describe(),
-            );
+            let signature = path
+                .as_deref()
+                .and_then(|path| state.monitor.signature(path))
+                .map_or_else(|| MISSING.to_owned(), |signature| signature.describe());
             let finder_path = path
                 .as_ref()
                 .filter(|path| std::path::Path::new(path).exists())
@@ -908,10 +908,10 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let kind = group.kind();
             let bundle = group.key.bundle().map(str::to_owned);
             let (bundle_id, version) = bundle.as_deref().map_or((None, None), bundle_info);
-            let signature = bundle.as_deref().map_or_else(
-                || MISSING.to_owned(),
-                |bundle| state.monitor.signature(bundle).describe(),
-            );
+            let signature = bundle
+                .as_deref()
+                .and_then(|bundle| state.monitor.signature(bundle))
+                .map_or_else(|| MISSING.to_owned(), |signature| signature.describe());
             let finder_path = bundle
                 .as_ref()
                 .filter(|path| std::path::Path::new(path).exists())

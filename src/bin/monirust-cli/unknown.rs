@@ -64,7 +64,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut monitor = Monitor::new();
     monitor.refresh(rules::NEEDS);
     let mut cache = SignatureCache::default();
-    let findings = rules::find(&monitor, |bundle, _| Some(cache.get(bundle).clone()));
+    let findings = rules::find(&monitor, |bundle, _| cache.get(bundle).cloned());
 
     if json {
         let unknown = findings

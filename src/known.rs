@@ -10,16 +10,10 @@ mod entries;
 mod extensions;
 
 use std::collections::HashMap;
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::lang::Text;
 use crate::{plist, project};
-
-/// Longest declaration of a bundle read, in bytes. Real ones take a few
-/// thousand.
-const MAX_DECLARATION: u64 = 1 << 20;
 
 /// What a macOS process works on. Each area is a row in the macOS group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -177,21 +171,7 @@ fn extension_contents(path: &str) -> Option<&Path> {
 
 /// The extension point that the bundle with these `contents` says it extends.
 pub(crate) fn declared_point(contents: &Path) -> Option<String> {
-    // Anyone can put anything there: a pipe would wait for a writer, and a huge
-    // file would fill the memory.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(contents.join("Info.plist"))
-        .ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_DECLARATION {
-        return None;
-    }
-    let mut data = Vec::new();
-    // It can grow after its length was read.
-    file.take(MAX_DECLARATION).read_to_end(&mut data).ok()?;
-    let info = plist::parse(&data)?;
+    let info = plist::read(&contents.join("Info.plist"))?;
     [
         ("NSExtension", "NSExtensionPointIdentifier"),
         ("EXAppExtensionAttributes", "EXExtensionPointIdentifier"),
@@ -217,6 +197,7 @@ fn is_protected(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
+    use std::os::unix::fs::OpenOptionsExt;
 
     use super::*;
 
@@ -410,7 +391,7 @@ mod tests {
     #[test]
     fn a_huge_declaration_is_not_read() {
         let bundle = Bundle::new("huge");
-        let room = MAX_DECLARATION as usize - SHARE.len();
+        let room = plist::MAX_DECLARATION as usize - SHARE.len();
         std::fs::write(bundle.declaration(), SHARE.to_owned() + &" ".repeat(room)).unwrap();
         assert!(bundle.point().is_some());
         std::fs::write(

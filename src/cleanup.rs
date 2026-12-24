@@ -291,11 +291,10 @@ pub fn read_unknown() -> Vec<Item> {
     monitor.refresh(unknown::NEEDS);
     let mut cache = SignatureCache::default();
     let found = unknown::find(&monitor, |bundle, group| {
-        if project::can_look_at(bundle) {
-            Some(cache.get(bundle).clone())
-        } else {
-            running_signature(&monitor, bundle, group)
-        }
+        project::can_look_at(bundle)
+            .then(|| cache.get(bundle).cloned())
+            .flatten()
+            .or_else(|| running_signature(&monitor, bundle, group))
     });
     let safety = Safety::current();
     found
