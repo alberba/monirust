@@ -654,9 +654,8 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 .and_then(|id| state.monitor.project(id))
                 .map_or_else(|| MISSING.to_owned(), |project| project.name.clone());
             let of_macos = group.is_some_and(|group| group.kind() == Kind::System);
-            let (what_it_does, ask_manual) = of_macos
-                .then(|| what_it_does(process.known, pid, &process.name, path.as_deref()))
-                .unzip();
+            let (what_it_does, ask_manual) =
+                what_it_does(process.known, of_macos, pid, &process.name, path.as_deref()).unzip();
             let ask_manual = ask_manual.flatten();
             let holds = matches!(row, Row::Holder(_));
             let mut sections = vec![
@@ -894,19 +893,22 @@ fn container_state(paused: bool) -> Text {
     }
 }
 
-/// What to say a macOS process does, and the program to look up in the system
-/// manual when there is no explanation of ours.
+/// What to say a process does, and the program to look up in the system manual
+/// when there is no explanation of ours. Outside the macOS group only ours is
+/// shown.
 fn what_it_does(
     known: Option<&Known>,
+    of_macos: bool,
     pid: pid_t,
     name: &str,
     path: Option<&str>,
-) -> (Text, Option<String>) {
-    match known {
+) -> Option<(Text, Option<String>)> {
+    Some(match known {
         Some(known) => (known.text, None),
+        None if !of_macos => return None,
         None if known::is_apples(pid, name, path) => (texts::READING_MANUAL, Some(name.to_owned())),
         None => (texts::NOT_KNOWN, None),
-    }
+    })
 }
 
 /// Summed usage of a row that holds others.
@@ -1543,7 +1545,7 @@ mod tests {
     fn the_manual_is_asked_for_only_without_an_explanation_of_ours() {
         let says = |name: &str, path: &str| {
             let known = known::find(50, name, Some(path));
-            let (text, ask_manual) = what_it_does(known, 50, name, Some(path));
+            let (text, ask_manual) = what_it_does(known, true, 50, name, Some(path)).unwrap();
             (text.en, ask_manual)
         };
         let (text, ask_manual) = says("securityd", "/usr/sbin/securityd");
@@ -1558,6 +1560,22 @@ mod tests {
             says("securityd", "/opt/securityd"),
             (texts::NOT_KNOWN.en, None)
         );
+    }
+
+    #[test]
+    fn a_process_of_an_app_shows_only_an_explanation_of_ours() {
+        let says = |name: &str, path: &str| {
+            let known = known::find(50, name, Some(path));
+            what_it_does(known, false, 50, name, Some(path))
+        };
+        let name = "VTDecoderXPCService";
+        let (text, ask_manual) = says(name, &format!("/System/Library/{name}")).unwrap();
+        assert_eq!(text.en, "Decodes video for apps.");
+        assert_eq!(text.es, "Descodifica vídeo para las apps.");
+        assert_eq!(ask_manual, None);
+        // Neither a row nor the manual, even for a file of Apple's.
+        assert!(says("lampd", "/usr/libexec/lampd").is_none());
+        assert!(says(name, &format!("/Applications/Lamps.app/{name}")).is_none());
     }
 
     #[test]

@@ -805,6 +805,17 @@ fn macos_processes_have_an_area_and_an_explanation_in_english() {
     assert!(body.contains("\"area\":null"), "{body}");
     assert!(body.contains("\"explanation\":null"), "{body}");
 
+    // Another program with the name of a macOS process.
+    let fixture = Fixture::new();
+    let copy = fixture.dir.join("mDNSResponder");
+    fs::rename(&fixture.path, &copy).unwrap();
+    let namesake = SleepGuard::spawn_program(&copy, &["300"]);
+    let output = run_cli(&["inspect", &namesake.pid().to_string(), "--json"]);
+    let body = stdout(&output);
+    assert!(body.contains("\"name\":\"mDNSResponder\""), "{body}");
+    assert!(body.contains("\"area\":null"), "{body}");
+    assert!(body.contains("\"explanation\":null"), "{body}");
+
     let list = run_cli(&["list", "--json", "--filter", "launchd"]);
     let body = stdout(&list);
     assert!(
