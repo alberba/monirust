@@ -13,6 +13,7 @@ pub mod cleanup;
 pub mod containers;
 pub mod diff;
 pub mod format;
+pub mod gpu;
 pub mod group;
 pub mod history;
 pub mod known;

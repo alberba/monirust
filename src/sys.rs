@@ -1389,7 +1389,7 @@ fn storage_statistics(entry: u32) -> Option<(u64, u64)> {
     Some((bytes_read, bytes_written))
 }
 
-fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
+pub(crate) fn dictionary_u64(dictionary: CFDictionaryRef, key: &str) -> Option<u64> {
     let key = cf_string(key)?;
     // SAFETY: `dictionary` is a CFDictionary and `key.0` is a CFString.
     let value = unsafe { CFDictionaryGetValue(dictionary, key.0) };
@@ -1480,7 +1480,7 @@ fn assertion_prevents_sleep(kind: &str, level: i64) -> bool {
 }
 
 /// The text of a CFString, or `None` for null and other types.
-fn cf_text(value: CFTypeRef) -> Option<String> {
+pub(crate) fn cf_text(value: CFTypeRef) -> Option<String> {
     // SAFETY: a non-null `value` is a live CoreFoundation object.
     if value.is_null() || unsafe { CFGetTypeID(value) != CFStringGetTypeID() } {
         return None;
@@ -1497,6 +1497,28 @@ fn cf_text(value: CFTypeRef) -> Option<String> {
     };
     let text = CStr::from_bytes_until_nul(&buffer).ok()?;
     (copied != 0).then(|| text.to_string_lossy().into_owned())
+}
+
+/// `value` if it is a CFDictionary, or `None` for null and other types.
+pub(crate) fn cf_dictionary(value: CFTypeRef) -> Option<CFTypeRef> {
+    // SAFETY: a non-null `value` is a live CoreFoundation object.
+    let is_one = !value.is_null() && unsafe { CFGetTypeID(value) == CFDictionaryGetTypeID() };
+    is_one.then_some(value)
+}
+
+/// The items of a CFArray, which live as long as it does, or `None` for null
+/// and other types.
+pub(crate) fn cf_array(value: CFTypeRef) -> Option<Vec<CFTypeRef>> {
+    // SAFETY: a non-null `value` is a live CoreFoundation object.
+    if value.is_null() || unsafe { CFGetTypeID(value) != CFArrayGetTypeID() } {
+        return None;
+    }
+    // SAFETY: `value` is a CFArray, and each index is below its count.
+    Some(unsafe {
+        (0..CFArrayGetCount(value))
+            .map(|index| CFArrayGetValueAtIndex(value, index))
+            .collect()
+    })
 }
 
 /// The value of a CFNumber, or `None` for null and other types.
@@ -1633,7 +1655,7 @@ fn cf_bool(value: CFTypeRef) -> Option<bool> {
     Some(unsafe { CFBooleanGetValue(value) } != 0)
 }
 
-type CFTypeRef = *const c_void;
+pub(crate) type CFTypeRef = *const c_void;
 type CFDictionaryRef = *const c_void;
 type CFStringRef = *const c_void;
 type CFAllocatorRef = *const c_void;
@@ -1643,7 +1665,7 @@ const UTF8: CFStringEncoding = 0x0800_0100;
 /// `kCFNumberSInt64Type` from `<CoreFoundation/CFNumber.h>`.
 const K_CF_NUMBER_SINT64_TYPE: isize = 4;
 
-fn cf_string(text: &str) -> Option<Owned> {
+pub(crate) fn cf_string(text: &str) -> Option<Owned> {
     let text = CString::new(text).ok()?;
     // SAFETY: `text` is NUL-terminated and UTF-8 is a valid encoding.
     let raw = unsafe { CFStringCreateWithCString(ptr::null(), text.as_ptr(), UTF8) };
@@ -1651,7 +1673,7 @@ fn cf_string(text: &str) -> Option<Owned> {
 }
 
 /// A +1 CoreFoundation object released on drop.
-struct Owned(CFTypeRef);
+pub(crate) struct Owned(pub(crate) CFTypeRef);
 
 impl Drop for Owned {
     fn drop(&mut self) {

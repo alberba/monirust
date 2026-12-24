@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 use libc::pid_t;
 
+use crate::gpu::{self, Clients};
 use crate::monitor::{
     DiskSummary, Needs, NetworkSummary, PowerSummary, Summary, bytes_per_second, cpu_shares,
 };
@@ -35,6 +36,7 @@ struct Counters {
     disk: Option<DiskStats>,
     network: Option<NetworkTotals>,
     energy: HashMap<pid_t, Energy>,
+    gpu: Option<Clients>,
 }
 
 impl Counters {
@@ -59,6 +61,7 @@ impl Counters {
             disk: needs.system_disk.then(sys::disk_stats).flatten(),
             network: needs.system_network.then(sys::network_totals).flatten(),
             energy,
+            gpu: needs.system_gpu.then(gpu::clients).flatten(),
         }
     }
 
@@ -99,6 +102,10 @@ impl Counters {
                 received_rate: rate(now.received, before.received),
             };
             summary.fresh.system_network = true;
+        }
+        if let (Some(now), Some(before)) = (&self.gpu, &before.gpu) {
+            summary.gpu.usage = now.used_since(before, elapsed);
+            summary.fresh.system_gpu = summary.gpu.usage.is_some();
         }
         summary.power = self.power_since(before, elapsed);
         summary.fresh.system_power = summary.power.watts.is_some();
@@ -191,6 +198,7 @@ mod tests {
                 received: 3 * amount,
             }),
             energy: HashMap::new(),
+            gpu: None,
         }
     }
 
@@ -259,6 +267,57 @@ mod tests {
         assert!(!nothing.fresh.system_power);
     }
 
+    /// The clients of the GPU at a moment, as (id, pid, seconds used).
+    fn gpu_at(second: u64, clients: &[(u64, pid_t, u64)]) -> Counters {
+        let clients: Vec<_> = clients
+            .iter()
+            .map(|&(id, pid, used)| (id, pid, used * SECOND))
+            .collect();
+        Counters {
+            at_ns: second * SECOND,
+            gpu: Some(gpu::tests::reading(&clients)),
+            ..Counters::default()
+        }
+    }
+
+    #[test]
+    fn the_gpu_out_of_sight_is_the_sum_of_its_clients() {
+        let before = gpu_at(100, &[(1, 10, 50), (2, 20, 7)]);
+        // One goes on, one closes and gives its pid to another, one opens.
+        let after = gpu_at(110, &[(1, 10, 52), (3, 20, 1), (4, 30, 1)]);
+        let summary = after.since(&before);
+        assert_eq!(summary.gpu.usage, Some(40.0));
+        assert!(summary.fresh.system_gpu);
+        assert_eq!(
+            gpu_at(120, &[(1, 10, 99)]).since(&after).gpu.usage,
+            Some(100.0)
+        );
+        for unknown in [gpu_at(120, &[(1, 10, 51)]), counters(120 * SECOND, 0)] {
+            let summary = unknown.since(&after);
+            assert_eq!(summary.gpu.usage, None);
+            assert!(!summary.fresh.system_gpu);
+        }
+    }
+
+    #[test]
+    fn hiding_and_showing_neither_skip_nor_repeat_gpu_time() {
+        use crate::monitor::Monitor;
+        // Half of the GPU all along, in bursts that no moment stands for.
+        let at = |second: u64| gpu_at(second, &[(1, 10, 1_000 + second / 2)]);
+        let mut monitor = Monitor::new();
+        let mut visible = |second, resuming| {
+            monitor.apply_gpu(at(second).gpu, second * SECOND, resuming, false);
+            monitor.summary().gpu.usage
+        };
+        assert_eq!(visible(100, false), None);
+        assert_eq!(visible(102, false), Some(50.0));
+        // Hidden at 104, asked at 114, and brought up to 120 to show it.
+        assert_eq!(at(114).since(&at(104)).gpu.usage, Some(50.0));
+        assert_eq!(at(120).since(&at(114)).gpu.usage, Some(50.0));
+        assert_eq!(visible(120, true), None, "18 s are not an interval");
+        assert_eq!(visible(122, false), Some(50.0));
+    }
+
     #[test]
     fn reads_only_what_the_graphs_need() {
         for view in views::VIEWS {
@@ -269,8 +328,11 @@ mod tests {
             assert_eq!(read.network.is_some(), needs.system_network);
             assert!(needs.system_power || read.energy.is_empty());
             assert!(!needs.network, "never the NetworkStatistics manager");
+            assert!(!needs.gpu, "never the figures of each process");
             let summary = Sampler::new(needs).sample();
             assert_eq!(summary.fresh.system_memory, needs.system_memory);
+            let discloses = needs.system_gpu && gpu::clients().is_some();
+            assert_eq!(read.gpu.is_some(), discloses, "{}", view.title);
         }
     }
 }

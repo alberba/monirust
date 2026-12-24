@@ -1,6 +1,6 @@
 # Views, columns and number formats
 
-Six views of the same processes, chosen from the toolbar's segmented control, View › All / CPU / Memory / Disk / Network / Energy, or ⌘1 to ⌘6. The chosen view is remembered between launches, and each view remembers its own sort, column widths and order in the user defaults.
+Seven views of the same processes, chosen from the toolbar's segmented control, View › All / CPU / Memory / Disk / Network / Energy / GPU, or ⌘1 to ⌘7. The chosen view is remembered between launches, and each view remembers its own sort, column widths and order in the user defaults.
 
 What each view shows is in `VIEWS` (`src/views.rs`) and in the [README](../../README.md#views).
 
@@ -11,6 +11,8 @@ What each view shows is in `VIEWS` (`src/views.rs`) and in the [README](../../RE
 - Swap is a whole-machine figure in the Memory panel; macOS does not publish it per process.
 
 ## Columns
+
+In the GPU view 100 % is the whole GPU, not one core, so % GPU stays under 100 where % CPU does not. It sorts by the figure shown, to a tenth, as Power does.
 
 The first click sorts figures from the highest, names from A to Z and Preventing Sleep with Yes first.
 

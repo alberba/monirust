@@ -9,6 +9,7 @@ use monirust::history::{
     GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, SLOT_NS, Slots, capacity_for_width,
     scale_label, scale_max,
 };
+use monirust::lang::Text;
 use monirust::peaks::{Description, Moment};
 use monirust::texts;
 use monirust::views::GraphKind;
@@ -54,6 +55,8 @@ pub struct Ivars {
     history: RefCell<History>,
     decimal: char,
     peak_label: Retained<NSTextField>,
+    /// Shown in place of the top of a fixed scale.
+    caption: Option<Text>,
 }
 
 define_class!(
@@ -198,6 +201,7 @@ impl GraphView {
             history: RefCell::new(History::with_capacity(capacity)),
             decimal,
             peak_label,
+            caption: kind.caption(),
         });
         // SAFETY: NSView's designated initializer; the ivars are already set.
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
@@ -450,14 +454,15 @@ impl GraphView {
     }
 
     /// Shows the formatted top of a [`Scale::PeakOfHistory`] graph in a small
-    /// secondary label at the top-left of the graph; fixed scales have no
-    /// label.
+    /// secondary label at the top-left of the graph; fixed scales have only
+    /// the caption of the graph, if it has one.
     fn update_peak_label(&self) {
         let spec = self.ivars().spec;
         let label = &self.ivars().peak_label;
         let text = {
             let history = self.ivars().history.borrow();
             scale_label(&spec, &history, self.ivars().decimal)
+                .or_else(|| self.ivars().caption.map(|caption| caption.to_string()))
         };
         let Some(text) = text else {
             label.setHidden(true);

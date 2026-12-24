@@ -83,6 +83,7 @@ impl Top {
                 0.5,
             ),
             GraphKind::Power => (TrackedGroup::readable_power, 0.005),
+            GraphKind::Gpu => (TrackedGroup::readable_gpu, 0.05),
         };
         Top::of(
             monitor.groups().map(|group| (&group.name, figure(group))),
@@ -141,6 +142,7 @@ impl Description {
             Moment::Seen(_) => match kind {
                 GraphKind::Cpu => texts::POINT_CPU,
                 GraphKind::Memory => texts::POINT_MEMORY,
+                GraphKind::Gpu => texts::POINT_GPU,
                 GraphKind::Disk | GraphKind::Network | GraphKind::Power => texts::POINT_APPS,
             },
         };
@@ -179,6 +181,7 @@ fn value(kind: GraphKind, reading: Reading, decimal: char) -> String {
     let total: f32 = reading.values[..series].iter().sum();
     match kind {
         GraphKind::Cpu => texts::point_cpu(format!("{total:.0}")),
+        GraphKind::Gpu => texts::point_gpu(format!("{total:.0}")),
         GraphKind::Memory => match reading.ink {
             0 => texts::PRESSURE_NORMAL,
             1 => texts::PRESSURE_WARNING,
@@ -193,7 +196,7 @@ fn value(kind: GraphKind, reading: Reading, decimal: char) -> String {
 fn app_figure(kind: GraphKind, figure: f32, decimal: char) -> String {
     let mut out = String::new();
     match kind {
-        GraphKind::Cpu => return format::percent(figure, decimal),
+        GraphKind::Cpu | GraphKind::Gpu => return format::percent(figure, decimal),
         GraphKind::Memory => format::Memory::new(figure as u64).write(&mut out, decimal),
         GraphKind::Disk | GraphKind::Network => return format::rate(figure, decimal),
         GraphKind::Power => format::Power::new(figure).write(&mut out, decimal),
@@ -305,6 +308,26 @@ mod tests {
             assert_eq!(
                 es.note,
                 "En las apps, 100 % es un núcleo. Solo cuenta lo que macOS deja ver."
+            );
+        });
+    }
+
+    #[test]
+    fn a_point_of_the_gpu_says_what_all_of_it_is() {
+        let moment = Moment::Seen(top(&[("Atlas", Some(61.25)), ("Birch", Some(9.0))]));
+        let point = || Description::new(GraphKind::Gpu, Reading::new(&[74.0], 0), &moment, ',');
+        assert_eq!(point().value, "74 % GPU");
+        assert_eq!(
+            point().note,
+            "In apps, 100 % is the whole GPU. Only what macOS discloses is counted."
+        );
+        with(Lang::Es, || {
+            assert_eq!(point().value, "74 % de GPU");
+            assert_eq!(point().apps[0].1, "61,3 %");
+            assert!(
+                point()
+                    .note
+                    .starts_with("En las apps, 100 % es toda la GPU.")
             );
         });
     }

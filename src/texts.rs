@@ -129,6 +129,7 @@ texts! {
     DISK = "Disk", "Disco";
     NETWORK = "Network", "Red";
     ENERGY = "Energy", "Energía";
+    GPU = "GPU", "GPU";
     NAME = "Name", "Nombre";
     CPU_PERCENT = "% CPU", "% CPU";
     CPU_TIME = "CPU Time", "Tiempo de CPU";
@@ -144,6 +145,8 @@ texts! {
     RECEIVED_RATE = "Received/s", "Recepción/s";
     POWER = "Power", "Potencia";
     PREVENTING_SLEEP = "Preventing Sleep", "Impedir entrada en reposo";
+    GPU_PERCENT = "% GPU", "% GPU";
+    GPU_TIME = "GPU Time", "Tiempo de GPU";
     PROCESSES = "Processes", "Procesos";
     PID = "PID", "PID";
     YES = "Yes", "Sí";
@@ -163,6 +166,7 @@ texts! {
     NETWORK_LABELS = "Sent/s:\nReceived/s:\nData Sent:\nData Received:",
         "Envío/seg.:\nRecepción/seg.:\nDatos enviados:\nDatos recibidos:";
     POWER_LABELS = "Readable Processes:\nTheir Power:", "Procesos legibles:\nSu potencia:";
+    GPU_LABELS = "GPU Use:\nProcesses Using It:", "Uso de la GPU:\nProcesos que la usan:";
     BATTERY_CHARGE_LABEL = "Battery Charge:", "Carga restante:";
     TIME_REMAINING_LABEL = "Time Remaining:", "Tiempo restante:";
     TIME_UNTIL_FULL_LABEL = "Time Until Full:", "Tiempo para la carga completa:";
@@ -177,6 +181,8 @@ texts! {
     DISK_GRAPH = "Disk history", "Historial de disco";
     NETWORK_GRAPH = "Network history", "Historial de red";
     POWER_GRAPH = "Power history", "Historial de potencia";
+    GPU_GRAPH = "GPU history", "Historial de GPU";
+    GPU_CAPTION = "GPU USE", "USO DE LA GPU";
     GRAPH_ROLE = "graph", "gráfica";
     NO_POINTS = "Nothing recorded yet", "Todavía no hay nada registrado";
     PRESSURE_NORMAL = "Normal pressure", "Presión normal";
@@ -186,6 +192,8 @@ texts! {
         "En las apps, 100 % es un núcleo. Solo cuenta lo que macOS deja ver.";
     POINT_MEMORY = "The ones using the most memory, not necessarily the cause. Only what macOS discloses is counted.",
         "Las que más memoria usaban, no necesariamente la causa. Solo cuenta lo que macOS deja ver.";
+    POINT_GPU = "In apps, 100 % is the whole GPU. Only what macOS discloses is counted.",
+        "En las apps, 100 % es toda la GPU. Solo cuenta lo que macOS deja ver.";
     POINT_APPS = "Only what macOS discloses is counted.", "Solo cuenta lo que macOS deja ver.";
     POINT_IDLE = "No app was using any, among what macOS discloses.",
         "Ninguna app usaba nada, entre lo que macOS deja ver.";
@@ -495,6 +503,7 @@ messages! {
     readable_of(readable, total) = "{readable} of {total}", "{readable} de {total}";
     amount_of(used, total) = "{used} of {total}", "{used} de {total}";
     point_cpu(percent) = "{percent} % CPU", "{percent} % de CPU";
+    point_gpu(percent) = "{percent} % GPU", "{percent} % de GPU";
     /// Of the disk or the network, both ways added up.
     point_total(rate) = "{rate} in total", "{rate} en total";
     readable_only(power) = "{power}, readable processes only", "{power}, solo legibles";
@@ -642,6 +651,12 @@ plurals! {
         other: "Open Clean Up: {count} processes left behind by apps that quit", "Abrir Limpieza: {count} procesos olvidados por apps que se han cerrado";
     }
     /// Of `members` processes, always more than one or all of them.
+    gpu_figures_left_out(count, members) {
+        one: "macOS does not give the GPU figures of {count} of {members} processes, which is left out.",
+            "macOS no da los datos de GPU de {count} de {members} procesos, que no se incluye.";
+        other: "macOS does not give the GPU figures of {count} of {members} processes, which are left out.",
+            "macOS no da los datos de GPU de {count} de {members} procesos, que no se incluyen.";
+    }
     figures_left_out(count, members) {
         one: "{count} of {members} processes belong to another user; their figures need administrator rights and are left out.",
             "{count} de {members} procesos pertenece a otro usuario; sus datos necesitan derechos de administrador y no se incluyen.";
@@ -670,10 +685,12 @@ mod tests {
     use crate::lang::with;
 
     /// Texts that are the same word in both languages.
-    const SAME: [&str; 11] = [
+    const SAME: [&str; 13] = [
         "ZOOM",
         "CPU",
         "CPU_PERCENT",
+        "GPU",
+        "GPU_PERCENT",
         "PID",
         "NO",
         "APPS_LABEL",

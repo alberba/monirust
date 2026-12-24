@@ -11,7 +11,7 @@ Usage: scripts/try-window.sh COMMAND
     --release               Optimised build, for measuring
     --against REF           Open a second copy built from REF, for measuring
     --lang en|es            Language of the window (default en)
-    --view KEY              First view: all, cpu, memory, disk, network, energy
+    --view KEY              First view: all, cpu, memory, disk, network, energy, gpu
     --pref KEY -TYPE VALUE  Any other preference, as `defaults write` takes it
     --minutes N             Stop by itself after N minutes (default 30)
   look RUN                  List what can be pressed, the open sheet, the rows
