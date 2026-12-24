@@ -2760,7 +2760,7 @@ mod tests {
 
     use monirust::monitor::Needs;
 
-    use super::{Col, Row, State, process_tooltip, shown_age};
+    use super::{Col, Row, Shown, State, process_tooltip, shown_age};
 
     /// Only [`a_row_is_rewritten_when_its_process_stops_being_a_helper`] and
     /// the process it starts call this, one time each.
@@ -2841,7 +2841,9 @@ mod tests {
         assert_eq!(text, "Acme (Helper)");
         let (left, text, now) = alone.expect("it outlived the first");
         assert_eq!((left, text.as_str()), (helper, "Acme"));
-        assert_eq!(before.identity, now.identity, "the same process");
+        // Not the whole identity: the first look can come before its `exec`.
+        let unique = |shown: Shown| shown.identity.map(|identity| identity.unique_id);
+        assert_eq!(unique(before), unique(now), "the same process");
         assert_ne!(before.name, now.name, "its row is not written again");
     }
 
