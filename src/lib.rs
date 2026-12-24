@@ -12,6 +12,7 @@ pub mod candidates;
 pub mod cleanup;
 pub mod containers;
 pub mod diff;
+pub mod extensions;
 pub mod format;
 pub mod gpu;
 pub mod group;

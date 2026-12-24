@@ -30,6 +30,7 @@ Corner radii, shadows and borders are whatever AppKit draws for the window, shee
 
 - **Group icons:** the app's own icon from `NSWorkspace.iconForFile` on its bundle, at 16 × 16, loaded the first time the row appears and kept until the group disappears. The macOS group uses the SF Symbol `apple.logo`; programs outside any app share one icon, that of a Unix executable.
 - **Project rows:** the SF Symbol `folder`, at the size of a group icon.
+- **Widgets and Extensions:** the SF Symbol `puzzlepiece.extension`.
 - **Area rows:** the SF Symbol `square.grid.2x2`, the same for all.
 - **Container rows:** their projects have the SF Symbol `folder`, like any other; containers and the virtual machine have none.
 - **Process rows:** no icon; indentation marks them.

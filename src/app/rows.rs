@@ -10,6 +10,10 @@ use objc2_foundation::NSNumber;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Row {
+    /// The apps of which macOS only runs widgets or other extensions.
+    Extensions,
+    /// An app, macOS or a program: at the top level, or inside
+    /// [`Row::Extensions`].
     Group(GroupId),
     /// A repository inside an app's group.
     Project(ProjectId),
@@ -37,10 +41,12 @@ const HOLDER_TAG: i64 = 1 << 42;
 const STACK_TAG: i64 = 1 << 43;
 const CONTAINER_TAG: i64 = 1 << 44;
 const MACHINE_TAG: i64 = 1 << 45;
+const EXTENSIONS_CODE: i64 = 1 << 46;
 
 impl Row {
     fn code(self) -> i64 {
         match self {
+            Row::Extensions => EXTENSIONS_CODE,
             Row::Group(id) => GROUP_TAG | id as i64,
             Row::Project(id) => PROJECT_TAG | id as i64,
             Row::Holder(pid) => HOLDER_TAG | i64::from(pid),
@@ -53,7 +59,9 @@ impl Row {
 
     pub fn from_item(item: &AnyObject) -> Option<Row> {
         let code = item.downcast_ref::<NSNumber>()?.as_i64();
-        Some(if code & GROUP_TAG != 0 {
+        Some(if code == EXTENSIONS_CODE {
+            Row::Extensions
+        } else if code & GROUP_TAG != 0 {
             Row::Group((code & !GROUP_TAG) as GroupId)
         } else if code & PROJECT_TAG != 0 {
             Row::Project((code & !PROJECT_TAG) as ProjectId)
@@ -84,10 +92,11 @@ impl Row {
     /// How deep the row can be; one of a level is never inside another.
     pub fn level(self) -> usize {
         match self {
-            Row::Group(_) => 0,
-            Row::Project(_) | Row::Stack(_) => 1,
-            Row::Holder(_) => 2,
-            Row::Process(_) | Row::Container(_) | Row::Machine(_) => 3,
+            Row::Extensions => 0,
+            Row::Group(_) => 1,
+            Row::Project(_) | Row::Stack(_) => 2,
+            Row::Holder(_) => 3,
+            Row::Process(_) | Row::Container(_) | Row::Machine(_) => 4,
         }
     }
 
@@ -95,7 +104,8 @@ impl Row {
     pub fn pid(self) -> Option<pid_t> {
         match self {
             Row::Holder(pid) | Row::Process(pid) => Some(pid),
-            Row::Group(_)
+            Row::Extensions
+            | Row::Group(_)
             | Row::Project(_)
             | Row::Stack(_)
             | Row::Container(_)
@@ -111,6 +121,7 @@ mod tests {
     #[test]
     fn rows_survive_the_round_trip() {
         for row in [
+            Row::Extensions,
             Row::Group(1),
             Row::Group(70_000),
             Row::Project(1),
@@ -133,6 +144,7 @@ mod tests {
     #[test]
     fn rows_with_the_same_number_are_told_apart() {
         let rows = [
+            Row::Extensions,
             Row::Group(7),
             Row::Project(7),
             Row::Holder(7),

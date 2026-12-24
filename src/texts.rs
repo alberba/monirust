@@ -372,6 +372,13 @@ texts! {
     APP_GONE = "The app has quit, but it is no longer in the folder it was opened from.",
         "La app se ha cerrado, pero ya no está en la carpeta desde la que se abrió.";
 
+    // --- Apps with only extensions running ---
+    EXTENSIONS = "Widgets and Extensions", "Widgets y extensiones";
+    EXTENSIONS_ARE = "Apps that are not open: macOS only runs their widgets or other extensions.",
+        "Apps que no están abiertas: macOS solo ejecuta sus widgets u otras extensiones.";
+    EXTENSIONS_GONE = "There are no longer any apps like these. Showing the last known information.",
+        "Ya no hay apps así. Se muestra la última información conocida.";
+
     // --- OrbStack's containers ---
     STOP_CONTAINER_MENU = "Stop Container…", "Detener contenedor…";
     STOP_CONTAINERS_MENU = "Stop Containers…", "Detener contenedores…";
@@ -419,6 +426,7 @@ texts! {
     PARENT_PROCESS = "Parent Process", "Proceso principal";
     RESPONSIBLE_PROCESS = "Responsible Process", "Proceso responsable";
     USER = "User", "Usuario";
+    WHAT_IT_IS = "What It Is", "Qué es";
     WHAT_IT_DOES = "What It Does", "Qué hace";
     READING_MANUAL = "Reading the system manual…", "Consultando el manual del sistema…";
     NOT_KNOWN = "Not known", "No se sabe";
@@ -434,6 +442,7 @@ texts! {
     PROCESS = "Process", "Proceso";
     APPLICATION = "Application", "Aplicación";
     MACOS_GROUP = "macOS group", "Grupo de macOS";
+    APP_GROUP = "Group of apps", "Grupo de apps";
     PROGRAM_GROUP = "Program group", "Grupo de programas";
     PROCESS_EXITED = "This process has exited. Showing the last known information.",
         "Este proceso ha terminado. Se muestra la última información conocida.";

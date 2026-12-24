@@ -14,6 +14,7 @@ use libc::pid_t;
 use crate::abandoned::{self, DescriptorKind, IgnoreKey, Ignored};
 use crate::bundle;
 use crate::busiest::App;
+use crate::extensions::only_extensions;
 use crate::format::{self, Power};
 use crate::gpu::{self, Clients, Ledger};
 use crate::group::{self, Key, Kind, Process};
@@ -250,6 +251,9 @@ pub struct TrackedGroup {
     /// Shared with the points of the history graphs that remember it.
     pub name: Rc<str>,
     pub members: Vec<pid_t>,
+    /// Whether it is an app that is not open: macOS only runs its widgets or
+    /// other extensions.
+    pub only_extensions: bool,
     /// Sums over the readable members.
     pub cpu: f32,
     pub cpu_time: u64,
@@ -428,6 +432,14 @@ impl TrackedProject {
 pub enum Member {
     Project(ProjectId),
     Process(pid_t),
+}
+
+/// A row at the top level of the window's table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TopRow {
+    Group(GroupId),
+    /// The one that gathers the apps of which only extensions are running.
+    Extensions,
 }
 
 /// Whole-machine disk figures: bytes since boot and bytes per second over
@@ -1151,6 +1163,22 @@ impl Monitor {
         self.drop_exited();
         self.adopt_fresh();
         self.drop_empty_groups();
+        self.find_extension_apps();
+    }
+
+    /// Finds the apps of which only extensions are running, once a process has
+    /// come, left or changed.
+    fn find_extension_apps(&mut self) {
+        if !self.projects_stale {
+            return;
+        }
+        for group in self.groups.values_mut() {
+            group.only_extensions = group.key.bundle().is_some_and(|bundle| {
+                let members = group.members.iter();
+                let paths = members.map(|pid| self.processes.get(pid)?.path.as_deref());
+                only_extensions(bundle, paths)
+            });
+        }
     }
 
     fn drop_empty_groups(&mut self) {
@@ -1235,6 +1263,7 @@ impl Monitor {
         self.adopt_fresh();
         self.update_abandonment();
         self.drop_empty_groups();
+        self.find_extension_apps();
         self.update_projects();
         apply_process_network(
             &mut self.processes,
@@ -1540,6 +1569,7 @@ impl Monitor {
                             name: key.name().into(),
                             key,
                             members: Vec::new(),
+                            only_extensions: false,
                             cpu: 0.0,
                             cpu_time: 0,
                             threads: 0,
@@ -2501,23 +2531,87 @@ impl Monitor {
         hidden: Hidden,
         out: &mut Vec<GroupId>,
     ) {
-        self.visible_groups_and(None, sort, filter, hidden, out);
+        let mut visible = self.shown_groups(None, filter, hidden, |_| true);
+        self.sort_groups(&mut visible, sort);
+        out.clear();
+        out.extend(visible.into_iter().map(|(id, _)| id));
     }
 
-    /// Like [`Self::visible_groups`], with the group `also` even if none of
-    /// its processes pass `filter`: something else in it does.
-    pub fn visible_groups_and(
+    /// Fills `out` with the top level of the window's table: like
+    /// [`Self::visible_groups`], with the apps of which only extensions are
+    /// running in one row, which goes by the name `extensions`.
+    ///
+    /// The group `also` is there even if none of its processes pass `filter`:
+    /// something else in it does.
+    pub fn visible_top(
         &self,
         also: Option<GroupId>,
+        extensions: &str,
+        sort: Sort,
+        filter: &Filter,
+        hidden: Hidden,
+        out: &mut Vec<TopRow>,
+    ) {
+        let mut open = self.shown_groups(also, filter, hidden, |group| !group.only_extensions);
+        self.sort_groups(&mut open, sort);
+        out.clear();
+        out.extend(open.iter().map(|&(id, _)| TopRow::Group(id)));
+        let found = filter.matches(extensions)
+            || self.groups.values().any(|group| {
+                group.only_extensions && self.group_figures(group, filter, hidden).members > 0
+            });
+        let Some(figures) = self.extension_figures(hidden).filter(|_| found) else {
+            return;
+        };
+        // No group has the number 0.
+        let row = (extensions, 0, &figures);
+        let at = open.partition_point(|(id, figures)| {
+            let group = (&*self.groups[id].name, *id, figures);
+            compare_groups(group, row, sort).is_lt()
+        });
+        out.insert(at, TopRow::Extensions);
+    }
+
+    /// Fills `out` with the apps of which only extensions are running, as
+    /// [`Self::visible_groups`] does with all.
+    pub fn visible_extension_apps(
+        &self,
         sort: Sort,
         filter: &Filter,
         hidden: Hidden,
         out: &mut Vec<GroupId>,
     ) {
+        let mut visible = self.shown_groups(None, filter, hidden, |group| group.only_extensions);
+        self.sort_groups(&mut visible, sort);
+        out.clear();
+        out.extend(visible.into_iter().map(|(id, _)| id));
+    }
+
+    /// Figures of all the apps of which only extensions are running, over the
+    /// processes the options leave visible; `None` if there are none. Like a
+    /// group's, they ignore the search.
+    pub fn extension_figures(&self, hidden: Hidden) -> Option<GroupFigures> {
         let everything = Filter::default();
-        let mut visible: Vec<(GroupId, GroupFigures)> = self
-            .groups
+        let mut figures = GroupFigures::empty();
+        for group in self.groups.values().filter(|group| group.only_extensions) {
+            self.add_members(&mut figures, group, &group.members, &everything, hidden);
+        }
+        (figures.members > 0).then_some(figures)
+    }
+
+    /// The groups that pass `which`, `filter` and the options, in no order,
+    /// with the figures of all the members the options leave visible.
+    fn shown_groups(
+        &self,
+        also: Option<GroupId>,
+        filter: &Filter,
+        hidden: Hidden,
+        which: impl Fn(&TrackedGroup) -> bool,
+    ) -> Vec<(GroupId, GroupFigures)> {
+        let everything = Filter::default();
+        self.groups
             .values()
+            .filter(|group| which(group))
             .filter_map(|group| {
                 let filter = if also == Some(group.id) {
                     &everything
@@ -2527,12 +2621,17 @@ impl Monitor {
                 let shown = self.group_figures(group, filter, hidden).members > 0;
                 shown.then(|| (group.id, self.group_figures(group, &everything, hidden)))
             })
-            .collect();
-        visible.sort_by(|(a_id, a), (b_id, b)| {
-            compare_groups(&self.groups[a_id], a, &self.groups[b_id], b, sort)
+            .collect()
+    }
+
+    fn sort_groups(&self, groups: &mut [(GroupId, GroupFigures)], sort: Sort) {
+        groups.sort_by(|(a_id, a), (b_id, b)| {
+            compare_groups(
+                (&self.groups[a_id].name, *a_id, a),
+                (&self.groups[b_id].name, *b_id, b),
+                sort,
+            )
         });
-        out.clear();
-        out.extend(visible.into_iter().map(|(id, _)| id));
     }
 
     /// How many processes and apps the visibility options hide, whatever the
@@ -2626,8 +2725,21 @@ impl Monitor {
         hidden: Hidden,
     ) -> GroupFigures {
         let mut figures = GroupFigures::empty();
+        self.add_members(&mut figures, group, members, filter, hidden);
+        figures
+    }
+
+    /// Adds to `figures` those of some `members` of `group`.
+    fn add_members(
+        &self,
+        figures: &mut GroupFigures,
+        group: &TrackedGroup,
+        members: &[pid_t],
+        filter: &Filter,
+        hidden: Hidden,
+    ) {
         if group.kind() == Kind::System && hidden.macos {
-            return figures;
+            return;
         }
         let apple_group = self.is_apple_group(group, hidden);
         let all_match = filter.matches(&group.name);
@@ -2643,7 +2755,6 @@ impl Monitor {
             }
             figures.add(process, self.undisclosed(process));
         }
-        figures
     }
 
     /// Figures of group `id` over all its members the options leave visible,
@@ -2871,14 +2982,21 @@ impl Monitor {
     ) -> Option<(ProjectId, Option<pid_t>)> {
         let process = self.processes.get(&pid)?;
         let project = process.project?;
-        let shown = self.process_shown(process, filter, hidden)
-            || process
-                .held
-                .iter()
-                .filter_map(|pid| self.processes.get(pid))
-                .any(|held| self.process_shown(held, filter, hidden));
-        (shown && !self.process_hidden(process, hidden))
+        self.shows(pid, filter, hidden)
             .then(|| (project, self.shown_holder(process, hidden)))
+    }
+
+    /// Whether the table has a row for process `pid`, open or not: it is shown
+    /// or holds one that is.
+    pub fn shows(&self, pid: pid_t, filter: &Filter, hidden: Hidden) -> bool {
+        self.processes.get(&pid).is_some_and(|process| {
+            let held = process.held.iter();
+            !self.process_hidden(process, hidden)
+                && (self.process_shown(process, filter, hidden)
+                    || held
+                        .filter_map(|pid| self.processes.get(pid))
+                        .any(|held| self.process_shown(held, filter, hidden)))
+        })
     }
 
     /// Fills `out` with the rows directly under group `id`: its projects, then
@@ -3209,18 +3327,17 @@ pub(crate) fn directed(order: Ordering, sort: Sort) -> Ordering {
     }
 }
 
+/// Order of two rows of the top level, each by its name, number and figures.
 fn compare_groups(
-    a: &TrackedGroup,
-    a_figures: &GroupFigures,
-    b: &TrackedGroup,
-    b_figures: &GroupFigures,
+    (a_name, a_id, a_figures): (&str, GroupId, &GroupFigures),
+    (b_name, b_id, b_figures): (&str, GroupId, &GroupFigures),
     sort: Sort,
 ) -> Ordering {
-    let order = compare_figures(&a.name, a_figures, &b.name, b_figures, sort);
+    let order = compare_figures(a_name, a_figures, b_name, b_figures, sort);
     // Ties keep a fixed order so rows do not swap places between samples.
     directed(order, sort)
-        .then_with(|| compare_names(&a.name, &b.name))
-        .then(a.id.cmp(&b.id))
+        .then_with(|| compare_names(a_name, b_name))
+        .then(a_id.cmp(&b_id))
 }
 
 /// Ascending order of two rows by the figures they show.
@@ -4746,6 +4863,7 @@ mod tests {
                 name: key.name().into(),
                 key,
                 members: members.to_vec(),
+                only_extensions: false,
                 cpu: 0.0,
                 cpu_time: 0,
                 threads: 0,
@@ -6522,5 +6640,177 @@ mod tests {
         };
         assert_eq!(by_name(true), Ordering::Less);
         assert_eq!(by_name(false), Ordering::Greater);
+    }
+
+    const LAMPS_WIDGET: &str =
+        "/Applications/Lamps.app/Contents/PlugIns/LampsWidget.appex/Contents/MacOS/LampsWidget";
+    const EXTENSIONS: &str = "Widgets and Extensions";
+
+    /// [`fake_monitor`] with two apps that are not open: Lamps (6: 20, 21), and
+    /// Maps, of Apple (7: 22).
+    fn extensions_monitor() -> Monitor {
+        let mut monitor = fake_monitor();
+        let lamps = "/Applications/Lamps.app";
+        let maps = "/System/Applications/Maps.app";
+        let maps_widget = "/System/Applications/Maps.app/Contents/PlugIns/MapsWidget.appex/Contents/MacOS/MapsWidget";
+        add_group(&mut monitor, 6, Key::App(lamps.to_owned()), &[20, 21]);
+        add_group(&mut monitor, 7, Key::App(maps.to_owned()), &[22]);
+        add_process(&mut monitor, 20, 6, LAMPS_WIDGET, Some(1.5), Some(1500));
+        let service =
+            "/System/Library/Frameworks/Web.framework/XPCServices/Web.xpc/Contents/MacOS/Web";
+        add_process(&mut monitor, 21, 6, service, None, None);
+        add_process(&mut monitor, 22, 7, maps_widget, Some(0.5), Some(800));
+        {
+            let mut cache = monitor.signatures.borrow_mut();
+            for path in [lamps, LAMPS_WIDGET] {
+                cache.insert(path, Signature::Unsigned);
+            }
+            for path in [service, maps, maps_widget] {
+                cache.insert(path, Signature::Apple);
+            }
+        }
+        monitor.projects_stale = true;
+        monitor.find_extension_apps();
+        monitor
+    }
+
+    fn top(monitor: &Monitor, sort: Sort, filter: &str, hidden: Hidden) -> Vec<TopRow> {
+        let mut rows = Vec::new();
+        let filter = Filter::new(filter);
+        monitor.visible_top(None, EXTENSIONS, sort, &filter, hidden, &mut rows);
+        rows
+    }
+
+    fn inside(monitor: &Monitor, sort: Sort, filter: &str, hidden: Hidden) -> Vec<GroupId> {
+        let mut apps = Vec::new();
+        monitor.visible_extension_apps(sort, &Filter::new(filter), hidden, &mut apps);
+        apps
+    }
+
+    #[test]
+    fn apps_with_only_extensions_share_one_row_with_their_sums() {
+        let monitor = extensions_monitor();
+        let all = Hidden::default();
+        let rows = top(&monitor, Sort::default(), "", all);
+        assert_eq!(rows.len(), 6);
+        assert!(!rows.contains(&TopRow::Group(6)) && !rows.contains(&TopRow::Group(7)));
+        assert_eq!(inside(&monitor, Sort::default(), "", all), [6, 7]);
+
+        let figures = monitor.extension_figures(all).unwrap();
+        assert_eq!((figures.members, figures.unreadable), (3, 1));
+        assert_eq!(figures.readable_cpu(), Some(2.0));
+        assert_eq!(figures.readable_memory(), Some(2300));
+        // What is not about the window's table stays as it was.
+        assert_eq!(monitor.app_count(), 5);
+        let mut groups = Vec::new();
+        monitor.visible_groups(Sort::default(), &Filter::default(), all, &mut groups);
+        assert_eq!(groups.len(), 7);
+
+        let none = fake_monitor();
+        assert!(!top(&none, Sort::default(), "", all).contains(&TopRow::Extensions));
+        assert!(!top(&none, Sort::default(), "widgets", all).contains(&TopRow::Extensions));
+        assert!(none.extension_figures(all).is_none());
+    }
+
+    #[test]
+    fn the_row_of_extensions_is_sorted_by_what_it_shows() {
+        let monitor = extensions_monitor();
+        let position = |column, ascending| {
+            let rows = top(&monitor, Sort { column, ascending }, "", Hidden::default());
+            rows.iter().position(|&row| row == TopRow::Extensions)
+        };
+        // 2300 of memory: after node, with 3000, and before Terminal, 1500.
+        assert_eq!(position(Column::Memory, false), Some(1));
+        assert_eq!(position(Column::Memory, true), Some(4));
+        // Brave Browser, macOS, node, Safari, Terminal and this one.
+        assert_eq!(position(Column::Name, true), Some(5));
+        assert_eq!(position(Column::Name, false), Some(0));
+        // Three processes, as macOS, and four in Terminal.
+        assert_eq!(position(Column::Processes, false), Some(2));
+        let by_name = Sort {
+            column: Column::Name,
+            ascending: false,
+        };
+        assert_eq!(inside(&monitor, by_name, "", Hidden::default()), [7, 6]);
+    }
+
+    #[test]
+    fn a_search_finds_the_row_of_extensions_by_its_name_or_its_apps() {
+        let monitor = extensions_monitor();
+        let search = |text| top(&monitor, Sort::default(), text, Hidden::default());
+        let found = |text| inside(&monitor, Sort::default(), text, Hidden::default());
+        assert_eq!(search("lamps"), [TopRow::Extensions]);
+        assert_eq!(found("lamps"), [6]);
+        assert_eq!(search("22"), [TopRow::Extensions]);
+        assert_eq!(found("22"), [7]);
+        assert_eq!(search("and ext"), [TopRow::Extensions]);
+        assert_eq!(search("brave"), [TopRow::Group(4)]);
+        // Its sums do not depend on the search.
+        assert_eq!(
+            monitor
+                .extension_figures(Hidden::default())
+                .unwrap()
+                .members,
+            3
+        );
+    }
+
+    #[test]
+    fn hiding_apples_apps_leaves_them_out_of_the_row_of_extensions() {
+        let mut monitor = extensions_monitor();
+        let apple = Hidden {
+            macos: false,
+            apple: true,
+        };
+        assert_eq!(inside(&monitor, Sort::default(), "", apple), [6]);
+        let figures = monitor.extension_figures(apple).unwrap();
+        assert_eq!(figures.readable_memory(), Some(1500));
+        assert_eq!(monitor.hidden_counts(apple).apps, 2, "Safari and Maps");
+        // Hidden rows stay hidden, also when the row is found by its name.
+        assert_eq!(top(&monitor, Sort::default(), "maps", apple), []);
+
+        monitor.forget(20);
+        monitor.forget(21);
+        monitor.drop_empty_groups();
+        monitor.find_extension_apps();
+        for filter in ["", "widgets"] {
+            let rows = top(&monitor, Sort::default(), filter, apple);
+            assert!(!rows.contains(&TopRow::Extensions), "{filter}");
+        }
+    }
+
+    #[test]
+    fn an_app_keeps_its_group_when_it_opens_and_closes() {
+        let mut monitor = extensions_monitor();
+        let main = "/Applications/Lamps.app/Contents/MacOS/Lamps";
+        add_process(&mut monitor, 23, 6, main, Some(1.0), Some(100));
+        monitor.groups.get_mut(&6).unwrap().members.push(23);
+        monitor.projects_stale = true;
+        monitor.find_extension_apps();
+        let all = Hidden::default();
+        assert!(top(&monitor, Sort::default(), "", all).contains(&TopRow::Group(6)));
+        assert_eq!(inside(&monitor, Sort::default(), "", all), [7]);
+        assert_eq!(
+            monitor
+                .visible_group_figures(6, &Filter::default(), all)
+                .unwrap()
+                .members,
+            3,
+            "with its extensions"
+        );
+
+        monitor.forget(23);
+        monitor.find_extension_apps();
+        assert!(!top(&monitor, Sort::default(), "", all).contains(&TopRow::Group(6)));
+        assert_eq!(inside(&monitor, Sort::default(), "", all), [6, 7]);
+    }
+
+    #[test]
+    fn the_table_has_a_row_for_what_a_search_leaves_in() {
+        let monitor = folding_monitor();
+        let shows = |pid, filter: &str| monitor.shows(pid, &Filter::new(filter), Hidden::default());
+        assert!(shows(4, "") && shows(4, "terminal"));
+        assert!(!shows(4, "cargo"));
+        assert!(!shows(999, ""));
     }
 }

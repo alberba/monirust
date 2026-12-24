@@ -369,6 +369,7 @@ Open `monirust.app`, or run it from the checkout with `cargo run --release`.
 | Switch views | The centred All / CPU / Memory / Disk / Network / Energy / GPU selector in the toolbar, or View › All / CPU / Memory / Disk / Network / Energy / GPU (⌘1 to ⌘7) |
 | See an app's processes and projects | Click the disclosure triangle; a project has its own, and so does a process that started others in it |
 | See what a macOS process does | Open the **macOS** group and an area in it, then leave the pointer on the process, or use Get Info |
+| See the apps of which only widgets or other extensions run | Open **Widgets and Extensions**; the row is there when there are any |
 | Sort | Click a column header; click again to reverse |
 | Filter | ⌘F, then type part of a name (a process also answers to its executable's and to the branch it shows, and a project or an area of macOS to its own) or a PID |
 | Keep monirust in the menu bar | View › Show in Menu Bar, off by default |
@@ -408,7 +409,8 @@ hidden. Hidden rows stay hidden while searching.
 
 Quit asks the app or process to close as it normally would; Force Quit stops
 it at once. The **macOS** group cannot be quit as a whole, since it includes
-the processes that keep your session running, and neither can one of its areas.
+the processes that keep your session running, and neither can one of its areas,
+nor **Widgets and Extensions**, although each app inside can.
 Quitting a project lists its
 processes in the confirmation and closes those alone: the app itself keeps
 running. Quitting a process that holds others in its row quits that process
@@ -422,7 +424,8 @@ is not opened when it quits later. Quitting monirust, or quitting the app from
 monirust, during the wait also cancels the reopening. An app that opens again
 by itself is left alone, so there are never two copies. It is available on app
 rows whose app is open once, runs as you and has a Dock icon; not on
-processes, projects, the **macOS** group, Finder, monirust itself, apps that
+processes, projects, the **macOS** group, **Widgets and Extensions**, Finder,
+monirust itself, apps that
 launchd keeps running, or apps whose bundle is no longer there.
 
 **Get Info** opens a sheet on the main window with four parts: identity and
@@ -431,7 +434,7 @@ arguments, when it started and how long it has run), signature and provenance
 (who signed the executable, bundle identifier and version), live usage (% CPU,
 CPU time, memory and threads, updated every sample in every view) and actions:
 Show in Finder, Search the Web (in the default browser, leaving the sheet open;
-not on the macOS group), Copy every field as text, and Quit… (which opens the
+not on the macOS group nor on **Widgets and Extensions**), Copy every field as text, and Quit… (which opens the
 same confirmation as the toolbar and menu). On an app row the sheet describes
 the bundle: path, version, signature, number of processes and summed usage,
 matching the row's visible members and naming any members the hide option
@@ -647,6 +650,19 @@ browser, and rule 3 is why everything you start from a terminal is charged to
 that terminal. Rules 1–3 keep priority over rule 4, which attaches processes
 launchd adopted or detached themselves to the app whose environment they
 carry. Rule 6 is where an unknown process stands out on its own row.
+
+### Apps with only extensions running
+
+macOS runs the widgets and other extensions of apps nobody opened. The window
+gathers those apps in one row, **Widgets and Extensions**, so the others are the
+ones you have open. It shows the sum of its apps and is sorted like any other row;
+inside, each app keeps its own row, with its commands. When you open one of them
+its row moves out, extensions included, and back in when you close it.
+
+An app is there when at least one of its processes runs from an `.appex` inside its
+bundle and every other one does too or is a system service working for it. A
+helper or a login item of the app counts as the app running. The totals, the count
+of apps and `monirust-cli` do not change: there each app is on its own.
 
 ### Projects inside an app
 

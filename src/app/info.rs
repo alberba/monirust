@@ -97,6 +97,8 @@ enum Target {
         /// Wall-clock start time, nanoseconds since the Unix epoch.
         start_unix_ns: Option<u64>,
     },
+    /// The apps with only extensions running.
+    Extensions,
     Group {
         id: GroupId,
     },
@@ -295,11 +297,9 @@ fn open(controller: &Controller, row: Row) {
     if window.attachedSheet().is_some() || !exists(controller, row) {
         return;
     }
-    let Some(content) = build_content(controller, row) else {
+    let Some((sheet, ask_manual)) = sheet_of(controller, row) else {
         return;
     };
-    let ask_manual = content.ask_manual.clone();
-    let sheet = build_sheet(controller, content, row);
     let id = sheet.id;
     let sheet_window = sheet.window.clone();
     controller.info_mut(|slot| *slot = Some(sheet));
@@ -322,6 +322,32 @@ fn open(controller: &Controller, row: Row) {
     if let Some(name) = ask_manual {
         read_manual(id, name);
     }
+}
+
+/// The sheet of `row`, not on screen yet, and the program to look up in the
+/// system manual for it.
+fn sheet_of(controller: &Controller, row: Row) -> Option<(Sheet, Option<String>)> {
+    let content = build_content(controller, row)?;
+    let ask_manual = content.ask_manual.clone();
+    Some((build_sheet(controller, content, row), ask_manual))
+}
+
+/// What the sheet of `row` says after a sample, and its buttons, without
+/// showing it. For `tests/window.rs`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn preview(controller: &Controller, row: Row) -> Option<(String, Vec<String>)> {
+    let (sheet, _) = sheet_of(controller, row)?;
+    let buttons = sheet.content_view.subviews();
+    let buttons = buttons
+        .iter()
+        .filter_map(|view| view.downcast::<NSButton>().ok())
+        .map(|button| button.title().to_string())
+        .collect();
+    controller.info_mut(|slot| *slot = Some(sheet));
+    controller.refresh();
+    let sheet = controller.info_mut(Option::take)?;
+    Some((sheet_text(&sheet), buttons))
 }
 
 /// Looks `name` up in the system manual, off the main thread, and shows the
@@ -451,6 +477,7 @@ pub fn update(controller: &Controller) {
                 .monitor
                 .process(pid)
                 .is_some_and(|process| process.identity == identity),
+            Target::Extensions => state.exists(Row::Extensions),
             Target::Group { id } => state.monitor.group(id).is_some(),
             Target::Project { id } => state.monitor.project(id).is_some(),
             Target::Container { id } => state.exists(Row::Container(id)),
@@ -533,7 +560,7 @@ fn live_value(
                 |container| container_state(container.reading.paused).to_string(),
             ),
         Target::Stack { .. } => MISSING.to_owned(),
-        Target::Group { .. } | Target::Project { .. } => {
+        Target::Extensions | Target::Group { .. } | Target::Project { .. } => {
             summed_value(state, target, field, decimal)
         }
     }
@@ -548,6 +575,17 @@ fn summed_value(
 ) -> String {
     let everything = Filter::default();
     let (figures, members, group) = match target {
+        Target::Extensions => {
+            let mut apps = state.monitor.groups().filter(|group| group.only_extensions);
+            // All of them are apps, so one says which option hides them.
+            let first = apps.next();
+            let members = first.into_iter().chain(apps);
+            (
+                state.monitor.extension_figures(state.hidden),
+                members.map(|group| group.members.len()).sum(),
+                first,
+            )
+        }
         Target::Project { id } => {
             let project = state.monitor.project(*id);
             (
@@ -843,6 +881,28 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             })
         }
         Row::Machine(_) => None,
+        Row::Extensions => {
+            let mut what_it_is = field(texts::WHAT_IT_IS, texts::EXTENSIONS_ARE.to_string());
+            what_it_is.prose = true;
+            Some(Content {
+                title: texts::EXTENSIONS.to_string(),
+                subtitle: texts::APP_GROUP.to_string(),
+                sections: vec![
+                    SectionData {
+                        title: texts::IDENTITY,
+                        fields: vec![
+                            field(texts::NAME, texts::EXTENSIONS.to_string()),
+                            what_it_is,
+                        ],
+                    },
+                    usage_section(texts::USAGE),
+                ],
+                target: Target::Extensions,
+                finder_path: None,
+                exit_message: texts::EXTENSIONS_GONE,
+                ask_manual: None,
+            })
+        }
         Row::Group(id) => {
             let group = state.monitor.group(id)?;
             let kind = group.kind();
@@ -1416,7 +1476,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     }
     buttons.push(&copy_button);
     buttons.push(&quit_button);
-    if matches!(row, Row::Container(_) | Row::Stack(_)) {
+    if matches!(row, Row::Container(_) | Row::Stack(_) | Row::Extensions) {
         // It has no file to show and is not a process to quit.
         buttons = vec![&copy_button];
     }
