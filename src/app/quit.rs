@@ -99,7 +99,7 @@ impl NamedApp {
             .map(|process| process.identity.unique_id)
             .collect();
         Some(NamedApp {
-            name: group.name.to_string(),
+            name: group.shown_name.to_string(),
             bundle: bundle.to_owned(),
             mains,
         })
@@ -193,7 +193,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 .map_or(0, |figures| figures.members);
             Target::Project {
                 name: project.name.clone(),
-                app: group.name.to_string(),
+                app: group.shown_name.to_string(),
                 others: all.len() - members.len(),
                 hidden: all.len().saturating_sub(shown),
                 members,
@@ -219,7 +219,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 &mut shown,
             );
             Target::Group {
-                name: group.name.to_string(),
+                name: group.shown_name.to_string(),
                 kind: group.kind(),
                 others: all.clone().count() - members.len(),
                 hidden: all.count().saturating_sub(shown.len()),
@@ -362,6 +362,17 @@ pub(super) fn line_list(
     clip.scrollToPoint(NSPoint::new(0.0, height - visible));
     scroll.reflectScrolledClipView(&clip);
     objc2::rc::Retained::into_super(scroll)
+}
+
+/// What the sheet of `row` asks and explains, and the app it would name if a
+/// new copy opened meanwhile, without showing it. For `tests/window.rs`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn preview(controller: &Controller, row: Row) -> Option<(String, String, Option<String>)> {
+    let target = target(controller, row)?;
+    let (question, info) = describe(&target);
+    let app = NamedApp::new(controller, row, &target);
+    Some((question, info, app.map(|app| app.name)))
 }
 
 fn describe(target: &Target) -> (String, String) {
