@@ -7,9 +7,11 @@
 
 use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
+use std::iter;
+use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::{disk, texts};
+use crate::{disk, plist, texts};
 
 /// Who signed the code at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,8 +71,8 @@ pub struct SignatureCache {
 }
 
 impl SignatureCache {
-    /// The signature of `path`, reading it only the first time. `None` when
-    /// the disk may not be read there.
+    /// The signature of `path`, reading it only the first time;
+    /// `None` as in [`classify`].
     pub fn get(&mut self, path: &str) -> Option<&Signature> {
         if !self.entries.contains_key(path) {
             let signature = classify(path);
@@ -96,11 +98,147 @@ impl SignatureCache {
 }
 
 /// Reads the code signature of `path`, an app bundle or an executable. `None`
-/// when macOS could ask the user for access to it, or it is on another volume:
-/// nothing is known of it then, not even that it is unsigned.
+/// when that would read, also through a link of its bundle, a place that
+/// [`disk::may_read`] does not clear: nothing is known of it then, not even
+/// that it is unsigned.
 pub fn classify(path: &str) -> Option<Signature> {
+    classify_with(path, &disk::may_read)
+}
+
+fn classify_with(path: &str, may_read: &dyn Fn(&str) -> bool) -> Option<Signature> {
     // An empty path is no place to guard.
-    (path.is_empty() || disk::may_read(path)).then(|| read(path))
+    if !path.is_empty() {
+        may_read(path).then_some(())?;
+        Parts { may_read }.judge(Path::new(path))?;
+    }
+    Some(read(path))
+}
+
+/// Folders, inside a bundle, that can hold its declaration, its loose
+/// signature or its executable. The first is the bundle itself.
+const FOLDERS: [&str; 5] = [
+    "",
+    "Contents",
+    "Resources",
+    "Support Files",
+    "Support Files/Executables",
+];
+
+/// What declares a bundle, the most specific first.
+const DECLARATIONS: [&str; 2] = ["Info-macos.plist", "Info.plist"];
+
+const EXECUTABLE_KEYS: [&str; 3] = [
+    "CFBundleExecutable-macos",
+    "CFBundleExecutable",
+    "NSExecutable",
+];
+
+/// Judges the files of a bundle that the Security framework opens to answer
+/// [`read`], which follows links out of it. Apple does not document them: they
+/// were seen by watching the calls made for invented bundles of each shape.
+/// What it only opens to check the resources is left out, as we never ask.
+///
+/// Each step gives `None` for a link that may not be followed. Links are
+/// looked at without following them, and nothing beyond one before it is
+/// cleared.
+struct Parts<'a> {
+    may_read: &'a dyn Fn(&str) -> bool,
+}
+
+impl Parts<'_> {
+    fn judge(&self, path: &Path) -> Option<()> {
+        let bundle = bundle_of(path)?;
+        let own_name = bundle.file_stem().and_then(|name| name.to_str());
+        // An iPhone app is wrapped in another folder, and a framework keeps
+        // its versions apart.
+        for inner in ["", "WrappedBundle", "Versions/Current"] {
+            let Some(root) = self.reach(bundle, inner)? else {
+                continue;
+            };
+            let mut folders = Vec::new();
+            for folder in FOLDERS {
+                folders.extend(self.reach(&root, folder)?);
+            }
+            let mut names: Vec<String> = own_name.map(str::to_owned).into_iter().collect();
+            for folder in &folders {
+                self.judge_loose_files(folder)?;
+                for declaration in DECLARATIONS {
+                    if let Some(declaration) = self.reach(folder, declaration)? {
+                        // One we cannot read could name anything.
+                        let declared = plist::read(&declaration)?;
+                        names.extend(
+                            EXECUTABLE_KEYS
+                                .iter()
+                                .filter_map(|key| declared.string(key)),
+                        );
+                    }
+                }
+            }
+            for folder in &folders {
+                let programs = self.reach(folder, "MacOS")?;
+                for folder in iter::once(folder).chain(&programs) {
+                    for name in &names {
+                        self.judge_executable(folder, name)?;
+                    }
+                }
+            }
+        }
+        Some(())
+    }
+
+    /// The signature of code that cannot hold it, and the notarization ticket.
+    fn judge_loose_files(&self, folder: &Path) -> Option<()> {
+        self.reach(folder, "CodeResources")?;
+        if let Some(loose) = self.reach(folder, "_CodeSignature")? {
+            for file in std::fs::read_dir(loose).into_iter().flatten().flatten() {
+                self.step(&file.path())?;
+            }
+        }
+        Some(())
+    }
+
+    fn judge_executable(&self, folder: &Path, name: &str) -> Option<()> {
+        let executable = folder.join(name);
+        // A declared name can be a path that leaves the bundle without a link.
+        if name.contains('/') {
+            return (self.may_read)(executable.to_str()?).then_some(());
+        }
+        self.step(&executable).map(|_| ())
+    }
+
+    /// `inside` in `folder`, or `Some(None)` if there is no such thing.
+    fn reach(&self, folder: &Path, inside: &str) -> Option<Option<PathBuf>> {
+        let mut at = folder.to_owned();
+        for name in inside.split('/').filter(|name| !name.is_empty()) {
+            at.push(name);
+            if !self.step(&at)? {
+                return Some(None);
+            }
+        }
+        Some(Some(at))
+    }
+
+    /// Whether there is something at `path`, whose folder was cleared.
+    fn step(&self, path: &Path) -> Option<bool> {
+        let Ok(metadata) = std::fs::symlink_metadata(path) else {
+            return Some(false);
+        };
+        let cleared = !metadata.is_symlink() || (self.may_read)(path.to_str()?);
+        cleared.then_some(true)
+    }
+}
+
+/// The folder that Core Foundation takes for the bundle of `path`: itself or,
+/// for a file, the one that would have it as its executable.
+fn bundle_of(path: &Path) -> Option<&Path> {
+    if path.is_dir() {
+        return Some(path);
+    }
+    let folder = path.parent()?;
+    if folder.ends_with("MacOS") {
+        return Some(folder.parent()?.parent().unwrap_or(folder));
+    }
+    Some(folder)
 }
 
 fn read(path: &str) -> Signature {
@@ -434,6 +572,9 @@ unsafe extern "C" {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
     use super::*;
 
     #[test]
@@ -451,15 +592,15 @@ mod tests {
         let path =
             std::env::temp_dir().join(format!("monirust-unsigned-{}.txt", std::process::id()));
         std::fs::write(&path, b"not code").expect("write temp file");
-        let signature = classify(path.to_str().expect("utf-8 path")).expect("may be read");
+        let signature = classify(path.to_str().expect("utf-8 path"));
         let _ = std::fs::remove_file(&path);
-        assert_eq!(signature, Signature::Unsigned);
+        assert_eq!(signature, Some(Signature::Unsigned));
     }
 
     #[test]
     fn local_test_binary_is_not_signed_by_apple() {
         let path = std::env::current_exe().expect("test executable");
-        let signature = classify(path.to_str().expect("utf-8 path")).expect("may be read");
+        let signature = classify(path.to_str().expect("utf-8 path")).expect("read");
         assert!(!signature.is_apple());
         assert!(!matches!(
             signature,
@@ -469,6 +610,140 @@ mod tests {
             // The linker signs arm64 builds ad hoc.
             assert_eq!(signature, Signature::AdHoc);
         }
+    }
+
+    /// An invented app in a temporary folder, beside a folder that may not be
+    /// read.
+    struct Bundle {
+        root: PathBuf,
+    }
+
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    impl Bundle {
+        fn new(name: &str) -> Self {
+            let root =
+                std::env::temp_dir().join(format!("monirust-parts-{name}-{}", std::process::id()));
+            let bundle = Bundle { root };
+            for folder in [
+                "App.app/Contents/MacOS",
+                "App.app/Contents/_CodeSignature",
+                "guarded",
+            ] {
+                fs::create_dir_all(bundle.root.join(folder)).unwrap();
+            }
+            bundle.declare("App.app/Contents/Info.plist", "CFBundleExecutable", "Tool");
+            fs::copy("/bin/ls", bundle.at("Contents/MacOS/Tool")).unwrap();
+            bundle
+        }
+
+        fn at(&self, inside: &str) -> PathBuf {
+            self.root.join("App.app").join(inside)
+        }
+
+        fn declare(&self, file: &str, key: &str, executable: &str) {
+            let text = format!(
+                "<plist version=\"1.0\"><dict><key>{key}</key><string>{executable}</string></dict></plist>"
+            );
+            fs::write(self.root.join(file), text).unwrap();
+        }
+
+        /// Puts a link to the guarded folder at `inside`, in place of what is
+        /// there.
+        fn link_out(&self, inside: &str) {
+            let link = self.at(inside);
+            let _ = fs::remove_file(&link);
+            let _ = fs::remove_dir_all(&link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(self.root.join("guarded/thing"), link).unwrap();
+        }
+
+        /// The signature read at `inside`, following no link to the guarded
+        /// folder.
+        fn classify(&self, inside: &str) -> Option<Signature> {
+            let guarded = self.root.join("guarded");
+            let may_read = |path: &str| {
+                let target = fs::read_link(path).unwrap_or_else(|_| path.into());
+                !target.starts_with(&guarded) && !path.contains("..")
+            };
+            let path = self.at(inside);
+            classify_with(path.to_str().unwrap().trim_end_matches('/'), &may_read)
+        }
+    }
+
+    #[test]
+    fn a_link_out_of_the_bundle_leaves_it_unread() {
+        for part in [
+            "Contents",
+            "Contents/Info.plist",
+            "Contents/Info-macos.plist",
+            "Contents/MacOS",
+            "Contents/MacOS/Tool",
+            "Contents/MacOS/App",
+            "Contents/Tool",
+            "Tool",
+            "Contents/CodeResources",
+            "Contents/_CodeSignature",
+            "Contents/_CodeSignature/CodeDirectory",
+            "Resources",
+            "Support Files",
+            "Support Files/Info.plist",
+            "Support Files/Executables",
+            "Versions/Current",
+            "WrappedBundle",
+        ] {
+            let bundle = Bundle::new("out");
+            assert_eq!(bundle.classify(""), Some(Signature::Apple), "{part}");
+            bundle.link_out(part);
+            assert_eq!(bundle.classify(""), None, "{part}");
+        }
+    }
+
+    #[test]
+    fn an_executable_is_read_with_its_bundle() {
+        let bundle = Bundle::new("executable");
+        assert_eq!(
+            bundle.classify("Contents/MacOS/Tool"),
+            Some(Signature::Apple)
+        );
+        fs::copy("/bin/ls", bundle.at("Contents/helper")).unwrap();
+        bundle.link_out("Contents/Info.plist");
+        assert_eq!(bundle.classify("Contents/MacOS/Tool"), None);
+        assert_eq!(bundle.classify("Contents/helper"), None);
+    }
+
+    #[test]
+    fn a_declared_executable_cannot_leave_the_bundle() {
+        let bundle = Bundle::new("declared");
+        let declaration = "App.app/Contents/Info.plist";
+        for key in EXECUTABLE_KEYS {
+            bundle.declare(declaration, key, "../../../guarded/thing");
+            assert_eq!(bundle.classify(""), None, "{key}");
+        }
+        fs::write(bundle.root.join(declaration), "not a declaration").unwrap();
+        assert_eq!(bundle.classify(""), None, "could name anything");
+    }
+
+    #[test]
+    fn links_that_may_be_followed_or_are_not_leave_it_read() {
+        let bundle = Bundle::new("inside");
+        // The signature does not open these.
+        bundle.link_out("Contents/Resources");
+        bundle.link_out("Contents/Frameworks/Part.framework");
+        bundle.link_out("Contents/MacOS/other");
+        fs::rename(bundle.at("Contents/MacOS/Tool"), bundle.root.join("tool")).unwrap();
+        symlink(bundle.root.join("tool"), bundle.at("Contents/MacOS/Tool")).unwrap();
+        assert_eq!(bundle.classify(""), Some(Signature::Apple));
+    }
+
+    #[test]
+    fn frameworks_on_another_volume_of_macos_are_read() {
+        let webkit = "/System/Library/Frameworks/WebKit.framework";
+        assert!(classify(webkit).is_some());
     }
 
     #[test]
@@ -491,9 +766,9 @@ mod tests {
     #[test]
     fn cache_reads_each_path_once() {
         let mut cache = SignatureCache::default();
-        assert!(cache.get("/bin/ls").unwrap().is_apple());
+        assert_eq!(cache.get("/bin/ls"), Some(&Signature::Apple));
         assert_eq!(cache.len(), 1);
-        assert!(cache.get("/bin/ls").unwrap().is_apple());
+        assert_eq!(cache.get("/bin/ls"), Some(&Signature::Apple));
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache.get("/nonexistent/monirust-test"),
@@ -505,12 +780,12 @@ mod tests {
     #[test]
     fn cache_retain_forgets_unused_paths() {
         let mut cache = SignatureCache::default();
-        assert!(cache.get("/bin/ls").unwrap().is_apple());
+        assert_eq!(cache.get("/bin/ls"), Some(&Signature::Apple));
         cache.get("/nonexistent/monirust-test");
         assert_eq!(cache.len(), 2);
         cache.retain(|path| path == "/bin/ls");
         assert_eq!(cache.len(), 1);
-        assert!(cache.get("/bin/ls").unwrap().is_apple());
+        assert_eq!(cache.get("/bin/ls"), Some(&Signature::Apple));
         assert_eq!(cache.len(), 1);
     }
 

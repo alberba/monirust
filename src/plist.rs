@@ -5,7 +5,14 @@
 //! shelling out to `plutil` or adding a crate.
 
 use std::ffi::{CStr, CString, c_char, c_void};
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::ptr;
+
+/// Longest declaration of a bundle read, in bytes. Real ones take a few
+/// thousand.
+pub(crate) const MAX_DECLARATION: u64 = 1 << 20;
 
 type CFIndex = isize;
 type CFTypeRef = *const c_void;
@@ -33,6 +40,25 @@ impl Drop for Dictionary {
             unsafe { CFRelease(self.raw) }
         }
     }
+}
+
+/// Reads the property list at `path`, what a bundle declares.
+pub fn read(path: &Path) -> Option<Dictionary> {
+    // Anyone can put anything there: a pipe would wait for a writer, and a huge
+    // file would fill the memory.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DECLARATION {
+        return None;
+    }
+    let mut data = Vec::new();
+    // It can grow after its length was read.
+    file.take(MAX_DECLARATION).read_to_end(&mut data).ok()?;
+    parse(&data)
 }
 
 /// Parses an XML or binary property list whose root is a dictionary.

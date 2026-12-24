@@ -2673,22 +2673,21 @@ impl Monitor {
     fn is_apple_group(&self, group: &TrackedGroup, hidden: Hidden) -> bool {
         hidden.apple
             && group.kind() == Kind::App
-            && group
-                .key
-                .bundle()
-                .is_some_and(|bundle| self.is_signed_by_apple(bundle))
+            && group.key.bundle().is_some_and(|bundle| {
+                self.signatures
+                    .borrow_mut()
+                    .get(bundle)
+                    .is_some_and(Signature::is_apple)
+            })
     }
 
     fn process_is_apple(&self, process: &TrackedProcess) -> bool {
-        process
-            .path
-            .as_deref()
-            .is_some_and(|path| self.is_signed_by_apple(path))
-    }
-
-    fn is_signed_by_apple(&self, path: &str) -> bool {
-        let mut signatures = self.signatures.borrow_mut();
-        signatures.get(path).is_some_and(Signature::is_apple)
+        process.path.as_deref().is_some_and(|path| {
+            self.signatures
+                .borrow_mut()
+                .get(path)
+                .is_some_and(Signature::is_apple)
+        })
     }
 
     fn member_hidden(
@@ -6568,7 +6567,7 @@ mod tests {
         monitor.refresh(ALL_NEEDS);
         assert_eq!(monitor.signatures.borrow().len(), 1);
         assert!(
-            monitor.signature(&own_path).unwrap().is_apple(),
+            monitor.signature(&own_path) == Some(Signature::Apple),
             "kept the answer for a path still in use"
         );
     }

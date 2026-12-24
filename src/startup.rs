@@ -11,11 +11,11 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::disk;
 use crate::group::bundle_name;
 use crate::lang::Text;
 use crate::launch_control::{self, Action, HomeError, Listed, ListedItem};
 use crate::launch_items::{self, Locked, Reason, Refusal, Scope};
-use crate::project;
 use crate::signature::{Signature, SignatureCache};
 use crate::sys;
 use crate::texts;
@@ -252,7 +252,7 @@ pub fn unchanged(action: Action, asked: &[Part], now: &[Thing]) -> Vec<Part> {
 pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
     let home = launch_control::current_home()?;
     let scopes = [Scope::UserAgent, Scope::LocalAgent, Scope::LocalDaemon];
-    let listed = launch_control::list(&home, sys::current_uid(), &scopes, project::can_read);
+    let listed = launch_control::list(&home, sys::current_uid(), &scopes, disk::may_read);
     // Whether a label is only the user's takes knowing them all.
     let items = launch_items::discover(&home);
     let mut signatures = SignatureCache::default();
@@ -262,7 +262,7 @@ pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
             locked: launch_items::locked(&items, &listed.item),
             program: program_of(&listed),
             opens: opened_app(&listed).and_then(|bundle| {
-                let may_read = project::can_read(&bundle) && Path::new(&bundle).is_dir();
+                let may_read = disk::may_read(&bundle) && Path::new(&bundle).is_dir();
                 let signature = may_read.then(|| signatures.get(&bundle).cloned())??;
                 Some((bundle, signature))
             }),
@@ -288,7 +288,7 @@ pub fn list_macos() -> Result<Vec<Thing>, HomeError> {
 /// The same with who signed each program. There are hundreds, and reading them
 /// can take many seconds the first time; it stops early once `cancelled`.
 pub fn read_macos(cancelled: &AtomicBool) -> Result<Vec<Thing>, HomeError> {
-    macos(|path| !cancelled.load(Ordering::Relaxed) && project::can_read(path))
+    macos(|path| !cancelled.load(Ordering::Relaxed) && disk::may_read(path))
 }
 
 fn macos(may_look: impl Fn(&str) -> bool) -> Result<Vec<Thing>, HomeError> {
@@ -361,7 +361,7 @@ fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
         let entries = std::fs::read_dir(folder).into_iter().flatten();
         entries.flatten().map(|entry| entry.path()).collect()
     };
-    let may_look = |path: &Path| path.to_str().is_some_and(project::can_read);
+    let may_look = |path: &Path| path.to_str().is_some_and(disk::may_read);
     let mut paths = Vec::new();
     for path in inside(folder) {
         if is_app(&path) {
