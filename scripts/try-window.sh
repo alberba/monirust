@@ -29,15 +29,21 @@ Usage: scripts/try-window.sh COMMAND
   measure RUN [SECONDS] [closed]
                             Instructions, CPU and memory, over 60 seconds by
                             default, 12 at least; fails when a window was
-                            covered or, with `closed`, when it was sampled as
-                            if it were not. Compare two builds by the median
-                            of their instructions. The mean follows the odd
-                            costly refresh, and CPU also varies with the clock
-                            speed and the kind of core
+                            covered or, with `closed`, was refreshed
   stop RUN                  Quit the copy and remove all it left
   self-test                 Check the rule that decides what `press` refuses
   clean                     Remove what earlier runs of this script left, and
                             the builds of --against in this checkout
+
+To compare two builds, measure three times and read the median instructions in
+the line `this minus against`, not the two medians, nor CPU, which also varies
+with the clock speed. The brackets hold the middle half of the samples:
+  costs more, or less   the same sign in every run, with zero outside them
+  costs the same        under 1 million/s in every run, with zero inside the
+                        brackets and neither end beyond 3
+  cannot tell           anything else: measure again
+The median hides a change that only makes the odd costly refresh dearer: for
+that, compare the means of several runs.
 
 The copy has its own bundle identifier and preferences, and no automatic update
 check or What's New sheet. It opens behind the app in use, but monirust asks to
@@ -232,42 +238,22 @@ start() {
 	for copy in "${copies[@]}"; do echo "$copy: pid $(pid_of "$copy")"; done
 }
 
-refreshes() { grep -c '^sample ' "$dir/$1/log" || true; }
-
 measure() {
-	local seconds=${1:-60} closed=${2:-} copy pid count number=0 processes=() copies=() before=() counts=() bad=''
+	local seconds=${1:-60} closed=${2:-} copy pid processes=()
 	[[ $seconds =~ ^[1-9][0-9]{1,3}$ && $seconds -ge 12 ]] || fail "SECONDS is a whole number from 12"
 	[[ -z $closed || $closed == closed ]] || fail "measure takes SECONDS and closed"
 	[[ -z $closed || ! -d $dir/against ]] || fail "a closed window is measured in a run without --against"
 	for copy in this against; do
 		[[ $copy == this || -d $dir/$copy ]] || continue
 		pid=$(pid_of "$copy")
-		copies+=("$copy")
 		processes+=("$copy=$pid=$dir/$copy/log")
 		[[ -z $closed ]] || continue
 		# One beside the other enough for both to be seen, and in front.
-		driver place "$pid" $((60 + ${#copies[@]} * 120)) $((80 + ${#copies[@]} * 120)) ||
+		driver place "$pid" $((60 + ${#processes[@]} * 120)) $((80 + ${#processes[@]} * 120)) ||
 			echo "measuring the window of '$copy' where it is"
 	done
 	sleep 6    # What moving them costs is not measured.
-	for copy in "${copies[@]}"; do before+=("$(refreshes "$copy")"); done
-	driver measure "$seconds" "${processes[@]}"
-	seconds=$((seconds / 2 * 2))
-	for copy in "${copies[@]}"; do
-		count=$(($(refreshes "$copy") - before[number]))
-		counts+=("$count")
-		number=$((number + 1))
-		if [[ $closed ]]; then
-			((count == 0)) || bad="the window of '$copy' was sampled $count times"
-			continue
-		fi
-		echo "$copy: refreshed $count times, $((seconds / 2)) expected at least"
-		# Nine of ten, and one that falls on the edge.
-		(((count + 1) * 20 >= seconds * 9)) || bad="the window of '$copy' was covered, hidden or slow"
-	done
-	count=$((counts[0] - ${counts[1]:-counts[0]}))
-	((${count#-} * 10 <= counts[0] + 10)) || bad=${bad:-the copies did not refresh as often as each other}
-	[[ -z $bad ]] || fail "NOT VALID: $bad"
+	driver measure "$seconds" "${closed:-open}" "${processes[@]}"
 }
 
 clean() {
