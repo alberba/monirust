@@ -1,20 +1,29 @@
 //! Names a process after what it runs, when its executable says little.
 //!
-//! Three kinds of executable get a better name: one whose file name is only a
-//! version (the program's own `argv[0]` names it), an interpreter (its script
-//! names it) and a Chromium-style child (`--type=` tells its role).
+//! From its arguments, three kinds of executable get a better name: one whose
+//! file name is only a version (the program's own `argv[0]` names it), an
+//! interpreter (its script names it) and one started in a known way: a
+//! Chromium-style child (`--type=` tells its role) or a tool that a browser
+//! runs for an extension.
+//!
+//! Without them, three more: an app's executable named after a release channel
+//! ([`channel_app`]), an app extension with a generic name ([`extension_name`]) and
+//! an app's second process of the same executable ([`helper_name`]).
 //!
 //! Arguments can hold passwords and tokens, so nothing here copies one as it
 //! is. A name is built only from:
 //! - the file name of `argv[0]`, for a version-named executable;
 //! - the file name of a script that is the very first argument;
 //! - a tool and one of its subcommands, both in the list below;
-//! - our own words for known `--type=` and `--utility-sub-type=` values.
+//! - our own words for known `--type=` and `--utility-sub-type=` values, and
+//!   for the first argument a browser gives to a native messaging host.
 //!
 //! Options are never interpreted. After one, telling the script from the
 //! option's value or from inline code takes the exact grammar of each version
 //! of each interpreter, and one mistake there shows an argument. So
 //! `python -u app.py` stays `python`, like anything else in doubt.
+
+use crate::group;
 
 /// Longest script name shown; anything longer is unlikely to be a name.
 const MAX_LENGTH: usize = 64;
@@ -96,7 +105,7 @@ pub fn display_name(executable: &str, argv0: &str, args: &[String]) -> Option<St
     let name = if is_interpreter(program) {
         script_name(program, args).filter(|_| names_interpreter(argv0))
     } else {
-        with_roles(program, &chromium_roles(args))
+        with_roles(program, &roles(args))
     };
     name.or_else(|| own.map(str::to_owned))
         .filter(|name| name != executable)
@@ -252,6 +261,22 @@ const CLEAR_ROLES: [&str; 11] = [
     "Extension",
 ];
 
+/// Our words for what `args` say the process does.
+fn roles(args: &[String]) -> Vec<&'static str> {
+    if is_native_host(args) {
+        return vec!["Browser Extension"];
+    }
+    chromium_roles(args)
+}
+
+/// Whether a browser started the process to talk to one of its extensions. It
+/// gives the address of the extension first; some tools put an option there.
+fn is_native_host(args: &[String]) -> bool {
+    args.first().is_some_and(|first| {
+        first == "--chrome-native-host" || first.starts_with("chrome-extension://")
+    })
+}
+
 /// Our words for what the Chromium-style options of a child say it does.
 fn chromium_roles(args: &[String]) -> Vec<&'static str> {
     let value = |option: &str| args.iter().find_map(|arg| arg.strip_prefix(option));
@@ -282,10 +307,7 @@ fn chromium_roles(args: &[String]) -> Vec<&'static str> {
 /// in or in new ones; `None` when there is nothing to add.
 fn with_roles(program: &str, roles: &[&str]) -> Option<String> {
     let open = program.strip_suffix(')');
-    let inside = open
-        .and_then(|open| open.rsplit_once('('))
-        .map(|(_, inside)| inside)
-        .filter(|inside| !inside.trim().is_empty());
+    let inside = in_parentheses(program).map(|(_, inside)| inside);
     let missing: Vec<&str> = roles
         .iter()
         .copied()
@@ -306,6 +328,85 @@ fn with_roles(program: &str, roles: &[&str]) -> Option<String> {
         Some(open) => format!("{open}, {missing})"),
         None => format!("{program} ({missing})"),
     })
+}
+
+/// A name that ends in parentheses, as what comes before and inside them.
+fn in_parentheses(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(')')?
+        .rsplit_once('(')
+        .filter(|(_, inside)| !inside.trim().is_empty())
+}
+
+/// The app whose main executable at `path` is named only after a release
+/// channel, as in `Acme.app/Contents/MacOS/stable`.
+pub fn channel_app(path: &str) -> Option<&str> {
+    let bundle = group::user_facing_bundle(path)?;
+    let executable = path
+        .strip_prefix(bundle)?
+        .strip_prefix("/Contents/MacOS/")?;
+    matches!(
+        executable,
+        "stable" | "beta" | "preview" | "nightly" | "canary" | "dev" | "release" | "insiders"
+    )
+    .then(|| group::bundle_name(bundle))
+}
+
+/// The name of a process of an app that another one of the same `executable`
+/// started, shown as `shown` otherwise. `None` when that already says what it
+/// is, or for a program that runs whatever it is given.
+pub fn helper_name(executable: &str, shown: &str) -> Option<String> {
+    if is_interpreter(executable) || is_shell(executable) {
+        return None;
+    }
+    let (name, inside) = in_parentheses(shown).unwrap_or((shown, ""));
+    let says = name.trim_end().to_lowercase().ends_with("helper")
+        || ["Helper", "Utility"]
+            .iter()
+            .chain(&CLEAR_ROLES)
+            .any(|role| has_words(inside, role));
+    if says {
+        return None;
+    }
+    with_roles(shown, &["Helper"])
+}
+
+/// Our words for the extension points a generic name says nothing about.
+const EXTENSION_KINDS: [(&str, &str); 8] = [
+    ("com.apple.usernotifications.service", "Notifications"),
+    (
+        "com.apple.usernotifications.content-extension",
+        "Notifications",
+    ),
+    ("com.apple.intents-service", "Siri"),
+    ("com.apple.intents-ui-service", "Siri"),
+    ("com.apple.appintents-extension", "Siri"),
+    ("com.apple.widgetkit-extension", "Widget"),
+    ("com.apple.widget-extension", "Widget"),
+    ("com.apple.share-services", "Share"),
+];
+
+/// The name of the app extension `executable`, if it is a generic one and the
+/// extension point its bundle declares says more. Only then is `point` asked.
+pub fn extension_name<'p>(
+    executable: &str,
+    point: impl FnOnce() -> Option<&'p str>,
+) -> Option<String> {
+    if !matches!(
+        executable,
+        "ServiceExtension"
+            | "NotificationService"
+            | "Extension"
+            | "Intents"
+            | "Widget"
+            | "ShareExtension"
+    ) {
+        return None;
+    }
+    let point = point()?;
+    let &(_, kind) = EXTENSION_KINDS.iter().find(|(known, _)| *known == point)?;
+    // `NotificationService` says Notifications.
+    let says = executable.contains(kind.trim_end_matches('s'));
+    (!says).then(|| format!("{executable} ({kind})"))
 }
 
 /// The words of `text`, in lower case.
@@ -372,6 +473,138 @@ mod tests {
         // `argv[0]` names nothing else.
         assert_eq!(with_argv0("ssh", "hunter2", &[]), None);
         assert_eq!(with_argv0("python3.12", "hunter2", &[]), None);
+    }
+
+    #[test]
+    fn a_tool_started_by_a_browser_says_so_without_the_address() {
+        let address = "chrome-extension://hunter2/";
+        check("acme", &[address], "acme (Browser Extension)");
+        check(
+            "acme",
+            &["--chrome-native-host"],
+            "acme (Browser Extension)",
+        );
+        assert_eq!(
+            with_argv0("2.1.358", "claude", &["--chrome-native-host"]).as_deref(),
+            Some("claude (Browser Extension)")
+        );
+        // Only the first argument, whole or as an address.
+        for args in [
+            &["open", address][..],
+            &["--verbose", "--chrome-native-host"],
+            &["--chrome-native-host=hunter2"],
+            &["--chrome-native-hosts"],
+            &["chrome-extension:hunter2"],
+            &["https://hunter2/chrome-extension://"],
+            &[],
+        ] {
+            assert_eq!(name("acme", args), None, "{args:?}");
+        }
+        // Interpreters run a script, and never show an address.
+        for executable in ["node", "python3.12", "bash"] {
+            assert_eq!(name(executable, &[address]), None);
+            assert_eq!(name(executable, &["--chrome-native-host"]), None);
+        }
+        assert_eq!(name("acme-browser-extension", &[address]), None);
+    }
+
+    #[test]
+    fn a_release_channel_gives_way_to_its_app() {
+        for channel in [
+            "stable", "beta", "preview", "nightly", "canary", "dev", "release", "insiders",
+        ] {
+            let path = format!("/Applications/Acme.app/Contents/MacOS/{channel}");
+            assert_eq!(channel_app(&path), Some("Acme"), "{channel}");
+        }
+        for path in [
+            "/Applications/Acme.app/Contents/MacOS/Stable",
+            "/Applications/Acme.app/Contents/MacOS/stable2",
+            "/Applications/Acme.app/Contents/MacOS/bin/stable",
+            "/Applications/Acme.app/Contents/Resources/stable",
+            // A bundle inside the app has a name of its own.
+            "/Applications/Acme.app/Contents/Frameworks/Lamp.app/Contents/MacOS/stable",
+            "/opt/acme/Contents/MacOS/stable",
+            "/opt/bin/stable",
+            "stable",
+        ] {
+            assert_eq!(channel_app(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_helper_says_so_unless_its_name_already_tells() {
+        let named = |shown| helper_name("Acme", shown);
+        assert_eq!(named("Acme").as_deref(), Some("Acme (Helper)"));
+        assert_eq!(named("Acme (Beta)").as_deref(), Some("Acme (Beta, Helper)"));
+        // Named after its app, not after a role.
+        assert_eq!(named("Acme Audio").as_deref(), Some("Acme Audio (Helper)"));
+        for shown in [
+            "Acme Helper",
+            "AcmeHelper",
+            "Acme Helper (Beta)",
+            "Acme (Helper)",
+            "Acme (GPU)",
+            "Acme (Beta, Utility)",
+            "acme (Browser Extension)",
+        ] {
+            assert_eq!(named(shown), None, "{shown}");
+        }
+        for executable in ["python3.12", "Python", "zsh", "fish"] {
+            assert_eq!(helper_name(executable, executable), None, "{executable}");
+        }
+    }
+
+    #[test]
+    fn a_generic_extension_says_its_kind() {
+        for (executable, point, wanted) in [
+            (
+                "ServiceExtension",
+                "com.apple.usernotifications.service",
+                "ServiceExtension (Notifications)",
+            ),
+            ("Intents", "com.apple.intents-service", "Intents (Siri)"),
+            (
+                "Extension",
+                "com.apple.widgetkit-extension",
+                "Extension (Widget)",
+            ),
+            ("Extension", "com.apple.share-services", "Extension (Share)"),
+            // The bundle decides, not the name.
+            (
+                "NotificationService",
+                "com.apple.intents-service",
+                "NotificationService (Siri)",
+            ),
+        ] {
+            assert_eq!(
+                extension_name(executable, || Some(point)).as_deref(),
+                Some(wanted)
+            );
+        }
+        for (executable, point) in [
+            // It already says so.
+            ("NotificationService", "com.apple.usernotifications.service"),
+            ("Widget", "com.apple.widgetkit-extension"),
+            ("ShareExtension", "com.apple.share-services"),
+            // Not a point we know, whole.
+            ("Extension", "com.apple.share-services.hunter2"),
+            ("Extension", "hunter2"),
+        ] {
+            assert_eq!(
+                extension_name(executable, || Some(point)),
+                None,
+                "{executable}"
+            );
+        }
+        assert_eq!(extension_name("Extension", || None), None);
+    }
+
+    #[test]
+    fn only_generic_extensions_are_read() {
+        for executable in ["Lamps", "Extension2", "extension", "WidgetExtension", ""] {
+            let name = extension_name(executable, || panic!("{executable} was read"));
+            assert_eq!(name, None);
+        }
     }
 
     #[test]

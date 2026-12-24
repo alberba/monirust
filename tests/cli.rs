@@ -786,6 +786,94 @@ fn list_names_each_helper_of_an_app_after_its_role() {
     assert!(!json.contains("hunter2") && !table.contains("hunter2"));
 }
 
+/// The invented app of the test below: starts itself again, an extension of
+/// its own and, as a browser would, a tool beside the app.
+#[test]
+#[ignore = "helper process for the plain names test"]
+fn acme_stable_app() {
+    let own = std::env::current_exe().expect("own path");
+    let contents = own.ancestors().nth(2).expect("bundle contents");
+    let bridge = own.ancestors().nth(3).expect("bundle");
+    let stay = ["--exact", "acme_helper", "--ignored"];
+    let mut others: Vec<Child> = [
+        (own.clone(), None),
+        (
+            contents.join("PlugIns/Alerts.appex/Contents/MacOS/ServiceExtension"),
+            None,
+        ),
+        // One more filter that matches no test.
+        (
+            bridge.with_extension("bridge"),
+            Some("chrome-extension://hunter2/"),
+        ),
+    ]
+    .into_iter()
+    .map(|(program, first)| spawn(Command::new(program).args(first).args(stay)))
+    .collect();
+    for other in &mut others {
+        let _ = other.wait();
+    }
+}
+
+#[test]
+fn list_names_the_processes_whose_executable_says_little() {
+    let program = Fixture::copy_of(&std::env::current_exe().expect("own path"));
+    let app = &program.name;
+    let contents = program.dir.join(format!("{app}.app/Contents"));
+    let extension = contents.join("PlugIns/Alerts.appex/Contents");
+    // It can belong to the app these tests run from, so its own name has what
+    // the lists below are filtered by.
+    let bridge = format!("{app}.bridge");
+    for path in [
+        contents.join("MacOS/stable"),
+        extension.join("MacOS/ServiceExtension"),
+        program.dir.join(&bridge),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).expect("create fixture folder");
+        fs::copy(&program.path, path).expect("copy fixture program");
+    }
+    fs::write(
+        extension.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key>
+        <string>com.apple.usernotifications.service</string></dict></dict></plist>"#,
+    )
+    .expect("write what the extension declares");
+    let mut child = spawn(
+        Command::new(contents.join("MacOS/stable"))
+            .args(["--exact", "acme_stable_app", "--ignored"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    // Each runs as the app until `exec`: wait until all have their name.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (json, table) = loop {
+        let json = stdout(&run_cli(&["list", "--json", "--filter", app]));
+        let count = |name: &str| json.matches(&format!("\"name\":\"{name}\"")).count();
+        let started = (count("stable"), count("ServiceExtension"), count(&bridge)) == (2, 1, 1);
+        if started || Instant::now() > deadline {
+            let table = run_cli(&["list", "--expand", "--filter", app]);
+            break (json, stdout(&table));
+        }
+    };
+    drop(child.stdin.take());
+    let _ = child.wait();
+
+    for name in [
+        app,
+        &format!("{app} (Helper)"),
+        "ServiceExtension (Notifications)",
+        &format!("{bridge} (Browser Extension)"),
+    ] {
+        let field = format!("\"display_name\":\"{name}\"");
+        assert_eq!(json.matches(&field).count(), 1, "{name}: {json}");
+    }
+    // The human table cuts long names.
+    assert!(table.contains(" ServiceExtension (Not"), "{table}");
+    assert!(!json.contains("hunter2") && !table.contains("hunter2"));
+}
+
 #[test]
 fn macos_processes_have_an_area_and_an_explanation_in_english() {
     // launchd is always there, and always pid 1.

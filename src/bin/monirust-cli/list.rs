@@ -41,7 +41,7 @@ JSON (--json), schema_version 1:
   areas[]         what the processes of the macOS group do; empty in others:
                   name, process_count, unreadable, cpu_percent, memory_bytes
   processes[]     token, pid, name (executable), display_name (the name shown:
-                  the script, tool or role it runs, else the executable),
+                  its script, tool, app, role or kind, else the executable),
                   start_time, cpu_percent, memory_bytes (its own), project
                   (path of its project, or null), branch (checked out where it
                   works, or the short commit; null unless its project has

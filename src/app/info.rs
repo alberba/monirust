@@ -76,7 +76,7 @@ pub struct Sheet {
     document: Retained<NSView>,
     scroll: Retained<NSScrollView>,
     content_view: Retained<NSView>,
-    title_view: Retained<NSView>,
+    title: Retained<NSTextField>,
     subtitle_view: Retained<NSView>,
     fields_height: f64,
     /// The field that waits for the system manual, and its label.
@@ -118,6 +118,11 @@ struct SectionRefs {
 
 #[derive(Clone, Copy)]
 enum LiveField {
+    /// What the process is called, which a helper changes when the one that
+    /// started it exits.
+    Name,
+    /// The same with its PID, where it is responsible for itself.
+    NameAndPid,
     Cpu,
     CpuTime,
     Memory,
@@ -466,6 +471,14 @@ pub fn update(controller: &Controller) {
                 field.setTextColor(Some(&value_color(&value)));
             }
         }
+        if matches!(sheet.target, Target::Process { .. }) {
+            let name = live_value(&state, &sheet.target, LiveField::Name, decimal);
+            if sheet.title.stringValue().to_string() != name {
+                let name = NSString::from_str(&name);
+                sheet.title.setStringValue(&name);
+                sheet.window.setTitle(&name);
+            }
+        }
         let can_quit = quit::can_quit_row(controller, sheet.row);
         sheet.quit_button.setEnabled(can_quit);
     });
@@ -482,7 +495,10 @@ fn live_value(
             pid, start_unix_ns, ..
         } => {
             let process = state.monitor.process(*pid);
+            let name = process.map_or(MISSING, |process| process.display_name());
             match field {
+                LiveField::Name => name.to_owned(),
+                LiveField::NameAndPid => format!("{name} (PID {pid})"),
                 LiveField::Cpu => format_cpu(decimal, process.and_then(|process| process.cpu)),
                 LiveField::CpuTime => process
                     .and_then(|process| process.cpu_time)
@@ -625,10 +641,15 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let started = start_unix_ns.map_or_else(|| MISSING.to_owned(), started_text);
             let parent = describe_process(controller, parent_pid(pid));
             let responsible_pid = sys::responsibility(pid);
-            let responsible = match responsible_pid {
-                Some(other) if other == pid => format!("{} (PID {pid})", process.display_name()),
-                other => describe_process(controller, other),
-            };
+            let mut responsible = field(
+                texts::RESPONSIBLE_PROCESS,
+                describe_process(controller, responsible_pid),
+            );
+            if responsible_pid == Some(pid) {
+                responsible.live = Some(LiveField::NameAndPid);
+            }
+            let mut name = field(texts::NAME, process.display_name().to_owned());
+            name.live = Some(LiveField::Name);
             let user = sys::user_name(process.uid).unwrap_or_else(|| process.uid.to_string());
             let arguments = sys::arguments(pid)
                 .filter(|arguments| !arguments.is_empty())
@@ -662,7 +683,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 SectionData {
                     title: texts::IDENTITY,
                     fields: vec![
-                        field(texts::NAME, process.display_name().to_owned()),
+                        name,
                         number(texts::PID, pid.to_string()),
                         field(texts::APP, app_name),
                         field(
@@ -674,7 +695,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                             project,
                         ),
                         field(texts::PARENT_PROCESS, parent),
-                        field(texts::RESPONSIBLE_PROCESS, responsible),
+                        responsible,
                         field(texts::USER, user),
                         field(
                             texts::EXECUTABLE_PATH,
@@ -1089,7 +1110,7 @@ impl Sheet {
         if new_fields_height > MAX_HEIGHT - BUTTON_AREA {
             self.scroll_to(0.0);
         }
-        self.title_view.setFrameOrigin(NSPoint::new(
+        self.title.setFrameOrigin(NSPoint::new(
             MARGIN,
             new_fields_height - TOP_MARGIN - TITLE_HEIGHT,
         ));
@@ -1184,9 +1205,8 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
     title.setFont(Some(&system_font(15.0, unsafe { NSFontWeightSemibold })));
     title.setTextColor(Some(&NSColor::labelColor()));
     title.setSelectable(true);
-    let title_view = as_view(title);
     placed.push(Placed {
-        view: title_view.clone(),
+        view: as_view(title.clone()),
         x: MARGIN,
         top,
         width: WIDTH - 2.0 * MARGIN,
@@ -1238,7 +1258,9 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
             if field_index > 0 {
                 top += ROW_GAP;
             }
-            let value = value_field(&data.value, data.live.is_some(), data.numeric, mtm);
+            // A live figure fits in a line; a live name may not.
+            let one_line = data.live.is_some() && data.numeric;
+            let value = value_field(&data.value, one_line, data.numeric, mtm);
             if data.prose {
                 value.setLineBreakMode(NSLineBreakMode::ByWordWrapping);
             }
@@ -1429,7 +1451,7 @@ fn build_sheet(controller: &Controller, content: Content, row: Row) -> Sheet {
         document,
         scroll,
         content_view,
-        title_view,
+        title,
         subtitle_view,
         fields_height,
         from_manual,
@@ -1456,11 +1478,11 @@ fn label_field(text: &str, mtm: MainThreadMarker) -> Retained<NSTextField> {
 
 fn value_field(
     text: &str,
-    live: bool,
+    one_line: bool,
     numeric: bool,
     mtm: MainThreadMarker,
 ) -> Retained<NSTextField> {
-    let field = if live {
+    let field = if one_line {
         NSTextField::labelWithString(&NSString::from_str(text), mtm)
     } else {
         NSTextField::wrappingLabelWithString(&NSString::from_str(text), mtm)
@@ -1539,6 +1561,23 @@ mod tests {
         // The engine stops answering, and the sheet is still open.
         state.containers.update(None);
         assert_eq!(shown(&state), MISSING);
+    }
+
+    #[test]
+    fn the_name_of_an_open_sheet_is_the_one_the_table_shows() {
+        let mut state = crate::app::controller::State::new();
+        state.monitor.refresh(Needs::NONE);
+        let pid = std::process::id() as pid_t;
+        let process = state.monitor.process(pid).unwrap();
+        let name = process.display_name();
+        let target = Target::Process {
+            pid,
+            identity: process.identity,
+            start_unix_ns: None,
+        };
+        let shown = |field| live_value(&state, &target, field, '.');
+        assert_eq!(shown(LiveField::Name), name);
+        assert_eq!(shown(LiveField::NameAndPid), format!("{name} (PID {pid})"));
     }
 
     #[test]

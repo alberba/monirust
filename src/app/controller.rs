@@ -116,7 +116,8 @@ struct Shown {
     /// it is shown in, so the cell is rewritten only when the text changes.
     abandoned_age: Option<u64>,
     /// Changes with a project's name, which can gain or lose its folder, and
-    /// with a process's branch.
+    /// with a process's own or its branch: a helper stops being one when the
+    /// process that started it exits.
     name: u64,
 }
 
@@ -443,7 +444,10 @@ impl State {
             abandoned_age: process.abandoned.then(|| {
                 shown_age(sys::now_ns().saturating_sub(process.started_ns) / 1_000_000_000)
             }),
-            name: hash(&self.monitor.shown_branch(process.pid, self.hidden)),
+            name: hash(&(
+                process.display_name(),
+                self.monitor.shown_branch(process.pid, self.hidden),
+            )),
             ..shown
         }
     }
@@ -2754,7 +2758,94 @@ mod tests {
 
     use monirust::containers::{Reading, Usage};
 
-    use super::{State, process_tooltip, shown_age};
+    use monirust::monitor::Needs;
+
+    use super::{Col, Row, Shown, State, process_tooltip, shown_age};
+
+    /// Only [`a_row_is_rewritten_when_its_process_stops_being_a_helper`] and
+    /// the process it starts call this, one time each.
+    #[expect(clippy::disallowed_methods, reason = "no other test here starts one")]
+    fn start(program: &std::path::Path, test: &str) -> std::process::Child {
+        std::process::Command::new(program)
+            .args(["--exact", &format!("app::controller::tests::{test}")])
+            .arg("--ignored")
+            .stdin(if test == "starts_itself" {
+                std::process::Stdio::piped()
+            } else {
+                std::process::Stdio::inherit()
+            })
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("start a copy of this program")
+    }
+
+    #[test]
+    #[ignore = "helper process for the test of a changed name"]
+    fn starts_itself() {
+        let own = std::env::current_exe().expect("own path");
+        let _ = start(&own, "waits_for_input_to_close").wait();
+    }
+
+    #[test]
+    #[ignore = "helper process for the test of a changed name"]
+    fn waits_for_input_to_close() {
+        let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+    }
+
+    /// An invented app that starts itself, whose first process then exits.
+    #[test]
+    fn a_row_is_rewritten_when_its_process_stops_being_a_helper() {
+        let folder = std::env::temp_dir().join(format!("monirust-row-{}", std::process::id()));
+        let program = folder.join("Acme.app/Contents/MacOS/Acme");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let mut first = start(&program, "starts_itself");
+        // Closing it ends the second one, also when this test panics.
+        let input = first.stdin.take();
+        let mut state = State::new();
+        // The process of the invented app beside the first, its cell's text
+        // and what decides whether that is written again.
+        let mut row_named = |wanted: &str| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while std::time::Instant::now() < deadline {
+                state.monitor.refresh(Needs::NONE);
+                let second = state.monitor.processes().find(|process| {
+                    process.pid != first.id() as libc::pid_t
+                        && process.display_name() == wanted
+                        && process
+                            .path
+                            .as_deref()
+                            .is_some_and(|path| path.contains(&*folder.to_string_lossy()))
+                });
+                if let Some(pid) = second.map(|process| process.pid) {
+                    let row = Row::Process(pid);
+                    state.write_text(row, Col::Name);
+                    return Some((pid, state.text.clone(), state.shown(row)));
+                }
+                if wanted == "Acme" {
+                    let _ = first.kill();
+                    let _ = first.wait();
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            None
+        };
+        let helper = row_named("Acme (Helper)");
+        let alone = row_named("Acme");
+        let _ = first.kill();
+        let _ = first.wait();
+        drop(input);
+        let _ = std::fs::remove_dir_all(&folder);
+        let (helper, text, before) = helper.expect("the app started itself");
+        assert_eq!(text, "Acme (Helper)");
+        let (left, text, now) = alone.expect("it outlived the first");
+        assert_eq!((left, text.as_str()), (helper, "Acme"));
+        // Not the whole identity: the first look can come before its `exec`.
+        let unique = |shown: Shown| shown.identity.map(|identity| identity.unique_id);
+        assert_eq!(unique(before), unique(now), "the same process");
+        assert_ne!(before.name, now.name, "its row is not written again");
+    }
 
     #[test]
     fn a_search_finds_containers_only_while_their_row_is_open() {
