@@ -3291,6 +3291,7 @@ mod tests {
     use crate::abandoned::DescriptorKind;
     use crate::lang::{self, Lang};
     use crate::test_support::{self, Stdio};
+    use std::os::fd::AsRawFd;
 
     fn descriptor_kinds(pid: pid_t) -> [DescriptorKind; 3] {
         let descriptors = sys::standard_descriptors(pid);
@@ -5330,21 +5331,27 @@ mod tests {
         std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
         let mut child = crate::test_support::spawn(
             std::process::Command::new(&helper)
-                .args(["--exact", "test_support::sleeper", "--ignored", "--"])
+                .args(["--exact", "test_support::sleeper", "--ignored"])
+                .args(["--test-threads=1", "--"])
                 .args(["--type=gpu-process", "--token=hunter2"])
                 .env("__CFBundleIdentifier", "com.apple.finder")
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped()),
         );
+        let output = child.stdout.as_ref().unwrap().as_raw_fd();
+        let started = test_support::wait_for_test_started(output, "test_support::sleeper");
         drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
         let pid = child.id() as pid_t;
         let mut monitor = Monitor::new();
         monitor.refresh(Needs::NONE);
         monitor.refresh(Needs::NONE);
+        let ended = child.try_wait();
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&folder);
+        assert!(started, "the helper did not start");
+        assert!(matches!(ended, Ok(None)), "the helper ended: {ended:?}");
         let process = monitor.process(pid).unwrap();
         assert_eq!(process.display_name(), "Acme Helper (GPU)");
         assert_eq!(process.web_search_name(), "Acme Helper");
