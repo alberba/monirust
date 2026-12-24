@@ -41,7 +41,8 @@ with the clock speed. The brackets hold the middle half of the samples:
   costs more, or less   the same sign in every run, with zero outside them
   costs the same        under 1 million/s in every run, with zero inside the
                         brackets and neither end beyond 3
-  cannot tell           anything else: measure again
+  cannot tell           anything else: start again with three new runs, and if
+                        they do not agree either, say so
 The median hides a change that only makes the odd costly refresh dearer: for
 that, compare the means of several runs.
 
