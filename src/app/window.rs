@@ -142,7 +142,15 @@ fn center_toolbar_item(toolbar: &NSToolbar, identifier: &NSString) {
     }
 }
 
-pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMarker) -> Ui {
+/// Builds the window. Only one that will `remember_frame` reads and writes its
+/// size and position in the defaults.
+pub fn build(
+    controller: &Controller,
+    view: &View,
+    sort: Sort,
+    remember_frame: bool,
+    mtm: MainThreadMarker,
+) -> Ui {
     let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 560.0));
     // SAFETY: released-when-closed is turned off right below.
     let window = unsafe {
@@ -163,7 +171,9 @@ pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMa
     window.setSubtitle(&ns(texts::SUBTITLE));
     window.setContentMinSize(NSSize::new(MIN_WIDTH, 300.0));
     window.center();
-    window.setFrameAutosaveName(ns_string!("MainWindow"));
+    if remember_frame {
+        window.setFrameAutosaveName(ns_string!("MainWindow"));
+    }
     window.setDelegate(Some(ProtocolObject::from_ref(controller)));
 
     let toolbar = NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), ns_string!("Main"));
@@ -207,7 +217,23 @@ pub fn build(controller: &Controller, view: &View, sort: Sort, mtm: MainThreadMa
         summary: RefCell::new(summary),
     };
     layout_summary(&ui);
+    link_graphs(&ui);
     ui
+}
+
+/// Lets Tab go from the table to the graphs and back. The table keeps the
+/// focus the window opens with.
+fn link_graphs(ui: &Ui) {
+    let bar = ui.summary.borrow();
+    let mut last: &NSView = &ui.outline;
+    for (_, graph) in &bar.graphs {
+        // SAFETY: both views are in the window, and AppKit clears the link
+        // when either goes.
+        unsafe { last.setNextKeyView(Some(graph)) };
+        last = graph;
+    }
+    // SAFETY: as above.
+    unsafe { last.setNextKeyView(Some(&ui.outline)) };
 }
 
 /// Puts the summary panels and graphs of `view` under the table, replacing
@@ -216,9 +242,13 @@ pub fn replace_summary(ui: &Ui, view: &View, mtm: MainThreadMarker) {
     let width = ui.content.bounds().size.width;
     let summary = build_summary(width, view, mtm);
     let old = ui.summary.replace(summary);
+    if old.graphs.iter().any(|(_, graph)| graph.has_focus()) {
+        ui.window.makeFirstResponder(Some(&ui.outline));
+    }
     old.root.removeFromSuperview();
     let root = ui.summary.borrow().root.clone();
     ui.content.addSubview(&root);
+    link_graphs(ui);
 }
 
 /// Re-lays the summary bar after the content width changed.
@@ -369,7 +399,7 @@ pub fn build_summary(width: f64, view: &View, mtm: MainThreadMarker) -> SummaryB
                 NSPoint::new(0.0, SUMMARY_INSET_Y),
                 NSSize::new(0.0, graph_height),
             ),
-            kind.spec(),
+            kind,
             mtm,
         );
         bar.addSubview(&graph);

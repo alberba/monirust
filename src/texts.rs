@@ -165,6 +165,34 @@ texts! {
     NOT_CHARGING = "Not Charging", "No se carga";
     FULLY_CHARGED = "Fully Charged", "Cargada";
 
+    // --- A point of a history graph ---
+    CPU_GRAPH = "CPU history", "Historial de CPU";
+    MEMORY_GRAPH = "Memory pressure history", "Historial de presión de memoria";
+    DISK_GRAPH = "Disk history", "Historial de disco";
+    NETWORK_GRAPH = "Network history", "Historial de red";
+    POWER_GRAPH = "Power history", "Historial de potencia";
+    GRAPH_ROLE = "graph", "gráfica";
+    NO_POINTS = "Nothing recorded yet", "Todavía no hay nada registrado";
+    PRESSURE_NORMAL = "Normal pressure", "Presión normal";
+    PRESSURE_WARNING = "High pressure", "Presión alta";
+    PRESSURE_CRITICAL = "Critical pressure", "Presión crítica";
+    POINT_CPU = "In apps, 100 % is one core. Only what macOS discloses is counted.",
+        "En las apps, 100 % es un núcleo. Solo cuenta lo que macOS deja ver.";
+    POINT_MEMORY = "The ones using the most memory, not necessarily the cause. Only what macOS discloses is counted.",
+        "Las que más memoria usaban, no necesariamente la causa. Solo cuenta lo que macOS deja ver.";
+    POINT_APPS = "Only what macOS discloses is counted.", "Solo cuenta lo que macOS deja ver.";
+    POINT_IDLE = "No app was using any, among what macOS discloses.",
+        "Ninguna app usaba nada, entre lo que macOS deja ver.";
+    POINT_UNDISCLOSED = "macOS did not disclose the figures of the apps.",
+        "macOS no dejó ver los datos de las apps.";
+    POINT_HIDDEN = "The window was out of sight: which apps there were was not saved.",
+        "La ventana no se veía: no se guardó qué apps había.";
+    POINT_ASLEEP = "The Mac was asleep.", "El Mac estaba en reposo.";
+    POINT_BETWEEN = "No reading was taken here: the graph fills it in from the ones around it.",
+        "Aquí no se tomó ninguna medida: la gráfica lo rellena con las de alrededor.";
+    POINT_UNMEASURED = "This moment could not be measured: the graph fills it in from the ones around it.",
+        "Este momento no se pudo medir: la gráfica lo rellena con los de alrededor.";
+
     // --- Toolbar and table ---
     QUIT = "Quit", "Salir";
     QUIT_PROCESS = "Quit Process", "Salir del proceso";
@@ -459,6 +487,9 @@ messages! {
     search_web_for(name) = "Search the Web for “{name}”", "Buscar “{name}” en internet";
     whats_new_in(version) = "What's New in monirust {version}", "Novedades de monirust {version}";
     readable_of(readable, total) = "{readable} of {total}", "{readable} de {total}";
+    point_cpu(percent) = "{percent} % CPU", "{percent} % de CPU";
+    /// Of the disk or the network, both ways added up.
+    point_total(rate) = "{rate} in total", "{rate} en total";
     readable_only(power) = "{power}, readable processes only", "{power}, solo legibles";
     clean_up_label(count) = "Clean Up ({count})", "Limpieza ({count})";
     /// Why a process is marked as abandoned; also its tooltip.

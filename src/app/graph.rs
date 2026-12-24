@@ -1,18 +1,55 @@
 //! One history graph of the bottom panel: an `NSView` that keeps a fixed-size
 //! ring buffer of samples and draws it with `NSBezierPath` once per sample.
+//! Pointing at it, or moving along it with the arrow keys, shows what each
+//! point stands for ([`Panel`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use monirust::history::{
-    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, Slots, capacity_for_width, scale_label,
-    scale_max,
+    GraphSpec, History, Ink, MAX_SERIES, Mode, Reading, SLOT_NS, Slots, capacity_for_width,
+    scale_label, scale_max,
 };
+use monirust::peaks::{Description, Moment};
+use monirust::texts;
+use monirust::views::GraphKind;
 use objc2::rc::Retained;
-use objc2::{DefinedClass, MainThreadOnly, define_class, msg_send};
-use objc2_app_kit::{NSBezierPath, NSColor, NSFont, NSTextField, NSView};
-use objc2_foundation::{MainThreadMarker, NSLocale, NSPoint, NSRect, NSSize, NSString};
+use objc2::{AnyThread, DefinedClass, MainThreadOnly, define_class, msg_send};
+use objc2_app_kit::{
+    NSAccessibility, NSAccessibilityPostNotification, NSAccessibilitySliderRole,
+    NSAccessibilityValueChangedNotification, NSApplication, NSBezierPath, NSColor, NSEvent,
+    NSEventType, NSFont, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView, NSWindow,
+};
+use objc2_foundation::{
+    MainThreadMarker, NSDate, NSDateFormatter, NSDateFormatterStyle, NSLocale, NSPoint, NSRect,
+    NSSize, NSString,
+};
+
+use super::graph_panel::Panel;
+use super::lang::ns;
+
+/// Virtual key codes, the same on every keyboard layout.
+const ESCAPE: u16 = 53;
+const LEFT: u16 = 123;
+const RIGHT: u16 = 124;
+
+/// How a point was picked, which decides what a new sample does to it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Pick {
+    /// The one under the pointer, at this `x`: samples go by under it.
+    Pointer(f64),
+    /// The one this many places from the newest: it goes with its sample.
+    Key(usize),
+}
 
 pub struct Ivars {
+    kind: GraphKind,
+    /// When the newest point was recorded, in seconds as [`NSDate`] counts
+    /// them.
+    recorded_at: Cell<f64>,
+    picked: Cell<Option<Pick>>,
+    /// Places from the newest of the point the panel is about.
+    shown: Cell<Option<usize>>,
+    panel: RefCell<Option<Retained<Panel>>>,
     spec: GraphSpec,
     history: RefCell<History>,
     decimal: char,
@@ -39,11 +76,105 @@ define_class!(
             let _: () = unsafe { msg_send![super(self), viewDidChangeEffectiveAppearance] };
             self.request_display();
         }
+
+        #[unsafe(method(mouseEntered:))]
+        fn mouse_entered(&self, event: &NSEvent) {
+            self.point_at(event);
+        }
+
+        #[unsafe(method(mouseMoved:))]
+        fn mouse_moved(&self, event: &NSEvent) {
+            self.point_at(event);
+        }
+
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            if matches!(self.ivars().picked.get(), Some(Pick::Pointer(_))) {
+                self.close();
+            }
+        }
+
+        /// Only the keyboard brings the focus here: a click would take it
+        /// from the table. AppKit was seen to ask only for the left button; the
+        /// right one is a precaution, as nothing documents it.
+        #[unsafe(method(acceptsFirstResponder))]
+        fn accepts_first_responder(&self) -> bool {
+            NSApplication::sharedApplication(self.mtm())
+                .currentEvent()
+                .is_none_or(|event| {
+                    !matches!(
+                        event.r#type(),
+                        NSEventType::LeftMouseDown | NSEventType::RightMouseDown
+                    )
+                })
+        }
+
+        #[unsafe(method(becomeFirstResponder))]
+        fn become_first_responder(&self) -> bool {
+            self.pick(Pick::Key(0));
+            true
+        }
+
+        #[unsafe(method(resignFirstResponder))]
+        fn resign_first_responder(&self) -> bool {
+            self.close();
+            true
+        }
+
+        #[unsafe(method(keyDown:))]
+        fn key_down(&self, event: &NSEvent) {
+            match event.keyCode() {
+                LEFT => self.step(1),
+                RIGHT => self.step(-1),
+                ESCAPE => self.close(),
+                // SAFETY: forwarding to the superclass implementation.
+                _ => unsafe { msg_send![super(self), keyDown: event] },
+            }
+        }
+
+        #[unsafe(method(drawFocusRingMask))]
+        fn draw_focus_ring_mask(&self) {
+            NSBezierPath::fillRect(self.bounds());
+        }
+
+        #[unsafe(method(focusRingMaskBounds))]
+        fn focus_ring_mask_bounds(&self) -> NSRect {
+            self.bounds()
+        }
+
+        /// The panel is in the window, not in this view.
+        #[unsafe(method(viewWillMoveToWindow:))]
+        fn view_will_move_to_window(&self, window: Option<&NSWindow>) {
+            self.close();
+            // SAFETY: forwarding to the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), viewWillMoveToWindow: window] };
+        }
+
+        /// Worked out only when something asks for it.
+        #[unsafe(method_id(accessibilityValue))]
+        fn accessibility_value(&self) -> Option<Retained<NSString>> {
+            let age = self.ivars().shown.get().unwrap_or(0);
+            let text = self.describe(age).map_or_else(
+                || texts::NO_POINTS.to_string(),
+                |(time, point)| point.spoken(&time),
+            );
+            Some(NSString::from_str(&text))
+        }
+
+        #[unsafe(method(accessibilityPerformIncrement))]
+        fn accessibility_perform_increment(&self) -> bool {
+            self.step_from_voice_over(-1)
+        }
+
+        #[unsafe(method(accessibilityPerformDecrement))]
+        fn accessibility_perform_decrement(&self) -> bool {
+            self.step_from_voice_over(1)
+        }
     }
 );
 
 impl GraphView {
-    pub fn new(frame: NSRect, spec: GraphSpec, mtm: MainThreadMarker) -> Retained<Self> {
+    pub fn new(frame: NSRect, kind: GraphKind, mtm: MainThreadMarker) -> Retained<Self> {
         let capacity = capacity_for_width(frame.size.width);
         let decimal = NSLocale::currentLocale()
             .decimalSeparator()
@@ -58,7 +189,12 @@ impl GraphView {
         peak_label.setTextColor(Some(&NSColor::secondaryLabelColor()));
         peak_label.setHidden(true);
         let this = Self::alloc(mtm).set_ivars(Ivars {
-            spec,
+            kind,
+            recorded_at: Cell::new(0.0),
+            picked: Cell::new(None),
+            shown: Cell::new(None),
+            panel: RefCell::new(None),
+            spec: kind.spec(),
             history: RefCell::new(History::with_capacity(capacity)),
             decimal,
             peak_label,
@@ -67,21 +203,52 @@ impl GraphView {
         let view: Retained<Self> = unsafe { msg_send![super(this), initWithFrame: frame] };
         view.addSubview(&view.ivars().peak_label);
         view.update_peak_label();
+        // SAFETY: the view owns the area and outlives it, and implements the
+        // methods that these options call. The rectangle follows the view.
+        let area = unsafe {
+            NSTrackingArea::initWithRect_options_owner_userInfo(
+                NSTrackingArea::alloc(),
+                NSRect::ZERO,
+                NSTrackingAreaOptions::MouseEnteredAndExited
+                    | NSTrackingAreaOptions::MouseMoved
+                    | NSTrackingAreaOptions::ActiveInActiveApp
+                    | NSTrackingAreaOptions::InVisibleRect,
+                Some(&view),
+                None,
+            )
+        };
+        view.addTrackingArea(&area);
+        view.setAccessibilityElement(true);
+        // SAFETY: reading an AppKit constant.
+        view.setAccessibilityRole(Some(unsafe { NSAccessibilitySliderRole }));
+        view.setAccessibilityRoleDescription(Some(&ns(texts::GRAPH_ROLE)));
+        view.setAccessibilityLabel(Some(&ns(kind.title())));
         view
     }
 
     /// Adds the sample of `slots` to the history and touches nothing on
-    /// screen, unless the graph is hidden for lack of width.
-    pub fn record(&self, slots: Slots, reading: Reading) {
+    /// screen, unless the graph is hidden for lack of width. `moment` is asked
+    /// for only if it is kept.
+    pub fn record(&self, slots: Slots, reading: Reading, moment: impl FnOnce() -> Moment) {
         if self.isHidden() {
             return;
         }
         let capacity = capacity_for_width(self.bounds().size.width);
+        let added = slots.asleep.saturating_add(slots.awake);
+        if added == 0 {
+            return;
+        }
         let mut history = self.ivars().history.borrow_mut();
         if history.capacity() != capacity {
             history.set_capacity(capacity);
         }
-        history.record(slots, reading, self.ivars().spec.asleep);
+        history.record(slots, reading, self.ivars().spec.asleep, moment());
+        let now = NSDate::now().timeIntervalSinceReferenceDate();
+        self.ivars().recorded_at.set(now);
+        if let Some(Pick::Key(age)) = self.ivars().picked.get() {
+            let age = age.saturating_add(added);
+            self.ivars().picked.set(Some(Pick::Key(age)));
+        }
     }
 
     /// Shows what was recorded, with one redraw.
@@ -91,6 +258,7 @@ impl GraphView {
         }
         self.update_peak_label();
         self.request_display();
+        self.follow();
     }
 
     /// Keeps the history to the new width and redraws after a layout change.
@@ -102,6 +270,7 @@ impl GraphView {
         self.ivars().history.borrow_mut().set_capacity(capacity);
         self.update_peak_label();
         self.request_display();
+        self.follow();
     }
 
     /// Shows or hides the graph. A graph that comes back starts empty.
@@ -109,12 +278,175 @@ impl GraphView {
         if active == !self.isHidden() {
             return;
         }
+        self.close();
         self.ivars().history.borrow_mut().clear();
         self.update_peak_label();
         self.setHidden(!active);
         if active {
             self.request_display();
         }
+    }
+
+    /// Whether the keyboard moves along this graph.
+    pub fn has_focus(&self) -> bool {
+        self.window()
+            .and_then(|window| window.firstResponder())
+            .is_some_and(|responder| std::ptr::addr_eq(&raw const *responder, &raw const *self))
+    }
+
+    fn point_at(&self, event: &NSEvent) {
+        let at = self.convertPoint_fromView(event.locationInWindow(), None);
+        self.pick(Pick::Pointer(at.x));
+    }
+
+    /// Moves `older` points back from the one shown, or shows the newest.
+    fn step(&self, older: isize) {
+        let age = match self.ivars().shown.get() {
+            Some(age) => age.saturating_add_signed(older),
+            None => 0,
+        };
+        self.pick(Pick::Key(age));
+        // SAFETY: the element is this view, and the name an AppKit constant.
+        unsafe { NSAccessibilityPostNotification(self, NSAccessibilityValueChangedNotification) };
+    }
+
+    /// VoiceOver can move along a graph without its having the focus, which
+    /// is what closes the panel later.
+    fn step_from_voice_over(&self, older: isize) -> bool {
+        if !self.has_focus()
+            && let Some(window) = self.window()
+        {
+            window.makeFirstResponder(Some(self));
+        }
+        self.step(older);
+        true
+    }
+
+    /// Shows the panel of a point, and does nothing if it is the one shown.
+    fn pick(&self, pick: Pick) {
+        if self.ivars().picked.replace(Some(pick)).is_none() {
+            self.close_others();
+        }
+        if self.picked_age() != self.ivars().shown.get() {
+            self.refresh_panel();
+            self.request_display();
+        }
+    }
+
+    /// Leaves this as the only graph of its bar with a point picked: their
+    /// panels would lie over each other.
+    fn close_others(&self) {
+        // SAFETY: the superview is alive, as this view is in it.
+        let Some(bar) = (unsafe { self.superview() }) else {
+            return;
+        };
+        for view in &bar.subviews() {
+            if let Some(graph) = view.downcast_ref::<GraphView>()
+                && !std::ptr::eq(graph, self)
+            {
+                graph.close();
+            }
+        }
+    }
+
+    /// Places from the newest of the point picked, which can no longer be
+    /// there.
+    fn picked_age(&self) -> Option<usize> {
+        let history = self.ivars().history.borrow();
+        let last = history.len().checked_sub(1)?;
+        match self.ivars().picked.get()? {
+            Pick::Pointer(x) => age_at(x, self.bounds().size.width, history.len()),
+            Pick::Key(age) => Some(age.min(last)),
+        }
+    }
+
+    /// Keeps the panel right after the graph changed under it.
+    fn follow(&self) {
+        // Leaving the app or being covered does not always say that the
+        // pointer is gone.
+        if matches!(self.ivars().picked.get(), Some(Pick::Pointer(_))) && !self.has_pointer() {
+            self.close();
+        } else {
+            self.refresh_panel();
+        }
+    }
+
+    /// Brings the panel in line with the point picked, if there is one.
+    fn refresh_panel(&self) {
+        let ivars = self.ivars();
+        if ivars.picked.get().is_none() {
+            return;
+        }
+        let age = self.picked_age();
+        if let Some(old) = ivars.panel.take() {
+            old.removeFromSuperview();
+        }
+        ivars.shown.set(age);
+        let Some(age) = age else {
+            return;
+        };
+        if let Some(Pick::Key(_)) = ivars.picked.get() {
+            ivars.picked.set(Some(Pick::Key(age)));
+        }
+        let Some(content) = self.window().and_then(|window| window.contentView()) else {
+            return;
+        };
+        let Some((time, point)) = self.describe(age) else {
+            return;
+        };
+        let panel = Panel::new(&time, &point, self.mtm());
+        let bounds = self.bounds();
+        let graph = self.convertRect_toView(bounds, Some(&content));
+        panel.place(
+            graph.origin.x + line_at(age, bounds.size.width),
+            graph.origin.y,
+            graph.origin.y + graph.size.height,
+            content.bounds().size.width,
+        );
+        content.addSubview(&panel);
+        *ivars.panel.borrow_mut() = Some(panel);
+    }
+
+    fn has_pointer(&self) -> bool {
+        self.window().is_some_and(|window| {
+            let at = window.mouseLocationOutsideOfEventStream();
+            let at = self.convertPoint_fromView(at, None);
+            NSApplication::sharedApplication(self.mtm()).isActive()
+                && self.mouse_inRect(at, self.bounds())
+        })
+    }
+
+    fn close(&self) {
+        let ivars = self.ivars();
+        ivars.picked.set(None);
+        if let Some(panel) = ivars.panel.take() {
+            panel.removeFromSuperview();
+        }
+        if ivars.shown.take().is_some() {
+            self.request_display();
+        }
+    }
+
+    /// The time of a point and what it says.
+    fn describe(&self, age: usize) -> Option<(String, Description)> {
+        let ivars = self.ivars();
+        let history = ivars.history.borrow();
+        let index = history.len().checked_sub(age + 1)?;
+        let point = Description::new(
+            ivars.kind,
+            history.get(index)?,
+            history.moment(index)?,
+            ivars.decimal,
+        );
+        let seconds = age as f64 * (SLOT_NS / 1_000_000_000) as f64;
+        let date =
+            NSDate::dateWithTimeIntervalSinceReferenceDate(ivars.recorded_at.get() - seconds);
+        let time = NSDateFormatter::localizedStringFromDate_dateStyle_timeStyle(
+            &date,
+            NSDateFormatterStyle::NoStyle,
+            NSDateFormatterStyle::MediumStyle,
+        );
+        Some((time.to_string(), point))
     }
 
     /// Shows the formatted top of a [`Scale::PeakOfHistory`] graph in a small
@@ -226,7 +558,40 @@ impl GraphView {
             }
         }
         draw_border(bounds);
+        if let Some(age) = self.ivars().shown.get() {
+            draw_line(line_at(age, width), height);
+        }
     }
+}
+
+/// The point drawn at `x` in a graph `width` points wide with `len` of them,
+/// as places from the newest. There is none before the first sample.
+fn age_at(x: f64, width: f64, len: usize) -> Option<usize> {
+    let last = len.checked_sub(1)?;
+    let age = (width - x).max(0.0).ceil() as usize;
+    let age = age.saturating_sub(1);
+    // A fractional width leaves less than a point before the oldest.
+    if age > last && width - x >= len as f64 + 1.0 {
+        return None;
+    }
+    Some(age.min(last))
+}
+
+/// The middle of the column of a point.
+fn line_at(age: usize, width: f64) -> f64 {
+    (width - age as f64 - 0.5).max(0.5)
+}
+
+fn draw_line(x: f64, height: f64) {
+    let line = NSBezierPath::bezierPath();
+    line.moveToPoint(NSPoint::new(x, 0.0));
+    line.lineToPoint(NSPoint::new(x, height));
+    line.setLineWidth(1.0);
+    let dashes = [3.0, 2.0];
+    // SAFETY: AppKit copies the two lengths, which live through the call.
+    unsafe { line.setLineDash_count_phase(dashes.as_ptr(), 2, 0.0) };
+    NSColor::labelColor().setStroke();
+    line.stroke();
 }
 
 /// Subtle semantic fill behind the series so the graph area stays visible
@@ -555,7 +920,12 @@ mod tests {
             awake: 5,
         };
         for _ in 0..5 {
-            history.record(hidden, Reading::new(&[0.5], 0), Asleep::Zero);
+            history.record(
+                hidden,
+                Reading::new(&[0.5], 0),
+                Asleep::Zero,
+                Moment::Hidden,
+            );
         }
         for _ in 0..10 {
             history.push(Reading::new(&[0.5], 0));
@@ -583,5 +953,23 @@ mod tests {
                 (4.0, 0.0, 0.6, 2),
             ],
         );
+    }
+
+    #[test]
+    fn the_pointer_and_the_line_agree_on_the_point() {
+        for width in [100.0, 113.75] {
+            for len in [1, 40, 100] {
+                for age in 0..len {
+                    let x = line_at(age, width);
+                    assert_eq!(age_at(x, width, len), Some(age), "{age} of {len}");
+                }
+            }
+        }
+        assert_eq!(age_at(100.0, 100.0, 5), Some(0));
+        assert_eq!(age_at(99.01, 100.0, 5), Some(0));
+        assert_eq!(age_at(98.9, 100.0, 5), Some(1));
+        assert_eq!(age_at(20.0, 100.0, 5), None);
+        assert_eq!(age_at(0.0, 113.75, 113), Some(112));
+        assert_eq!(age_at(50.0, 100.0, 0), None);
     }
 }

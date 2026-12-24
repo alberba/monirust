@@ -218,7 +218,7 @@ pub fn run(args: &[String]) -> i32 {
                 }
             }
             objects.push(Json::object([
-                ("name", Json::string(&group.name)),
+                ("name", Json::string(&*group.name)),
                 ("kind", Json::string(kind_id(group.kind()))),
                 (
                     "bundle",

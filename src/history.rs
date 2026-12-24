@@ -5,6 +5,7 @@
 //! module holds the UI-free part so tests cover the buffer and so other views
 //! (Disk, Network, Energy) can describe their own series.
 
+use crate::peaks::Moment;
 use crate::sys::Clock;
 
 /// Time each graph point stands for, in nanoseconds.
@@ -244,10 +245,18 @@ pub fn capacity_for_width(width: f64) -> usize {
     width.floor() as usize
 }
 
+/// A sample and where it comes from, in one place so that they cannot come
+/// apart.
+#[derive(Debug, Clone, Default)]
+struct Sample {
+    reading: Reading,
+    moment: Moment,
+}
+
 /// A fixed-capacity ring buffer of samples, oldest first when iterated.
 #[derive(Debug, Clone, Default)]
 pub struct History {
-    samples: Vec<Reading>,
+    samples: Vec<Sample>,
     next: usize,
     len: usize,
 }
@@ -255,7 +264,7 @@ pub struct History {
 impl History {
     pub fn with_capacity(capacity: usize) -> Self {
         History {
-            samples: vec![Reading::default(); capacity],
+            samples: vec![Sample::default(); capacity],
             next: 0,
             len: 0,
         }
@@ -276,6 +285,8 @@ impl History {
     pub fn clear(&mut self) {
         self.next = 0;
         self.len = 0;
+        // Lets go of the names of the apps.
+        self.samples.fill(Sample::default());
     }
 
     /// Changes how many samples fit, keeping the newest ones in order.
@@ -285,12 +296,12 @@ impl History {
             return;
         }
         let keep = self.len.min(capacity);
-        let mut samples = vec![Reading::default(); capacity];
+        let mut samples = vec![Sample::default(); capacity];
         if old_capacity > 0 && keep > 0 {
             let oldest = (self.next + old_capacity - self.len) % old_capacity;
             let skip = self.len - keep;
             for (offset, slot) in samples.iter_mut().take(keep).enumerate() {
-                *slot = self.samples[(oldest + skip + offset) % old_capacity];
+                *slot = std::mem::take(&mut self.samples[(oldest + skip + offset) % old_capacity]);
             }
         }
         self.next = if capacity == 0 { 0 } else { keep % capacity };
@@ -299,12 +310,16 @@ impl History {
     }
 
     /// Adds `sample` as the newest one, dropping the oldest if full.
-    pub fn push(&mut self, sample: Reading) {
+    pub fn push(&mut self, reading: Reading) {
+        self.push_from(reading, Moment::default());
+    }
+
+    fn push_from(&mut self, reading: Reading, moment: Moment) {
         let capacity = self.samples.len();
         if capacity == 0 {
             return;
         }
-        self.samples[self.next] = sample;
+        self.samples[self.next] = Sample { reading, moment };
         self.next = (self.next + 1) % capacity;
         if self.len < capacity {
             self.len += 1;
@@ -315,8 +330,9 @@ impl History {
     /// gaps, which the graph bridges from the previous value. Sleep shown as
     /// [`Asleep::Zero`] is the zero baseline, like any time with no history,
     /// and the reading then holds since the wake: bridging from zero would
-    /// invent a ramp.
-    pub fn record(&mut self, slots: Slots, reading: Reading, asleep: Asleep) {
+    /// invent a ramp. `moment` goes with the reading alone, but what leads to
+    /// one taken out of sight was out of sight too.
+    pub fn record(&mut self, slots: Slots, reading: Reading, asleep: Asleep, moment: Moment) {
         // More than the buffer holds would only push itself out.
         let capacity = self.capacity();
         let gap = Reading::no_value(reading.ink);
@@ -324,25 +340,45 @@ impl History {
             Asleep::Zero if slots.asleep > 0 => (Reading::default(), reading),
             _ => (gap, gap),
         };
+        let hidden = moment == Moment::Hidden;
+        let filled = if hidden {
+            Moment::HiddenBetween
+        } else {
+            Moment::Between
+        };
         for _ in 0..slots.asleep.min(capacity) {
-            self.push(sleep);
+            self.push_from(sleep, Moment::Asleep);
         }
         for _ in 1..slots.awake.min(capacity) {
-            self.push(earlier);
+            self.push_from(earlier, filled.clone());
         }
         if slots.awake > 0 {
-            self.push(reading);
+            let moment = match reading.gap {
+                true if hidden => Moment::HiddenBetween,
+                true => Moment::Unmeasured,
+                false => moment,
+            };
+            self.push_from(reading, moment);
         }
     }
 
-    /// The sample `index` places from the oldest, if it exists.
-    pub fn get(&self, index: usize) -> Option<Reading> {
+    fn sample(&self, index: usize) -> Option<&Sample> {
         if index >= self.len || self.samples.is_empty() {
             return None;
         }
         let capacity = self.samples.len();
         let oldest = (self.next + capacity - self.len) % capacity;
-        Some(self.samples[(oldest + index) % capacity])
+        Some(&self.samples[(oldest + index) % capacity])
+    }
+
+    /// The sample `index` places from the oldest, if it exists.
+    pub fn get(&self, index: usize) -> Option<Reading> {
+        self.sample(index).map(|sample| sample.reading)
+    }
+
+    /// Where that sample comes from.
+    pub fn moment(&self, index: usize) -> Option<&Moment> {
+        self.sample(index).map(|sample| &sample.moment)
     }
 
     /// Samples from oldest to newest.
@@ -632,31 +668,41 @@ mod tests {
     #[test]
     fn record_fills_every_slot_once() {
         let mut history = History::with_capacity(8);
-        history.record(slots(0, 1), sample(1.0), Asleep::Zero);
-        history.record(slots(0, 3), sample(4.0), Asleep::Zero);
+        history.record(slots(0, 1), sample(1.0), Asleep::Zero, Moment::Hidden);
+        history.record(slots(0, 3), sample(4.0), Asleep::Zero, Moment::Hidden);
         let gaps: Vec<_> = history.iter().map(|reading| reading.gap).collect();
         assert_eq!(gaps, [false, true, true, false]);
         assert_eq!(values(&history), [1.0, 0.0, 0.0, 4.0]);
-        history.record(slots(0, 0), sample(9.0), Asleep::Zero);
+        history.record(slots(0, 0), sample(9.0), Asleep::Zero, Moment::Hidden);
         assert_eq!(history.len(), 4, "no point is due");
 
         // Asleep reads zero, then the figure holds since the wake.
-        history.record(slots(2, 2), sample(6.0), Asleep::Zero);
+        history.record(slots(2, 2), sample(6.0), Asleep::Zero, Moment::Hidden);
         assert_eq!(values(&history), [1.0, 0.0, 0.0, 4.0, 0.0, 0.0, 6.0, 6.0]);
         assert!(history.iter().skip(3).all(|reading| !reading.gap));
 
         // A night asleep costs no more than one buffer.
-        history.record(slots(usize::MAX, 1), sample(3.0), Asleep::Zero);
+        history.record(
+            slots(usize::MAX, 1),
+            sample(3.0),
+            Asleep::Zero,
+            Moment::Hidden,
+        );
         assert_eq!(values(&history), [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0]);
-        history.record(slots(0, usize::MAX), sample(5.0), Asleep::Zero);
+        history.record(
+            slots(0, usize::MAX),
+            sample(5.0),
+            Asleep::Zero,
+            Moment::Hidden,
+        );
         assert_eq!(history.iter().filter(|reading| !reading.gap).count(), 1);
     }
 
     #[test]
     fn sleep_can_be_a_gap() {
         let mut history = History::with_capacity(8);
-        history.record(slots(0, 1), sample(60.0), Asleep::Gap);
-        history.record(slots(3, 2), sample(50.0), Asleep::Gap);
+        history.record(slots(0, 1), sample(60.0), Asleep::Gap, Moment::Hidden);
+        history.record(slots(3, 2), sample(50.0), Asleep::Gap, Moment::Hidden);
         let recorded: Vec<_> = history
             .iter()
             .map(|reading| (!reading.gap).then_some(reading.values[0]))
@@ -699,5 +745,86 @@ mod tests {
         assert!(history.is_empty());
         history.set_capacity(2);
         assert!(history.is_empty());
+    }
+
+    #[test]
+    fn each_point_says_where_it_comes_from() {
+        let mut history = History::with_capacity(8);
+        let slots = |asleep, awake| Slots { asleep, awake };
+        history.record(slots(0, 1), sample(1.0), Asleep::Zero, Moment::Hidden);
+        history.record(slots(2, 2), sample(2.0), Asleep::Zero, Moment::Hidden);
+        let seen = Moment::Seen(Default::default());
+        history.record(
+            slots(0, 1),
+            Reading::no_value(0),
+            Asleep::Zero,
+            seen.clone(),
+        );
+        history.record(slots(0, 1), sample(3.0), Asleep::Zero, seen.clone());
+        let moments: Vec<_> = (0..8).filter_map(|i| history.moment(i)).collect();
+        assert_eq!(
+            moments,
+            [
+                &Moment::Hidden,
+                &Moment::Asleep,
+                &Moment::Asleep,
+                &Moment::HiddenBetween,
+                &Moment::Hidden,
+                &Moment::Unmeasured,
+                &seen,
+            ]
+        );
+        history.record(
+            slots(0, 1),
+            Reading::no_value(0),
+            Asleep::Zero,
+            Moment::Hidden,
+        );
+        history.record(slots(0, 3), sample(4.0), Asleep::Zero, seen.clone());
+        let moments: Vec<_> = (4..8).filter_map(|i| history.moment(i)).collect();
+        assert_eq!(
+            moments,
+            [
+                &Moment::HiddenBetween,
+                &Moment::Between,
+                &Moment::Between,
+                &seen
+            ]
+        );
+    }
+
+    #[test]
+    fn moments_stay_with_their_samples_through_wraps_resizes_and_resets() {
+        // Even samples were read with the window hidden.
+        let moment = |value: usize| match value % 2 {
+            0 => Moment::Hidden,
+            _ => Moment::Seen(Default::default()),
+        };
+        let one = Slots {
+            asleep: 0,
+            awake: 1,
+        };
+        let mut history = History::with_capacity(5);
+        for step in 1..200usize {
+            history.record(one, sample(step as f32), Asleep::Zero, moment(step));
+            match step % 37 {
+                5 => history.set_capacity(9),
+                11 => history.set_capacity(3),
+                17 => history.set_capacity(0),
+                19 => history.set_capacity(6),
+                29 => history.clear(),
+                _ => {}
+            }
+            for index in 0..history.len() {
+                let value = history.get(index).unwrap().values[0] as usize;
+                assert_eq!(history.moment(index), Some(&moment(value)), "step {step}");
+            }
+            assert_eq!(history.moment(history.len()), None);
+        }
+    }
+
+    #[test]
+    fn a_point_takes_no_more_than_the_pull_request_says() {
+        assert!(size_of::<Sample>() <= 88, "{}", size_of::<Sample>());
     }
 }

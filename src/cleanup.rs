@@ -135,7 +135,7 @@ fn process_item(
     let name = process.display_name().to_owned();
     Item {
         owner: group
-            .map(|group| group.name.clone())
+            .map(|group| group.name.to_string())
             .filter(|group| *group != name),
         memory: process.memory,
         why,
@@ -841,7 +841,7 @@ mod tests {
         // Only the orphan is listed, so nothing else is quit if this fails.
         let app = Item {
             subject: Subject::App {
-                name: group.name.clone(),
+                name: group.name.to_string(),
                 bundle: group.key.bundle().expect("an app").to_owned(),
                 members: vec![Process {
                     pid: orphan.pid,

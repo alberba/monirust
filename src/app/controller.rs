@@ -27,6 +27,7 @@ use monirust::lang::Text;
 use monirust::monitor::{
     Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary,
 };
+use monirust::peaks::{Moment, Top};
 use monirust::sys::{self, Identity};
 use monirust::texts;
 use monirust::views::{self, Counts, View};
@@ -1013,16 +1014,7 @@ define_class!(
             let mtm = self.mtm();
             prefs::migrate_legacy_columns();
             let index = prefs::selected_view();
-            let view = &views::VIEWS[index];
-            let sort = prefs::load_sort(view);
-            {
-                let mut state = self.ivars().state.borrow_mut();
-                state.view_index = index;
-                state.sort = sort;
-                state.reset_summary();
-            }
-            let ui = window::build(self, view, sort, mtm);
-            let _ = self.ivars().ui.set(ui);
+            self.build_window(index, true);
             // Show the window before the first refresh, so any source that
             // exists only while the window is visible sees it as visible.
             let ui = self.ui();
@@ -1491,6 +1483,22 @@ impl Controller {
         unsafe { msg_send![super(this), init] }
     }
 
+    /// Builds the window on the view at `index`, without showing it.
+    /// `remember_frame` is for [`window::build`]; the tests leave nothing
+    /// behind.
+    pub fn build_window(&self, index: usize, remember_frame: bool) {
+        let view = &views::VIEWS[index];
+        let sort = prefs::load_sort(view);
+        {
+            let mut state = self.ivars().state.borrow_mut();
+            state.view_index = index;
+            state.sort = sort;
+            state.reset_summary();
+        }
+        let ui = window::build(self, view, sort, remember_frame, self.mtm());
+        let _ = self.ivars().ui.set(ui);
+    }
+
     pub fn ui(&self) -> &Ui {
         self.ivars().ui.get().expect("window is built at launch")
     }
@@ -1658,7 +1666,7 @@ impl Controller {
     }
 
     /// Samples from the regular timer and appends one point to each graph.
-    fn refresh_from_timer(&self) {
+    pub fn refresh_from_timer(&self) {
         self.refresh_sample(true, false);
     }
 
@@ -1977,7 +1985,7 @@ impl Controller {
         else {
             return;
         };
-        self.record_history(&summary);
+        self.record_history(&summary, None);
         if std::env::var_os("MONIRUST_DEBUG").is_some() {
             eprintln!("hidden sample in {:?}", started.elapsed());
         }
@@ -1985,13 +1993,18 @@ impl Controller {
 
     /// Adds `summary` to every graph of the view, over the time since the
     /// last recorded sample. A graph whose source is stale records a gap, so
-    /// the graphs stay column-aligned.
-    fn record_history(&self, summary: &Summary) {
+    /// the graphs stay column-aligned. `monitor` has the apps of this same
+    /// sample; without it, only the machine's counters were read.
+    fn record_history(&self, summary: &Summary, monitor: Option<&Monitor>) {
         let mut timeline = self.ivars().timeline.get();
         let slots = timeline.advance(sys::clock());
         self.ivars().timeline.set(timeline);
         for (kind, graph) in &self.ui().summary.borrow().graphs {
-            graph.record(slots, kind.reading(summary));
+            graph.record(slots, kind.reading(summary), || {
+                monitor.map_or(Moment::Hidden, |monitor| {
+                    Moment::Seen(Top::read(*kind, monitor))
+                })
+            });
         }
     }
 
@@ -2135,7 +2148,7 @@ impl Controller {
         }
         // Only the regular timer adds to the history of the graphs.
         if record_history {
-            self.record_history(&summary);
+            self.record_history(&summary, Some(&state.monitor));
             window::show_graph_history(&bar);
         }
     }

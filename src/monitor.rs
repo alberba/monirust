@@ -226,7 +226,8 @@ impl TrackedProcess {
 pub struct TrackedGroup {
     pub id: GroupId,
     pub key: Key,
-    pub name: String,
+    /// Shared with the points of the history graphs that remember it.
+    pub name: Rc<str>,
     pub members: Vec<pid_t>,
     /// Sums over the readable members.
     pub cpu: f32,
@@ -1350,7 +1351,7 @@ impl Monitor {
                         id,
                         TrackedGroup {
                             id,
-                            name: key.name(),
+                            name: key.name().into(),
                             key,
                             members: Vec::new(),
                             cpu: 0.0,
@@ -3088,7 +3089,7 @@ mod tests {
         let process = monitor.process(orphan.pid).expect("orphan tracked");
         let group = monitor.group(process.group).expect("its group exists");
         assert_eq!(group.kind(), Kind::App);
-        assert_eq!(group.name, "Finder");
+        assert_eq!(&*group.name, "Finder");
         assert_eq!(process.bundle_id.as_deref(), Some("com.apple.finder"));
         assert!(!process.abandoned, "stdout is a file");
     }
@@ -3108,7 +3109,7 @@ mod tests {
         let process = monitor.process(orphan.pid).expect("orphan tracked");
         assert!(process.abandoned);
         let group = monitor.group(process.group).expect("its group exists");
-        assert_eq!(group.name, "Finder");
+        assert_eq!(&*group.name, "Finder");
         assert!(monitor.abandoned_count(Hidden::default()) >= 1);
         let mut abandoned = Vec::new();
         monitor.abandoned(Hidden::default(), &mut abandoned);
@@ -3593,7 +3594,7 @@ mod tests {
         );
         let names: Vec<_> = ids
             .iter()
-            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .map(|&id| monitor.group(id).unwrap().name.as_ref())
             .collect();
         assert_eq!(
             names,
@@ -3607,7 +3608,7 @@ mod tests {
         );
         let names: Vec<_> = ids
             .iter()
-            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .map(|&id| monitor.group(id).unwrap().name.as_ref())
             .collect();
         assert_eq!(names[..3], ["Brave Browser", "Safari", "Terminal"]);
         // Processes inside Terminal sort by the same network figures; the
@@ -4121,7 +4122,7 @@ mod tests {
         monitor.visible_groups(sort, &Filter::default(), Hidden::default(), &mut ids);
         let names: Vec<_> = ids
             .iter()
-            .map(|&id| monitor.group(id).unwrap().name.as_str())
+            .map(|&id| monitor.group(id).unwrap().name.as_ref())
             .collect();
         // Brave Browser and node both read 0.00 W, so they keep name order.
         assert_eq!(
@@ -4346,7 +4347,7 @@ mod tests {
             id,
             TrackedGroup {
                 id,
-                name: key.name(),
+                name: key.name().into(),
                 key,
                 members: members.to_vec(),
                 cpu: 0.0,
@@ -4585,7 +4586,7 @@ mod tests {
         let mut ids = Vec::new();
         monitor.visible_groups(Sort::default(), filter, hidden, &mut ids);
         ids.into_iter()
-            .map(|id| monitor.group(id).unwrap().name.clone())
+            .map(|id| monitor.group(id).unwrap().name.to_string())
             .collect()
     }
 
@@ -4724,7 +4725,7 @@ mod tests {
             );
             let names: Vec<_> = groups
                 .iter()
-                .map(|&id| monitor.group(id).unwrap().name.as_str())
+                .map(|&id| monitor.group(id).unwrap().name.as_ref())
                 .collect();
             assert_eq!(&names[..2], ["Brave Browser", "Terminal"], "{column:?}");
             let values: Vec<_> = groups
@@ -4807,7 +4808,7 @@ mod tests {
             );
             let names: Vec<_> = groups
                 .iter()
-                .map(|&id| monitor.group(id).unwrap().name.as_str())
+                .map(|&id| monitor.group(id).unwrap().name.as_ref())
                 .collect();
             assert_eq!(&names[..2], expected, "{column:?}");
             let values: Vec<_> = groups

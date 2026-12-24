@@ -24,7 +24,7 @@ Points, on a 4-point rhythm where AppKit does not decide for us.
 - A row is 20 high, close to Activity Monitor.
 - The bottom panel is 84 high, which fits four lines of 11 pt text beside a 60 pt graph.
 
-Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none.
+Corner radii, shadows and borders are whatever AppKit draws for the window, sheet, toolbar and search field. We add none but the border and corner of the panel of a graph's point, which lies over the table without a shadow.
 
 ## Iconography
 

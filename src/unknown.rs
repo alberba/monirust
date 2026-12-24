@@ -207,7 +207,7 @@ pub fn find(
                     Some(ProcessFinding {
                         process: member(pid)?,
                         path: monitor.process(pid)?.path.clone(),
-                        group: group.name.clone(),
+                        group: group.name.to_string(),
                         reasons: reasons.clone(),
                     })
                 }));
@@ -225,7 +225,7 @@ pub fn find(
         let mut pids = group.members.clone();
         pids.sort_unstable();
         apps.push(AppFinding {
-            name: group.name.clone(),
+            name: group.name.to_string(),
             bundle: bundle.to_owned(),
             signature,
             memory: group.readable_memory(),

@@ -47,7 +47,7 @@ Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look
 | [projects](docs/design/projects.md) | Repositories, branches, guarded folders | `src/project.rs`, `src/monitor.rs` |
 | [macos-areas](docs/design/macos-areas.md) | Areas, explanations, system manual | `src/known.rs`, `src/known/`, `src/manual.rs` |
 | [containers](docs/design/containers.md) | OrbStack's containers | `src/containers.rs`, `src/containers/`, `src/app/containers.rs` |
-| [graphs](docs/design/graphs.md) | What each graph draws | `src/history.rs`, `src/app/graph.rs` |
+| [graphs](docs/design/graphs.md) | What each graph draws, and what its points say | `src/history.rs`, `src/app/graph.rs`, `src/peaks.rs`, `src/app/graph_panel.rs` |
 | [graph-time](docs/design/graph-time.md) | When graphs are fed, also while hidden | `src/background.rs`, `src/history.rs`, `src/monitor.rs`, `src/app/controller.rs` |
 | [quitting](docs/design/quitting.md) | Quit, Quit and Reopen | `src/app/quit.rs`, `src/terminate.rs`, `src/app/reopen.rs`, `src/reopen.rs` |
 | [clean-up](docs/design/clean-up.md) | Leftovers, Unknown, Startup, abandoned processes | `src/app/clean_up.rs`, `src/cleanup.rs`, `src/abandoned.rs`, `src/app/ignored.rs`, `src/candidates.rs`, `src/unknown.rs`, `src/startup.rs`, `src/launch_items.rs`, `src/launch_control.rs`, `src/plist.rs` |

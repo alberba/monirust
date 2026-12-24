@@ -19,6 +19,8 @@ The battery comes from the public IOPowerSources API, read once per sample. Its 
 
 In every view that shows a process count (All's Counts panel and CPU's Processes panel), while a filter hides rows an indented **Hidden:** line appears under the count it belongs to; All's Apps line gains one when whole app groups are hidden. Hidden processes include Apple-signed members hidden inside an otherwise visible Apple app group; Hidden apps counts only app groups hidden entirely. The panels keep their labels and figures top-aligned as lines are added. The whole-machine figures stay as they are; the counts still total every row.
 
+Tab goes from the table to the graphs of the view, and on to the search field. The table keeps the focus the window opens with.
+
 ## Menu bar
 
 Standard key equivalents throughout; the current view is checked in the View menu, and the two hide options are checked while on.

@@ -5,6 +5,7 @@ mod clean_up;
 mod containers;
 mod controller;
 mod graph;
+mod graph_panel;
 mod ignored;
 mod info;
 mod lang;

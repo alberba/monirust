@@ -46,7 +46,7 @@ fn name_in(state: &State, row: Row) -> Option<String> {
             .monitor
             .group(id)
             .filter(|group| group.kind() != Kind::System)
-            .map(|group| group.name.clone()),
+            .map(|group| group.name.to_string()),
         // The name of a project or a container is private: it is never sent.
         Row::Project(_) | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => None,
         Row::Process(pid) | Row::Holder(pid) => state
