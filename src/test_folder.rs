@@ -79,14 +79,27 @@ pub fn make(parent: &Path) -> (PathBuf, File) {
             Err(error) => panic!("{}: {error}", path.display()),
         }
     };
-    let folder = open(&path).expect("open the new folder");
-    // Another run can hold it for a moment, to see that it has no mark.
-    lock(&folder, 0).expect("lock the new folder");
-    // SAFETY: an open descriptor, a C string and an empty value.
-    let marked =
-        unsafe { libc::fsetxattr(folder.as_raw_fd(), MARK.as_ptr(), std::ptr::null(), 0, 0, 0) };
-    assert_eq!(marked, 0, "mark: {}", io::Error::last_os_error());
+    let folder = claim(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
     (path, folder)
+}
+
+/// Locks and marks a new folder. One that cannot be is removed: without the
+/// mark, no later run would.
+pub fn claim(path: &Path) -> io::Result<File> {
+    let claimed = open(path).and_then(|folder| {
+        // Another run can hold it for a moment, to see that it has no mark.
+        lock(&folder, 0)?;
+        let (file, name) = (folder.as_raw_fd(), MARK.as_ptr());
+        // SAFETY: an open descriptor, a C string and an empty value.
+        match unsafe { libc::fsetxattr(file, name, std::ptr::null(), 0, 0, 0) } {
+            0 => Ok(folder),
+            _ => Err(io::Error::last_os_error()),
+        }
+    });
+    if claimed.is_err() {
+        let _ = fs::remove_dir(path);
+    }
+    claimed
 }
 
 /// Removes the folders of tests in `parent` that nobody uses any more.

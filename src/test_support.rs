@@ -73,6 +73,17 @@ fn a_folder_goes_with_its_test_also_when_it_fails() {
 }
 
 #[test]
+fn a_new_folder_that_cannot_be_used_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = TestFolder::new();
+    let closed = parent.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(crate::test_folder::claim(&closed).is_err());
+    assert!(!closed.exists());
+}
+
+#[test]
 fn only_folders_of_tests_that_ended_are_leftovers() {
     use crate::test_folder::{is_leftover, make, open, remove_leftovers};
     use std::fs;
