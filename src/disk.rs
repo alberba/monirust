@@ -3,6 +3,7 @@
 //! own.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use crate::launch_items::is_apple_cryptex;
@@ -16,7 +17,11 @@ pub fn may_read(path: &str) -> bool {
         || project::can_read(path)
         || leads_to_macos(path)
         || in_known_mount(path, &sys::mounts(), &project::can_read, &|path| {
-            path.is_symlink()
+            fs::symlink_metadata(path).map_or_else(
+                // What cannot be told could be one.
+                |error| error.kind() != ErrorKind::NotFound,
+                |metadata| metadata.is_symlink(),
+            )
         })
 }
 
@@ -43,7 +48,7 @@ pub fn may_read_icon(path: &str) -> bool {
             let mut names = vec!["PkgInfo".to_owned(), "Assets.car".to_owned()];
             if let Some(info) = plist::read(Path::new(&info)) {
                 names.extend(declared_icons(&info));
-            } else if Path::new(&info).exists() {
+            } else if !matches!(Path::new(&info).try_exists(), Ok(false)) {
                 // It could name anything.
                 return false;
             }
@@ -79,17 +84,22 @@ fn may_read_named(folder: &str, names: &[String]) -> bool {
     if !may_read(folder) || !paths.all(|path| path.to_str().is_some_and(may_read)) {
         return false;
     }
-    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    entries
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_symlink()))
-        .filter(|entry| {
-            let file = entry.file_name().to_string_lossy().to_lowercase();
-            // The disk ignores case.
-            names
-                .iter()
-                .any(|name| file.starts_with(&name.to_lowercase()))
-        })
-        .all(|entry| entry.path().to_str().is_some_and(may_read))
+    let mut entries = match fs::read_dir(folder) {
+        Ok(entries) => entries,
+        // Its files can be opened by name also when it cannot be listed.
+        Err(error) => return error.kind() == ErrorKind::NotFound,
+    };
+    entries.all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let file = entry.file_name().to_string_lossy().to_lowercase();
+        // The disk ignores case.
+        let is_named = names
+            .iter()
+            .any(|name| file.starts_with(&name.to_lowercase()));
+        !is_named
+            || entry.file_type().is_ok_and(|kind| !kind.is_symlink())
+            || entry.path().to_str().is_some_and(may_read)
+    })
 }
 
 /// Whether `path` is where only Apple can put anything: a framework of macOS,
@@ -201,7 +211,7 @@ pub(crate) fn resolve(folder: &Path, target: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
     use crate::test_support::{REFUSED_APP, Scratch};
@@ -299,6 +309,15 @@ mod tests {
         fs::remove_dir_all(format!("{resources}/Contents/Resources")).unwrap();
         symlink("/dev", format!("{resources}/Contents/Resources")).unwrap();
         assert!(!may_read_icon(&resources), "the folder of the icons");
+        let unlisted = app("unlisted");
+        let resources = format!("{unlisted}/Contents/Resources");
+        symlink("/dev/null", format!("{resources}/Assets.car")).unwrap();
+        let set_mode = |mode| fs::set_permissions(&resources, fs::Permissions::from_mode(mode));
+        set_mode(0o311).unwrap();
+        let cleared = may_read_icon(&unlisted);
+        // So that the folder can be removed.
+        set_mode(0o755).unwrap();
+        assert!(!cleared, "a folder that cannot be listed");
         // Another file of the app is no icon.
         symlink("/dev/null", format!("{whole}/Contents/Resources/Other")).unwrap();
         assert!(may_read_icon(&whole));

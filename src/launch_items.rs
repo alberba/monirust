@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::disk;
@@ -247,9 +248,16 @@ pub(crate) fn may_read_user_agents(home: &str) -> bool {
         (&home, "Library", "LaunchAgents"),
         (&library, "LaunchAgents", ""),
     ] {
-        if let Ok(target) = std::fs::read_link(folder.join(name)) {
-            return disk::resolve(folder, &target)
-                .is_some_and(|target| target.join(rest).to_str().is_some_and(disk::may_read));
+        match std::fs::read_link(folder.join(name)) {
+            Ok(target) => {
+                return disk::resolve(folder, &target)
+                    .is_some_and(|target| target.join(rest).to_str().is_some_and(disk::may_read));
+            }
+            // Not a link, or not there.
+            Err(error) if matches!(error.kind(), ErrorKind::InvalidInput | ErrorKind::NotFound) => {
+            }
+            // It could be one.
+            Err(_) => return false,
         }
     }
     true
@@ -949,6 +957,18 @@ mod tests {
             let found = discover_in(&root.path(home), &[Scope::UserAgent]);
             assert_eq!(found.len(), count, "{home}");
         }
+
+        // Without a way in, nobody can tell whether it is a link.
+        use std::os::unix::fs::PermissionsExt;
+        let library = root.path("five/Library");
+        std::fs::create_dir_all(&library).unwrap();
+        let set_mode = |mode| {
+            std::fs::set_permissions(&library, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o600);
+        let cleared = may_read_user_agents(&root.path("five"));
+        set_mode(0o755);
+        assert!(!cleared);
     }
 
     #[test]
