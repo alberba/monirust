@@ -187,14 +187,9 @@ pub fn can_replace_bundle(bundle: &Path) -> bool {
 
 /// The writable `.app` bundle around `executable`, if there is one.
 pub fn replaceable_bundle(executable: &Path) -> Option<PathBuf> {
-    replaceable_where(executable, disk::may_read)
-}
-
-/// Replacing a bundle reads and writes the folder it is in, so `may_read` is
-/// asked first.
-fn replaceable_where(executable: &Path, may_read: impl Fn(&str) -> bool) -> Option<PathBuf> {
     let bundle = enclosing_app(executable)?;
-    let may_read = bundle.to_str().is_some_and(may_read);
+    // Replacing it reads and writes the folder it is in.
+    let may_read = bundle.to_str().is_some_and(disk::may_read);
     (may_read && can_replace_bundle(&bundle)).then_some(bundle)
 }
 
@@ -383,8 +378,13 @@ mod tests {
             replaceable_bundle(&bundle.join("Contents/MacOS/monirust")),
             Some(bundle.clone())
         );
+        // The same one, by a path through another volume.
+        let real = bundle.canonicalize().unwrap();
+        let away = Path::new("/System/Cryptexes/App/../../../../..");
+        let away = away.join(real.strip_prefix("/").unwrap());
+        assert!(can_replace_bundle(&away));
         assert_eq!(
-            replaceable_where(&bundle.join("Contents/MacOS/monirust"), |_| false),
+            replaceable_bundle(&away.join("Contents/MacOS/monirust")),
             None,
             "where macOS could ask for access"
         );

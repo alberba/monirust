@@ -11,7 +11,8 @@ use std::iter;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
-use crate::{disk, plist, texts};
+use crate::disk::{self, BUNDLE_FOLDERS, BUNDLE_ROOTS, DECLARATIONS};
+use crate::{plist, texts};
 
 /// Who signed the code at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,19 +115,6 @@ fn classify_with(path: &str, may_read: &dyn Fn(&str) -> bool) -> Option<Signatur
     Some(read(path))
 }
 
-/// Folders, inside a bundle, that can hold its declaration, its loose
-/// signature or its executable. The first is the bundle itself.
-const FOLDERS: [&str; 5] = [
-    "",
-    "Contents",
-    "Resources",
-    "Support Files",
-    "Support Files/Executables",
-];
-
-/// What declares a bundle, the most specific first.
-const DECLARATIONS: [&str; 2] = ["Info-macos.plist", "Info.plist"];
-
 const EXECUTABLE_KEYS: [&str; 3] = [
     "CFBundleExecutable-macos",
     "CFBundleExecutable",
@@ -149,14 +137,12 @@ impl Parts<'_> {
     fn judge(&self, path: &Path) -> Option<()> {
         let bundle = bundle_of(path)?;
         let own_name = bundle.file_stem().and_then(|name| name.to_str());
-        // An iPhone app is wrapped in another folder, and a framework keeps
-        // its versions apart.
-        for inner in ["", "WrappedBundle", "Versions/Current"] {
+        for inner in BUNDLE_ROOTS {
             let Some(root) = self.reach(bundle, inner)? else {
                 continue;
             };
             let mut folders = Vec::new();
-            for folder in FOLDERS {
+            for folder in BUNDLE_FOLDERS {
                 folders.extend(self.reach(&root, folder)?);
             }
             let mut names: Vec<String> = own_name.map(str::to_owned).into_iter().collect();

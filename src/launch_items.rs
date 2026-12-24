@@ -237,8 +237,12 @@ fn machine_plists_in(folder: &str) -> Vec<PathBuf> {
 
 /// Whether the launch agents of the user whose home is `home` may be read. They
 /// are in a folder macOS does not guard, although `Library` holds others it
-/// does, so what counts is where a link in its place leads.
+/// does, so what counts is where the home and a link in its place lead. In a
+/// home on another volume there is nothing that may be read.
 pub(crate) fn may_read_user_agents(home: &str) -> bool {
+    if !disk::may_read(home) {
+        return false;
+    }
     let Ok(home) = Path::new(home).canonicalize() else {
         // Nothing to read.
         return true;
@@ -957,6 +961,13 @@ mod tests {
             let found = discover_in(&root.path(home), &[Scope::UserAgent]);
             assert_eq!(found.len(), count, "{home}");
         }
+
+        // The home itself: above it, the parent of `Library` again.
+        let above = Path::new(REFUSED_AGENTS).ancestors().nth(2).unwrap();
+        symlink(above, root.path("six")).unwrap();
+        let folder = root.path("six/Library/LaunchAgents");
+        assert!(std::fs::read_dir(folder).unwrap().count() > 0);
+        assert!(discover_in(&root.path("six"), &[Scope::UserAgent]).is_empty());
 
         // Without a way in, nobody can tell whether it is a link.
         use std::os::unix::fs::PermissionsExt;

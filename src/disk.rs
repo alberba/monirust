@@ -16,49 +16,93 @@ pub fn may_read(path: &str) -> bool {
     is_part_of_macos(path)
         || project::can_read(path)
         || leads_to_macos(path)
-        || in_known_mount(path, &sys::mounts(), &project::can_read, &|path| {
-            fs::symlink_metadata(path).map_or_else(
-                // What cannot be told could be one.
-                |error| error.kind() != ErrorKind::NotFound,
-                |metadata| metadata.is_symlink(),
-            )
-        })
+        || in_simulator(path, &sys::mounts(), &could_be_link)
 }
 
-/// Where a bundle can keep its declaration: an app, one without `Contents`, an
-/// older one, and one for iPad.
-const FOLDERS: [&str; 4] = ["Contents", ".", "Resources", "WrappedBundle"];
+/// Where a bundle can keep its own folders: itself, the app for iPad that it
+/// wraps, and the version of a framework in use.
+pub(crate) const BUNDLE_ROOTS: [&str; 3] = ["", "WrappedBundle", "Versions/Current"];
+
+/// Folders, in each of those, that can hold the declaration of a bundle, its
+/// loose signature, its executable or its icons.
+pub(crate) const BUNDLE_FOLDERS: [&str; 5] = [
+    "",
+    "Contents",
+    "Resources",
+    "Support Files",
+    "Support Files/Executables",
+];
+
+/// What declares a bundle, the most specific first.
+pub(crate) const DECLARATIONS: [&str; 2] = ["Info-macos.plist", "Info.plist"];
 
 /// Whether AppKit can read what the bundle at `path` declares: it follows any
 /// link inside.
 pub fn may_read_declaration(path: &str) -> bool {
-    FOLDERS
-        .iter()
-        .all(|folder| may_read(&format!("{path}/{folder}/Info.plist")))
+    declarations(path).is_some()
+}
+
+/// The folders of the bundle at `path` and the files in them that declare it.
+/// `None` if any of those files leads to where the disk may not be read.
+fn declarations(path: &str) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
+    // Those of `inside` that could be in `folder`.
+    let reach = |folder: &Path, inside: &[&str]| -> Option<Vec<PathBuf>> {
+        let paths = inside.iter().map(|name| match *name {
+            "" => folder.to_owned(),
+            name => folder.join(name),
+        });
+        let mut found = Vec::new();
+        for path in paths {
+            path.to_str().is_some_and(may_read).then_some(())?;
+            if !matches!(path.try_exists(), Ok(false)) {
+                found.push(path);
+            }
+        }
+        Some(found)
+    };
+    let mut folders = Vec::new();
+    for root in reach(Path::new(path), &BUNDLE_ROOTS)? {
+        folders.extend(reach(&root, &BUNDLE_FOLDERS)?);
+    }
+    let mut files = Vec::new();
+    for folder in &folders {
+        files.extend(reach(folder, &DECLARATIONS)?);
+    }
+    Some((folders, files))
 }
 
 /// The same for the icon of the app at `path`. AppKit opens `PkgInfo` itself
 /// and leaves the rest to another process of macOS, which follows links too.
+/// Every link beside them counts, as the disk takes many spellings for a name.
 pub fn may_read_icon(path: &str) -> bool {
-    may_read_declaration(path)
-        && may_read(&format!("{path}/Icon\r"))
-        && FOLDERS.iter().all(|folder| {
-            let folder = format!("{path}/{folder}");
-            let info = format!("{folder}/Info.plist");
-            let mut names = vec!["PkgInfo".to_owned(), "Assets.car".to_owned()];
-            if let Some(info) = plist::read(Path::new(&info)) {
-                names.extend(declared_icons(&info));
-            } else if !matches!(Path::new(&info).try_exists(), Ok(false)) {
-                // It could name anything.
-                return false;
-            }
-            [folder.clone(), format!("{folder}/Resources")]
-                .iter()
-                .all(|folder| may_read_named(folder, &names))
-        })
+    let Some((mut folders, files)) = declarations(path) else {
+        return false;
+    };
+    let mut named = Vec::new();
+    for file in files {
+        // One we cannot read could name anything.
+        let Some(info) = plist::read(&file) else {
+            return false;
+        };
+        named.extend(declared_icons(&info));
+    }
+    // A name can be a path that leaves the bundle without a link.
+    named.retain(|name| name.contains('/'));
+    folders.extend(
+        folders
+            .clone()
+            .iter()
+            .map(|folder| folder.join("Resources")),
+    );
+    folders.iter().all(|folder| {
+        let may_read = |path: &Path| path.to_str().is_some_and(may_read);
+        may_read(folder)
+            && named.iter().all(|name| may_read(&folder.join(name)))
+            && may_read_links(folder)
+    })
 }
 
-/// The files that `info` names as icons, often without their ending.
+/// The files that `info` names as icons.
 fn declared_icons(info: &plist::Dictionary) -> Vec<String> {
     let mut names: Vec<String> = info.string("CFBundleIconFile").into_iter().collect();
     names.extend(info.string_array("CFBundleIconFiles").unwrap_or_default());
@@ -69,36 +113,21 @@ fn declared_icons(info: &plist::Dictionary) -> Vec<String> {
         let files = primary.and_then(|icon| icon.string_array("CFBundleIconFiles"));
         names.extend(files.unwrap_or_default());
     }
-    names.retain(|name| !name.is_empty());
     names
 }
 
-/// Whether every file in `folder` called like one of `names`, whatever its size
-/// and ending, can be read.
-fn may_read_named(folder: &str, names: &[String]) -> bool {
-    // A name can be a path that leaves the bundle without a link.
-    let mut paths = names
-        .iter()
-        .filter(|name| name.contains('/'))
-        .map(|name| Path::new(folder).join(name));
-    if !may_read(folder) || !paths.all(|path| path.to_str().is_some_and(may_read)) {
-        return false;
-    }
+/// Whether every link in `folder`, which may be read, can be followed.
+fn may_read_links(folder: &Path) -> bool {
     let mut entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
         // Its files can be opened by name also when it cannot be listed.
         Err(error) => return error.kind() == ErrorKind::NotFound,
     };
     entries.all(|entry| {
-        let Ok(entry) = entry else { return false };
-        let file = entry.file_name().to_string_lossy().to_lowercase();
-        // The disk ignores case.
-        let is_named = names
-            .iter()
-            .any(|name| file.starts_with(&name.to_lowercase()));
-        !is_named
-            || entry.file_type().is_ok_and(|kind| !kind.is_symlink())
-            || entry.path().to_str().is_some_and(may_read)
+        entry.is_ok_and(|entry| {
+            entry.file_type().is_ok_and(|kind| !kind.is_symlink())
+                || entry.path().to_str().is_some_and(may_read)
+        })
     })
 }
 
@@ -138,53 +167,41 @@ fn linked_to_macos(path: &Path) -> Option<bool> {
     Some(is_part_of_macos(target.join(rest.as_path()).to_str()?))
 }
 
-/// Whether `path` is in one of two places that macOS mounts by itself, neither
-/// of them a disk of the user's. No link in them is followed.
-///
-/// - The runtime of a simulator, in a folder only the system writes to.
-/// - An app downloaded and not yet moved, which runs from a mirror of its
-///   bundle (App Translocation). What is read is the bundle, so that is what is
-///   judged: in Downloads it is as guarded as ever.
-fn in_known_mount(
-    path: &str,
-    mounts: &[Mount],
-    can_read: &dyn Fn(&str) -> bool,
-    is_link: &dyn Fn(&Path) -> bool,
-) -> bool {
+/// Whether `path` is in the runtime of a simulator: a volume that macOS mounts
+/// by itself, in a folder only the system writes to. No link in it is followed.
+fn in_simulator(path: &str, mounts: &[Mount], could_be_link: &dyn Fn(&Path) -> bool) -> bool {
     let path = Path::new(path);
     if path.components().any(|part| part == Component::ParentDir) {
         return false;
     }
+    // The disk ignores case, so another volume inside counts in any.
+    let lower = path.to_string_lossy().to_lowercase();
     let mount = mounts
         .iter()
-        .filter(|mount| path.starts_with(&mount.on))
+        .filter(|mount| Path::new(&lower).starts_with(mount.on.to_lowercase()))
         .max_by_key(|mount| mount.on.len());
-    let Some(mount) = mount.filter(|mount| mount.read_only && mount.hidden) else {
+    let Some(mount) = mount.filter(|mount| {
+        mount.on.starts_with("/Library/Developer/CoreSimulator/")
+            && mount.kind == "apfs"
+            && mount.read_only
+            && mount.hidden
+    }) else {
         return false;
     };
-    let Ok(inside) = path.strip_prefix(&mount.on) else {
-        return false;
-    };
-    let no_link = |root: &Path, inside: &Path| {
-        let mut at = root.to_owned();
+    let mut at = PathBuf::from(&mount.on);
+    path.strip_prefix(&mount.on).is_ok_and(|inside| {
         inside.components().all(|name| {
             at.push(name);
-            !is_link(&at)
+            !could_be_link(&at)
         })
-    };
-    if mount.kind == "apfs" && mount.on.starts_with("/Library/Developer/CoreSimulator/") {
-        return no_link(Path::new(&mount.on), inside);
-    }
-    let is_mirror = mount.kind == "nullfs"
-        && mount.on.starts_with("/private/var/folders/")
-        && mount.on.contains("/AppTranslocation/");
-    let source = Path::new(&mount.from);
-    // The mirror shows the bundle as `d/<name>`.
-    let shown = source.file_name().map(|name| Path::new("d").join(name));
-    let Some(inside) = shown.and_then(|shown| inside.strip_prefix(shown).ok()) else {
-        return false;
-    };
-    is_mirror && source.join(inside).to_str().is_some_and(can_read) && no_link(source, inside)
+    })
+}
+
+fn could_be_link(path: &Path) -> bool {
+    fs::symlink_metadata(path).map_or_else(
+        |error| error.kind() != ErrorKind::NotFound,
+        |metadata| metadata.is_symlink(),
+    )
 }
 
 /// Where a link in `folder`, a path without links, leads. `None` when its text
@@ -269,9 +286,17 @@ mod tests {
         for (index, inside) in [
             "Contents",
             "Contents/Info.plist",
+            "Contents/Info-macos.plist",
             "Info.plist",
+            "Info-macos.plist",
             "Resources",
+            "Resources/Info-macos.plist",
+            "Support Files",
+            "Support Files/Info.plist",
+            "Support Files/Info-macos.plist",
+            "Versions/Current",
             "WrappedBundle",
+            "WrappedBundle/Info.plist",
         ]
         .iter()
         .enumerate()
@@ -279,6 +304,7 @@ mod tests {
             let app = app(&format!("declares{index}"));
             let link = format!("{app}/{inside}");
             let _ = fs::rename(&link, root.path(&format!("old{index}")));
+            fs::create_dir_all(Path::new(&link).parent().unwrap()).unwrap();
             symlink("/dev", &link).unwrap();
             assert!(!may_read_declaration(&app), "{inside}");
             assert!(!may_read_icon(&app), "{inside}");
@@ -318,8 +344,24 @@ mod tests {
         // So that the folder can be removed.
         set_mode(0o755).unwrap();
         assert!(!cleared, "a folder that cannot be listed");
-        // Another file of the app is no icon.
-        symlink("/dev/null", format!("{whole}/Contents/Resources/Other")).unwrap();
+        let specific = app("specific");
+        let info =
+            "<plist><dict><key>CFBundleIconFile</key><string>/dev/null</string></dict></plist>";
+        fs::write(format!("{specific}/Contents/Info-macos.plist"), info).unwrap();
+        assert!(!may_read_icon(&specific), "named in the other declaration");
+        // The disk finds one spelling of an accent by the other.
+        let accent = app("accent");
+        let info =
+            "<plist><dict><key>CFBundleIconFile</key><string>Caf\u{e9}</string></dict></plist>";
+        fs::write(format!("{accent}/Contents/Info.plist"), info).unwrap();
+        symlink(
+            "/dev/null",
+            format!("{accent}/Contents/Resources/Cafe\u{301}"),
+        )
+        .unwrap();
+        assert!(!may_read_icon(&accent));
+        // A link that stays inside the app is no reason to refuse.
+        symlink("Info.plist", format!("{whole}/Contents/Same")).unwrap();
         assert!(may_read_icon(&whole));
         let app = app("finder");
         symlink("/dev/null", format!("{app}/Icon\r")).unwrap();
@@ -339,37 +381,26 @@ mod tests {
     }
 
     #[test]
-    fn what_macos_mounts_by_itself_is_told_from_a_disk() {
-        let simulator = "/Library/Developer/CoreSimulator/Volumes/iOS_1";
-        let mirror = "/private/var/folders/ab/cd/X/AppTranslocation/12-34";
-        let mount = |on: &str, from: &str, kind: &str| Mount {
+    fn the_runtime_of_a_simulator_is_told_from_a_disk() {
+        let volume = "/Library/Developer/CoreSimulator/Volumes/iOS_1";
+        let mount = |on: &str, kind: &str| Mount {
             on: on.to_owned(),
-            from: from.to_owned(),
             kind: kind.to_owned(),
             read_only: true,
             hidden: true,
         };
         let known = |path: &str, mounts: &[Mount]| {
-            let root = mount("/", "/dev/disk3s1", "apfs");
-            let mounts = [&[root], mounts].concat();
-            in_known_mount(
-                path,
-                &mounts,
-                &|path| !path.contains("/Downloads/"),
-                &|path| path.ends_with("link"),
-            )
+            let mounts = [&[mount("/", "apfs")], mounts].concat();
+            in_simulator(path, &mounts, &|path| path.ends_with("link"))
         };
-
-        let runtime = [mount(simulator, "/dev/disk9s1", "apfs")];
-        let app = format!("{simulator}/Runtime/Applications/Acme.app");
+        let runtime = [mount(volume, "apfs")];
+        let app = format!("{volume}/Runtime/Applications/Acme.app");
         assert!(known(&app, &runtime));
         assert!(!known(&app, &[]), "nothing is mounted there");
         assert!(!known(&format!("{app}/link/x"), &runtime));
         assert!(!known(&format!("{app}/../x"), &runtime));
-        assert!(!known(
-            "/Volumes/Backup/Acme.app",
-            &[mount("/Volumes/Backup", "/dev/disk9s1", "apfs")]
-        ));
+        let disk = [mount("/Volumes/Backup", "apfs")];
+        assert!(!known("/Volumes/Backup/Acme.app", &disk));
         for change in [
             |mount: &mut Mount| mount.read_only = false,
             |mount: &mut Mount| mount.hidden = false,
@@ -379,39 +410,11 @@ mod tests {
             change(&mut mounts[0]);
             assert!(!known(&app, &mounts), "{mounts:?}");
         }
-        let inner = mount(&format!("{simulator}/Runtime"), "/dev/disk8s1", "hfs");
-        assert!(
-            !known(&app, &[runtime[0].clone(), inner]),
-            "another disk inside"
-        );
-
-        let app = format!("{mirror}/d/Acme.app/Contents/Info.plist");
-        let of = |source: &str| [mount(mirror, source, "nullfs")];
-        assert!(known(&app, &of("/Users/alice/Desk/Acme.app")));
-        assert!(
-            !known(&app, &of("/Users/alice/Downloads/Acme.app")),
-            "judged by its source"
-        );
-        assert!(
-            !known(&app, &of("/Users/alice/Desk/Other.app")),
-            "not that app"
-        );
-        assert!(!known(&app, &of("/dev/disk9s1")));
-        assert!(!known(
-            &app,
-            &[mount(mirror, "/Users/alice/Desk/Acme.app", "apfs")]
-        ));
-        assert!(!known(
-            &format!("{mirror}/d/Acme.app/link"),
-            &of("/Users/alice/Desk/Acme.app")
-        ));
-        let other = "/private/var/folders/ab/cd/T/12-34";
-        let mounts = [mount(other, "/Users/alice/Desk/Acme.app", "nullfs")];
-        assert!(!known(&format!("{other}/d/Acme.app"), &mounts));
-        assert!(!known(
-            "/mnt/d/Acme.app",
-            &[mount("/mnt", "/Users/alice/Desk/Acme.app", "nullfs")]
-        ));
+        for inner in ["Runtime", "runtime"] {
+            let inner = mount(&format!("{volume}/{inner}"), "hfs");
+            let mounts = [runtime[0].clone(), inner];
+            assert!(!known(&app, &mounts), "another disk inside");
+        }
     }
 
     #[test]

@@ -622,8 +622,6 @@ pub fn path_on_disk(folder: &str) -> Option<String> {
 pub struct Mount {
     /// The folder where it is.
     pub on: String,
-    /// The device or, for a mirror of a folder, that folder.
-    pub from: String,
     /// The kind of file system, such as `apfs`.
     pub kind: String,
     pub read_only: bool,
@@ -660,7 +658,6 @@ pub fn mounts() -> Vec<Mount> {
             let has = |flag: c_int| mount.f_flags & flag as u32 != 0;
             Mount {
                 on: text(&mount.f_mntonname),
-                from: text(&mount.f_mntfromname),
                 kind: text(&mount.f_fstypename),
                 read_only: has(libc::MNT_RDONLY),
                 hidden: has(libc::MNT_DONTBROWSE),
@@ -1777,7 +1774,7 @@ mod tests {
         let system = find("/");
         assert!(system.read_only && !system.hidden && system.kind == "apfs");
         let data = find(DATA_VOLUME);
-        assert!(!data.read_only && data.hidden && data.from.starts_with("/dev/"));
+        assert!(!data.read_only && data.hidden);
         assert_eq!(mount_points().len(), mounts.len());
     }
 
