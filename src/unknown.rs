@@ -7,7 +7,7 @@
 
 use libc::pid_t;
 
-use crate::group::{Kind, is_system_path};
+use crate::group::Kind;
 use crate::lang::Text;
 use crate::monitor::{Monitor, Needs, TrackedGroup};
 use crate::signature::Signature;
@@ -93,25 +93,22 @@ pub fn app_reasons(bundle: &str, signature: &Signature) -> Vec<Reason> {
     reasons
 }
 
-/// The same when its signature was not read. What macOS keeps where only it can
-/// write, such as Safari on a volume of its own, is not suspicious for that.
+/// The same when its signature was not read. Its location goes first, as it says
+/// more. What macOS keeps on a volume of its own, such as Safari, is not
+/// suspicious for being unread.
 pub fn unread_reasons(path: &str) -> Vec<Reason> {
-    let mut reasons = Vec::new();
+    let mut reasons = location_reasons(path);
     if !is_macos_own(path) {
         reasons.push(Reason::SignatureNotChecked);
     }
-    reasons.extend(location_reasons(path));
     reasons
 }
 
-/// Judged from the text alone, which in a launch item anyone can write: it may
-/// have `..`, or the data volume in another case.
+/// Only the exact spelling the kernel gives: in a launch item anyone can write
+/// the path, and the disk takes many others for the same place.
 fn is_macos_own(path: &str) -> bool {
-    let data = crate::sys::DATA_VOLUME;
-    let in_data = path
-        .get(..data.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(data));
-    is_system_path(path) && !in_data && !path.split('/').any(|name| name == "..")
+    path.starts_with("/System/Volumes/Preboot/Cryptexes/")
+        && !path.split('/').any(|name| name == "..")
 }
 
 fn signature_reasons(signature: &Signature) -> Vec<Reason> {
@@ -317,13 +314,18 @@ mod tests {
         );
         assert_eq!(
             unread_reasons("/Users/alice/Downloads/Sealed.app"),
-            [Reason::SignatureNotChecked, Reason::DownloadsDirectory]
+            [Reason::DownloadsDirectory, Reason::SignatureNotChecked]
         );
         let own = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Browser.app";
         assert!(unread_reasons(own).is_empty());
         for path in [
             "/System/Volumes/Data/opt/tool",
             "/System/volumes/data/opt/tool",
+            "/System//Volumes/Data/opt/tool",
+            "/System/./Volumes/Data/opt/tool",
+            "/System/Volume\u{17f}/Data/opt/tool",
+            "/System/Volumes/Preboot/Cryptexes/../../Data/opt/tool",
+            "/System/Volumes/Preboot/other/tool",
             "/System/Library/../../opt/tool",
         ] {
             assert!(

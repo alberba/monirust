@@ -680,20 +680,16 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::test_folder::TestFolder;
 
     struct TempHome {
-        root: PathBuf,
+        root: TestFolder,
     }
 
     impl TempHome {
         fn new() -> Self {
-            static NEXT: AtomicU64 = AtomicU64::new(0);
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
-                "monirust-launch-control-{}-{id}",
-                std::process::id()
-            ));
+            let root = TestFolder::new();
             fs::create_dir_all(root.join("Library/LaunchAgents")).expect("create fake home");
             TempHome { root }
         }
@@ -704,12 +700,6 @@ mod tests {
 
         fn text(&self) -> &str {
             self.root.to_str().expect("utf-8 temp home")
-        }
-    }
-
-    impl Drop for TempHome {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
         }
     }
 
