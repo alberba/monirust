@@ -18,6 +18,11 @@ reached a review.
   changing what it declares.
 - **What is unknown is not safe.** A state that could not be read is shown as
   unknown and allows no action. "Not seen" and "gone" are different answers.
+  An error is not an absence: when a link, a folder or a file cannot be read,
+  only "not found" says that nothing is there.
+- **Open exactly what was cleared.** A check returns the path it walked, and the
+  caller opens that one. A path changed as text after the check has not been
+  checked.
 
 ## Text from outside
 
@@ -63,3 +68,15 @@ identifiers and exit codes, and add new ones beside them.
 - Add files by name and read `git diff --stat` against the base before pushing:
   a file nobody meant to touch has already been deleted that way.
 - State what was not tried, and what is a deduction, apart from what was seen.
+
+## Reviews
+
+- A finding is a **must fix** when it is a wrong result that someone can reach, a
+  loss in ordinary use, or a broken rule of this repository. The rest is
+  **optional**.
+- When a function shows a second gap of the same kind, ask for the rule that
+  closes them all, not for one more case.
+- Publish it as a comment review, since GitHub refuses an approval of one's own
+  pull request: the verdict first, then each finding on its line.
+- A later review starts from the threads of the earlier ones: whether each
+  finding is closed, then what changed since.
