@@ -92,8 +92,8 @@ impl SignatureCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert(&mut self, path: &str, signature: Signature) {
-        self.entries.insert(path.to_owned(), Some(signature));
+    pub(crate) fn insert(&mut self, path: &str, signature: impl Into<Option<Signature>>) {
+        self.entries.insert(path.to_owned(), signature.into());
     }
 }
 
@@ -111,10 +111,16 @@ fn classify_with(path: &str, may_read: &dyn Fn(&str) -> bool) -> Option<Signatur
     Some(read(path))
 }
 
-/// Whether `path` is in the part of macOS that nobody can change. Some of its
-/// frameworks lead to another of its own volumes, which never asks for access.
+/// Whether `path` is in a framework of macOS, which nobody can change. Some lead
+/// to another of its own volumes, which never asks for access. Not the rest of
+/// `/System/Library`: a few of its folders are on the data volume.
 fn is_sealed(path: &str) -> bool {
-    path.starts_with("/System/Library/") && !path.split('/').any(|name| name == "..")
+    let folders = [
+        "/System/Library/Frameworks/",
+        "/System/Library/PrivateFrameworks/",
+    ];
+    folders.iter().any(|folder| path.starts_with(folder))
+        && !path.split('/').any(|name| name == "..")
 }
 
 /// Folders, inside a bundle, that can hold its declaration, its loose
@@ -239,7 +245,12 @@ fn bundle_of(path: &Path) -> Option<&Path> {
     }
     let folder = path.parent()?;
     if folder.ends_with("MacOS") {
-        return Some(folder.parent()?.parent().unwrap_or(folder));
+        // `Contents` or, in the old layout, `Support Files/Executables`.
+        let mut contents = folder.parent()?;
+        if contents.ends_with("Executables") {
+            contents = contents.parent()?;
+        }
+        return Some(contents.parent().unwrap_or(folder));
     }
     Some(folder)
 }
@@ -720,6 +731,17 @@ mod tests {
     }
 
     #[test]
+    fn an_executable_in_the_old_layout_is_read_with_its_bundle() {
+        let bundle = Bundle::new("old");
+        let program = "Support Files/Executables/MacOS/Tool";
+        fs::create_dir_all(bundle.at("Support Files/Executables/MacOS")).unwrap();
+        fs::copy("/bin/ls", bundle.at(program)).unwrap();
+        assert_eq!(bundle.classify(program), Some(Signature::Apple));
+        bundle.link_out("Contents");
+        assert_eq!(bundle.classify(program), None);
+    }
+
+    #[test]
     fn a_declared_executable_cannot_leave_the_bundle() {
         let bundle = Bundle::new("declared");
         let declaration = "App.app/Contents/Info.plist";
@@ -748,7 +770,9 @@ mod tests {
         let refuse = |_: &str| false;
         let webkit = "/System/Library/Frameworks/WebKit.framework";
         assert!(classify_with(webkit, &refuse).is_some());
-        assert!(!is_sealed("/System/Library/../Volumes/Data/App.app"));
+        for other in ["Frameworks/../../Volumes/Data/App.app", "Caches/App.app"] {
+            assert!(!is_sealed(&format!("/System/Library/{other}")), "{other}");
+        }
     }
 
     #[test]

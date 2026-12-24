@@ -18,7 +18,8 @@ Usage: monirust-cli unknown [--json]
 
 Finds:
   - processes that belong neither to an app nor to macOS (standalone groups);
-  - apps that are unsigned or signed ad hoc;
+  - apps that are unsigned or signed ad hoc, or whose signature could not be
+    read without following a link where macOS could ask for access;
   - apps running from a temporary directory, a Downloads directory or a hidden
     directory.
 
@@ -26,6 +27,7 @@ Each finding lists every reason it was flagged:
   not_in_app_or_macos  process belongs neither to an app nor to macOS
   unsigned             app is not code signed
   ad_hoc               app is signed ad hoc
+  signature_not_checked  signature could not be read: nothing is known of it
   temporary_directory  app runs from /tmp, /var/folders or similar
   downloads_directory  app runs from a Downloads directory
   hidden_directory     app runs from a hidden directory (a dotfile directory)
@@ -33,7 +35,8 @@ Each finding lists every reason it was flagged:
 JSON (--json), schema_version 1:
   unknown[]  kind \"process\": token, pid, name, path, group, start_time,
                               memory_bytes, reasons[]
-             kind \"app\":     name, bundle, signature{kind,name,team},
+             kind \"app\":     name, bundle, signature{kind,name,team} or null when
+                              it was not read,
                               memory_bytes, reasons[], processes[]
              signature.kind is apple|developer_id|app_store|ad_hoc|unsigned.
 

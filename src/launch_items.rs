@@ -300,6 +300,9 @@ impl Reason {
             Reason::MissingProgram => texts::PROGRAM_MISSING,
             Reason::Unknown(UnknownReason::Unsigned) => texts::PROGRAM_UNSIGNED,
             Reason::Unknown(UnknownReason::AdHoc) => texts::PROGRAM_AD_HOC,
+            Reason::Unknown(UnknownReason::SignatureNotChecked) => {
+                texts::PROGRAM_SIGNATURE_NOT_CHECKED
+            }
             Reason::Unknown(UnknownReason::TemporaryDirectory) => texts::PROGRAM_TEMPORARY,
             Reason::Unknown(UnknownReason::DownloadsDirectory) => texts::PROGRAM_DOWNLOADS,
             Reason::Unknown(UnknownReason::HiddenDirectory) => texts::PROGRAM_HIDDEN,
@@ -313,7 +316,8 @@ impl Reason {
 }
 
 /// Reasons a launch item is marked, in a stable order. `program_exists` and
-/// `signature` are ignored when there is no program path.
+/// `signature` are ignored when there is no program path; without a `signature`
+/// it could not be read.
 pub fn classify_program(
     program: Option<&str>,
     program_exists: bool,
@@ -325,10 +329,11 @@ pub fn classify_program(
     if !program_exists {
         return vec![Reason::MissingProgram];
     }
-    let Some(signature) = signature else {
-        return Vec::new();
-    };
-    unknown::app_reasons(program, signature)
+    signature
+        .map_or_else(
+            || unknown::unread_reasons(program),
+            |signature| unknown::app_reasons(program, signature),
+        )
         .into_iter()
         .map(Reason::Unknown)
         .collect()
@@ -699,6 +704,10 @@ mod tests {
         assert_eq!(
             classify_program(Some("/bin/ls"), true, Some(&Signature::AdHoc)),
             [Reason::Unknown(U::AdHoc)]
+        );
+        assert_eq!(
+            classify_program(Some("/bin/ls"), true, None),
+            [Reason::Unknown(U::SignatureNotChecked)]
         );
         assert!(classify_program(Some("/bin/ls"), true, Some(&Signature::Apple)).is_empty());
         assert!(classify_program(Some("/bin/ls"), true, Some(&developer_id())).is_empty());

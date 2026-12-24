@@ -15,8 +15,6 @@ use libc::{c_int, pid_t};
 use crate::abandoned::{Descriptor, DescriptorKind};
 
 unsafe extern "C" {
-    /// Code signing status of a running process, as `codesign` reads it.
-    fn csops(pid: pid_t, ops: u32, useraddr: *mut c_void, usersize: usize) -> c_int;
     /// Private libSystem call: the process macOS holds responsible for `pid`
     /// (e.g. the app that owns an XPC service spawned by launchd).
     fn responsibility_get_pid_responsible_for_pid(pid: pid_t) -> pid_t;
@@ -566,26 +564,6 @@ pub fn identity(pid: pid_t) -> Option<Identity> {
         unique_id: info.unique_id,
         version: info.id_version,
     })
-}
-
-/// Whether a running process is signed, and whether only ad hoc, as the kernel
-/// checked it when it started: `None` when the kernel does not say. Nothing is
-/// read from the disk.
-pub fn running_signature(pid: pid_t) -> Option<(bool, bool)> {
-    const CS_OPS_STATUS: u32 = 0;
-    const CS_ADHOC: u32 = 0x0000_0002;
-    const CS_SIGNED: u32 = 0x2000_0000;
-    let mut flags = 0u32;
-    // SAFETY: this operation writes the four bytes of `flags`.
-    let status = unsafe {
-        csops(
-            pid,
-            CS_OPS_STATUS,
-            (&raw mut flags).cast::<c_void>(),
-            size_of::<u32>(),
-        )
-    };
-    (status == 0).then_some((flags & CS_SIGNED != 0, flags & CS_ADHOC != 0))
 }
 
 /// Absolute path of the process executable.

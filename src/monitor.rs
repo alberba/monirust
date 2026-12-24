@@ -6550,6 +6550,28 @@ mod tests {
     }
 
     #[test]
+    fn an_unread_signature_is_not_taken_for_apples() {
+        let mut monitor = Monitor::default();
+        for (id, app) in [(1, "One"), (2, "Two")] {
+            let bundle = format!("/Applications/{app}.app");
+            let program = format!("{bundle}/Contents/MacOS/{app}");
+            add_group(&mut monitor, id, Key::App(bundle.clone()), &[id as pid_t]);
+            add_process(&mut monitor, id as pid_t, id, &program, Some(0.0), Some(1));
+            let cache = monitor.signatures.get_mut();
+            // The app of one is unread, and the program of the other.
+            cache.insert(&bundle, (id == 2).then_some(Signature::Apple));
+            cache.insert(&program, (id == 1).then_some(Signature::Apple));
+        }
+        let hidden = Hidden {
+            macos: false,
+            apple: true,
+        };
+        let mut groups = Vec::new();
+        monitor.visible_groups(Sort::default(), &Filter::default(), hidden, &mut groups);
+        assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
     fn refresh_forgets_signatures_for_paths_no_longer_used() {
         let mut monitor = Monitor::new();
         monitor.refresh(ALL_NEEDS);

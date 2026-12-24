@@ -33,6 +33,7 @@ Each item reports:
     missing_program      no Program/ProgramArguments, or the path is gone
     unsigned             program is not code signed
     ad_hoc               program is signed ad hoc
+    signature_not_checked  the signature of the program could not be read
     temporary_directory  program path is under /tmp, /var/folders or similar
     downloads_directory  program path has a Downloads directory
     hidden_directory     program path has a hidden (dot) directory
