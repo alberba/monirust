@@ -530,7 +530,6 @@ fn folded(name: &str) -> String {
         .chars()
         .flat_map(char::to_lowercase)
         .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
         .collect()
 }
 
@@ -1004,16 +1003,13 @@ mod tests {
     #[test]
     fn a_path_that_hides_where_it_leads_is_refused() {
         use std::os::unix::fs::{MetadataExt, symlink};
-        let root = Folder::new("hidden-way");
+        let root = Folder::new();
         root.repository("shop");
         let shop = root.path("shop");
         let folder = fs::metadata(&shop).unwrap();
         let by_number = format!("/.vol/{}/{}", folder.dev(), folder.ino());
         let mut finder = Finder::new(None);
-        assert!(matches!(
-            finder.find_written(&shop, 1),
-            Found::Repository(..)
-        ));
+        assert!(matches!(finder.find(&shop, 1), Found::Repository(..)));
         for path in [
             by_number,
             format!("/.nofollow{shop}"),
@@ -1022,7 +1018,7 @@ mod tests {
             // The place is invented, so the kernel can be asked.
             assert!(fs::metadata(&path).is_ok(), "{path} leads somewhere");
             assert_eq!(look(&path), Found::Nothing, "{path}");
-            assert_eq!(finder.find_written(&path, 1), Found::Nothing, "{path}");
+            assert_eq!(finder.find(&path, 1), Found::Nothing, "{path}");
             assert_eq!(read_head(&format!("{path}/.git"), &[], &[]), None, "{path}");
             let link = root.path("link");
             symlink(&path, &link).unwrap();
@@ -1043,7 +1039,7 @@ mod tests {
     #[test]
     fn names_are_compared_as_the_disk_does() {
         // Only the last pair differs for the disk, and is refused in doubt.
-        for (index, (one, other, same_on_disk)) in [
+        for (one, other, same_on_disk) in [
             ("Downloads", "download\u{17f}", true),
             ("Desktop", "Des\u{212a}top", true),
             ("System", "Sy\u{fb06}em", true),
@@ -1055,18 +1051,15 @@ mod tests {
             ("\u{434}\u{43e}\u{43c}", "\u{414}\u{41e}\u{41c}", true),
             ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}", true),
             ("Pictures", "P\u{131}ctures", false),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let root = Folder::new(&format!("same-name-{index}"));
+        ] {
+            let root = Folder::new();
             root.folder(one);
             let found = fs::metadata(root.path(other)).is_ok();
             assert_eq!(found, same_on_disk, "{one} {other}, the disk");
             assert!(same_name(one, other), "{one} {other}");
             assert!(same_name(other, one), "{other} {one}");
         }
-        let root = Folder::new("other-name");
+        let root = Folder::new();
         for (one, other) in [
             ("jose", "jos\u{e9}"),
             ("Documents", "Documents\u{301}"),
@@ -1115,7 +1108,7 @@ mod tests {
             "/opt/x"
         );
         // Folders with accents or in other scripts are still read.
-        let root = Folder::new("scripts");
+        let root = Folder::new();
         for name in ["dise\u{f1}o", "disen\u{303}ador", "\u{65e5}\u{672c}"] {
             root.repository(name);
             assert_eq!(repository(&root.path(name)).name, name);
