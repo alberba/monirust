@@ -6,7 +6,7 @@
 //! swapping a freshly unpacked bundle over it. The window, network requests
 //! and sheets live in `app/updater.rs`.
 
-use std::ffi::{CString, c_char, c_int, c_uint, c_void};
+use std::ffi::{CString, c_void};
 use std::fmt::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -37,7 +37,6 @@ pub struct UpdateInfo {
 
 unsafe extern "C" {
     fn CC_SHA256(data: *const c_void, len: u32, md: *mut u8) -> *mut u8;
-    fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
 }
 
 /// Whether the automatic check at launch should run now. `last_checked` and
@@ -50,6 +49,10 @@ pub fn should_check_automatically(enabled: bool, last_checked: Option<f64>, now:
 /// Removes staging folders (`.<bundle name>.update-*`) that an update
 /// interrupted by a quit or a crash left next to `bundle`. Call at launch,
 /// before any update of this run starts.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`replaceable_bundle` cleared the bundle, and so its folder"
+)]
 pub fn remove_stale_staging(bundle: &Path) {
     let (Some(parent), Some(name)) = (bundle.parent(), bundle.file_name().and_then(|n| n.to_str()))
     else {
@@ -69,6 +72,15 @@ pub fn remove_stale_staging(bundle: &Path) {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+}
+
+/// Removes the staging folder of an update, if it is there.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "ours, beside the bundle that was cleared"
+)]
+pub fn remove_staging(staging: &Path) {
+    let _ = std::fs::remove_dir_all(staging);
 }
 
 /// Builds the update notice for a GitHub release, or `None` if the release
@@ -169,6 +181,10 @@ pub fn enclosing_app(executable: &Path) -> Option<PathBuf> {
 
 /// Whether `bundle` and its parent folder can both be written to, which is
 /// what replacing it requires.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`replaceable_bundle` clears it first"
+)]
 pub fn can_replace_bundle(bundle: &Path) -> bool {
     if !is_app_bundle(bundle) {
         return false;
@@ -200,6 +216,10 @@ pub fn current_replaceable_bundle() -> Option<PathBuf> {
 }
 
 /// Whether `path` looks like the unpacked monirust app bundle.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "our bundle, cleared, or the copy unpacked beside it"
+)]
 pub fn is_app_bundle(path: &Path) -> bool {
     path.join("Contents/MacOS/monirust").is_file() && path.join("Contents/Info.plist").is_file()
 }
@@ -207,6 +227,10 @@ pub fn is_app_bundle(path: &Path) -> bool {
 /// Replaces `destination` with `new_app`, leaving `destination` untouched if
 /// the swap fails. Both paths must be on the same volume. On success the old
 /// bundle is left at `new_app` for the caller to remove.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "our bundle, cleared, and the copy unpacked beside it"
+)]
 pub fn swap_bundle(new_app: &Path, destination: &Path) -> Result<(), String> {
     if !new_app.exists() {
         return Err(texts::UNPACKED_MISSING.to_string());
@@ -220,14 +244,13 @@ pub fn swap_bundle(new_app: &Path, destination: &Path) -> Result<(), String> {
     }
 }
 
+#[expect(clippy::disallowed_methods, reason = "as in `swap_bundle`")]
 fn swap_existing(first: &Path, second: &Path) -> std::io::Result<()> {
     let invalid = || std::io::Error::from_raw_os_error(libc::EINVAL);
     let first = CString::new(first.as_os_str().as_bytes()).map_err(|_| invalid())?;
     let second = CString::new(second.as_os_str().as_bytes()).map_err(|_| invalid())?;
-    // From <stdio.h>: atomically exchange the two paths.
-    const RENAME_SWAP: c_uint = 0x0000_0002;
     // SAFETY: both paths are valid NUL-terminated strings.
-    let result = unsafe { renamex_np(first.as_ptr(), second.as_ptr(), RENAME_SWAP) };
+    let result = unsafe { libc::renamex_np(first.as_ptr(), second.as_ptr(), libc::RENAME_SWAP) };
     if result == 0 {
         Ok(())
     } else {

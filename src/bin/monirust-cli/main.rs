@@ -1,6 +1,14 @@
 //! Command-line view of monirust: inspect processes, find leftovers and quit
 //! them, with human tables and a versioned JSON schema for agents.
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests touch their own folders; tests/processes.rs checks the rest"
+    )
+)]
+
 mod candidates;
 mod inspect;
 mod json;

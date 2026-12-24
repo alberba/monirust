@@ -170,6 +170,10 @@ fn extension_contents(path: &str) -> Option<&Path> {
 }
 
 /// The extension point that the bundle with these `contents` says it extends.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "macOS protects it, or `Finder::point` cleared it"
+)]
 pub(crate) fn declared_point(contents: &Path) -> Option<String> {
     let info = plist::read(&contents.join("Info.plist"))?;
     [

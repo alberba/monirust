@@ -1,10 +1,74 @@
-# Tests run in parallel, and on macOS a new pipe is close-on-exec only a moment
-# after it is made: a process started in between keeps it open for as long as it
-# lives. So tests start processes only through the functions named here, which
-# take a lock. The app starts very few, each allowed where it is, with a reason.
+# Two rules share this lint. Crates of tests turn it off, as clippy cannot tell
+# one from the other: tests touch their own folders freely, and tests/processes.rs
+# keeps the first rule for them.
+#
+# 1. Starting a process. Tests run in parallel, and on macOS a new pipe is
+# close-on-exec only a moment after it is made: a process started in between
+# keeps it open for as long as it lives. So tests start processes only through
+# the functions named here, which take a lock. The app starts very few, each
+# allowed where it is, with a reason.
+#
+# 2. Touching the disk, as macOS would ask the user for access to some folders.
+# Only calls written in Rust are seen: clear the path before giving it to
+# `NSBundle`, `NSImage`, `NSWorkspace`, the Security framework or another program.
 disallowed-methods = [
     { path = "std::process::Command::spawn", reason = "in tests, use `test_support::spawn`, or `spawn` in tests/cli.rs" },
     { path = "std::process::Command::output", reason = "in tests, use `test_support::spawn`, or `output` in tests/cli.rs" },
     { path = "std::process::Command::status", reason = "in tests, use `test_support::spawn`, or `output` in tests/cli.rs" },
     { path = "libc::posix_spawn", reason = "in tests, use `test_support::spawn`, or take `test_support::spawn_lock`" },
+
+    { path = "std::fs::canonicalize", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::copy", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::create_dir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::create_dir_all", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::exists", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::hard_link", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::metadata", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::read", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::read_dir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::read_to_string", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::remove_dir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::remove_dir_all", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::remove_file", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::rename", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::set_permissions", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::write", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::read_link", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::symlink_metadata", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::DirBuilder::create", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::File::create", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::File::create_new", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::File::open", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::fs::OpenOptions::open", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::os::unix::fs::symlink", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::os::unix::net::UnixStream::connect", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::canonicalize", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::exists", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::is_dir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::is_file", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::metadata", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::read_dir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::try_exists", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::is_symlink", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::read_link", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    { path = "std::path::Path::symlink_metadata", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::access", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::dlopen", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::getattrlist", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::mkdir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::open", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::openat", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::opendir", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::realpath", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::rename", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::renamex_np", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::stat", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::statfs", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::unlink", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::lstat", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    { path = "libc::readlink", reason = "clear the path first, with `project::can_look_at` if it is not followed, or say in an `#[expect]` why this one needs no check" },
+    # Ours that read whatever path they are given.
+    { path = "monirust::launch_items::canonical_path", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "monirust::plist::read", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
+    { path = "monirust::sys::path_on_disk", reason = "clear the path first, as `disk::readable` does, or say in an `#[expect]` why this one needs no check" },
 ]

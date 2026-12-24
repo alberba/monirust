@@ -9,6 +9,11 @@
 //! only for the clicks, transparent and behind the others. It holds the
 //! processes of this Mac, so no message here quotes what it says.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests touch their own folders; tests/processes.rs checks the rest"
+)]
+
 #[path = "../src/test_folder.rs"]
 mod test_folder;
 

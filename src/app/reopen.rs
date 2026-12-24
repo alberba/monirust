@@ -107,7 +107,7 @@ fn is_open_again(bundle: &str, old: Identity) -> bool {
 /// prompt or a wait: in a guarded folder or on another volume it is taken to
 /// be, and opening it says otherwise.
 fn may_exist(bundle: &str) -> bool {
-    !disk::may_read(bundle) || Path::new(bundle).is_dir()
+    disk::readable(bundle).is_none_or(|bundle| bundle.is_dir())
 }
 
 /// Asks for confirmation for the current row in a sheet, then starts.

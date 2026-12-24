@@ -4,6 +4,14 @@
 //! (`src/main.rs`) and the command line (`src/bin/monirust-cli/`) both
 //! build on it.
 
+#![cfg_attr(
+    test,
+    allow(
+        clippy::disallowed_methods,
+        reason = "tests touch their own folders; tests/processes.rs checks the rest"
+    )
+)]
+
 pub mod abandoned;
 pub mod app_names;
 pub mod background;

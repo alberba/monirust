@@ -13,7 +13,7 @@ View › Stop Container… or Stop Containers…, and the same in the context me
 
 ## Do
 
-- Ask OrbStack's engine only while its row is open and the window can be seen, off the main thread, one reading at a time and with a time limit. Ask once per refresh, and show the answer with the next one, so the table is drawn once for both; at once only when figures are missing. Check again that a container is the same one before stopping it.
+- Ask OrbStack's engine only while its row is open and the window can be seen, off the main thread, one reading at a time and with a time limit. Not at all if the home folder may not be read, as on another volume. Ask once per refresh, and show the answer with the next one, so the table is drawn once for both; at once only when figures are missing. Check again that a container is the same one before stopping it.
 
 ## Don't
 

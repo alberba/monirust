@@ -5,6 +5,8 @@
 //! cargo run --example render_icon -- assets/icon.svg target/AppIcon.iconset
 //! ```
 
+#![allow(clippy::disallowed_methods, reason = "it writes where it is told")]
+
 use std::path::Path;
 
 use objc2::AnyThread;

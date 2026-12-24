@@ -22,9 +22,10 @@ next to the copy they use every day.
 
 ## Limits of the app
 
-- **macOS must never ask for access because of monirust.** Clear a path with
-  `disk::may_read` before any disk access, `stat` included, or with
-  `project::can_look_at` if the access follows no link.
+- **macOS must never ask for access because of monirust.** Clippy refuses a disk
+  access and says what to use. It does not see those of `NSBundle`, `NSImage`,
+  `NSWorkspace`, the Security framework or another program: clear the path with
+  `disk::may_read` before giving it to them.
 - **A raw argument can hold a password.** It is shown only where someone asks
   for one process's details: Get Info and `inspect`. Names, lists, JSON, logs
   and web searches carry the cleaned name.

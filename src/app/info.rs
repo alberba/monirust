@@ -1061,7 +1061,7 @@ fn signature_text(monitor: &Monitor, path: Option<&str>) -> String {
 /// Whether `path` is seen to exist, which it is not where the disk may not be
 /// read.
 fn is_there(path: &str) -> bool {
-    disk::may_read(path) && std::path::Path::new(path).exists()
+    disk::readable(path).is_some_and(|path| path.exists())
 }
 
 fn bundle_info(path: &str) -> (Option<String>, Option<String>) {

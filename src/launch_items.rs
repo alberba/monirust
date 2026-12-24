@@ -2,6 +2,7 @@
 //! flagging their programs and deciding which ones may be changed.
 
 use std::collections::BTreeMap;
+use std::fs::ReadDir;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -172,7 +173,9 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
         let mut paths = if scope != Scope::UserAgent {
             machine_plists_in(&dir)
         } else if may_read_user_agents(home) {
-            plists_in(Path::new(&dir), false)
+            #[expect(clippy::disallowed_methods, reason = "cleared by the condition")]
+            let entries = std::fs::read_dir(&dir);
+            plists_in(entries, false)
         } else {
             Vec::new()
         };
@@ -181,6 +184,7 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
             let Some(path_text) = path.to_str() else {
                 continue;
             };
+            #[expect(clippy::disallowed_methods, reason = "`plists_in` cleared the links")]
             let Ok(data) = std::fs::read(&path) else {
                 continue;
             };
@@ -198,13 +202,13 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
     items
 }
 
-/// The property lists in `folder`, which may be read. In the user's folder
+/// The property lists among the `entries` of a folder. In the user's folder
 /// links are not followed: one pointing elsewhere, for example at a `/Library`
 /// plist, must not become a user agent anyone may change. Root-owned folders
 /// follow them, since macOS ships Apple agents as links into its cryptexes; the
 /// item keeps the link's path.
-fn plists_in(folder: &Path, follow_links: bool) -> Vec<PathBuf> {
-    let Ok(entries) = std::fs::read_dir(folder) else {
+fn plists_in(entries: std::io::Result<ReadDir>, follow_links: bool) -> Vec<PathBuf> {
+    let Ok(entries) = entries else {
         return Vec::new();
     };
     entries
@@ -219,8 +223,7 @@ fn plists_in(folder: &Path, follow_links: bool) -> Vec<PathBuf> {
                     kind.is_file()
                         || (follow_links
                             && kind.is_symlink()
-                            && path.to_str().is_some_and(disk::may_read)
-                            && path.is_file())
+                            && disk::readable(&path).is_some_and(|path| path.is_file()))
                 })
         })
         .map(|entry| entry.path())
@@ -229,10 +232,7 @@ fn plists_in(folder: &Path, follow_links: bool) -> Vec<PathBuf> {
 
 /// The same in a root-owned folder, if it may be read.
 fn machine_plists_in(folder: &str) -> Vec<PathBuf> {
-    if !disk::may_read(folder) {
-        return Vec::new();
-    }
-    plists_in(Path::new(folder), true)
+    disk::readable(folder).map_or_else(Vec::new, |folder| plists_in(folder.read_dir(), true))
 }
 
 /// Whether the launch agents of the user whose home is `home` may be read. They
@@ -240,10 +240,10 @@ fn machine_plists_in(folder: &str) -> Vec<PathBuf> {
 /// does, so what counts is where the home and a link in its place lead. In a
 /// home on another volume there is nothing that may be read.
 pub(crate) fn may_read_user_agents(home: &str) -> bool {
-    if !disk::may_read(home) {
+    let Some(home) = disk::readable(home) else {
         return false;
-    }
-    let Ok(home) = Path::new(home).canonicalize() else {
+    };
+    let Ok(home) = home.canonicalize() else {
         // Nothing to read.
         return true;
     };
@@ -252,6 +252,10 @@ pub(crate) fn may_read_user_agents(home: &str) -> bool {
         (&home, "Library", "LaunchAgents"),
         (&library, "LaunchAgents", ""),
     ] {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "its folder is cleared, and the link not followed"
+        )]
         match std::fs::read_link(folder.join(name)) {
             Ok(target) => {
                 return disk::resolve(folder, &target)
@@ -292,7 +296,8 @@ pub fn protected_root_containing(path: &Path) -> Option<&'static str> {
 }
 
 /// Canonicalises `path`, resolving symlinks in the longest existing prefix and
-/// keeping any missing trailing components.
+/// keeping any missing trailing components. The caller clears it.
+#[expect(clippy::disallowed_methods, reason = "for the caller to clear")]
 pub fn canonical_path(path: &Path) -> Option<PathBuf> {
     let mut pending = Vec::new();
     let mut current = path;
@@ -320,16 +325,16 @@ pub fn is_apple_cryptex(path: &str) -> bool {
 /// Whether `reported`, by launchd, is the property list `expected`, one that was
 /// read, also under another name. One that may not be looked at is not.
 pub fn same_plist_path(reported: &str, expected: &str) -> bool {
+    #[expect(clippy::disallowed_methods, reason = "it was read, so it was cleared")]
     let Ok(real) = Path::new(expected).canonicalize() else {
         return false;
     };
     let reported = Path::new(reported);
     reported == Path::new(expected)
         || reported == real
-        || (reported.to_str().is_some_and(disk::may_read)
-            && reported
-                .canonicalize()
-                .is_ok_and(|reported| reported == real))
+        || disk::readable(reported)
+            .and_then(|reported| reported.canonicalize().ok())
+            .is_some_and(|reported| reported == real)
 }
 
 /// Why a launch item's program is flagged.
@@ -411,11 +416,6 @@ pub fn classify_unread(program: &str) -> Vec<Reason> {
         .into_iter()
         .map(Reason::Unknown)
         .collect()
-}
-
-/// Whether a launch item path exists on disk.
-pub fn program_exists(program: &str) -> bool {
-    !program.is_empty() && Path::new(program).exists()
 }
 
 /// Why a launch item may not be disabled or enabled.

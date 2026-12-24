@@ -336,6 +336,7 @@ impl CurlPaths {
         }
     }
 
+    #[expect(clippy::disallowed_methods, reason = "ours, in the temporary folder")]
     fn prepare(&self) -> std::io::Result<()> {
         let prepared =
             std::fs::write(&self.status, b"").and_then(|_| std::fs::write(&self.stderr, b""));
@@ -347,6 +348,15 @@ impl CurlPaths {
         Ok(())
     }
 
+    #[expect(clippy::disallowed_methods, reason = "ours, in the temporary folder")]
+    fn result(&self, status: i32) -> Result<Vec<u8>, FetchError> {
+        let status_text = std::fs::read_to_string(&self.status).unwrap_or_default();
+        let stderr_text = std::fs::read_to_string(&self.stderr).unwrap_or_default();
+        let body = std::fs::read(&self.body).ok();
+        interpret_curl(status, &status_text, &stderr_text, body)
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "ours, in the temporary folder")]
     fn cleanup(&self) {
         let _ = std::fs::remove_file(&self.status);
         let _ = std::fs::remove_file(&self.stderr);
@@ -494,10 +504,7 @@ fn start_get(controller: &Controller, url: &str, request: Request) {
     let handler = RcBlock::new(move |finished: NonNull<NSTask>| {
         // SAFETY: NSTask passes its live task to the termination handler.
         let status = unsafe { finished.as_ref().terminationStatus() };
-        let status_text = std::fs::read_to_string(&handler_paths.status).unwrap_or_default();
-        let stderr_text = std::fs::read_to_string(&handler_paths.stderr).unwrap_or_default();
-        let body = std::fs::read(&handler_paths.body).ok();
-        let result = interpret_curl(status, &status_text, &stderr_text, body);
+        let result = handler_paths.result(status);
         handler_paths.cleanup();
         let result = RefCell::new(Some(result));
         let this = this.clone();
@@ -932,7 +939,12 @@ fn on_zip(controller: &Controller, token: u64, result: Result<Vec<u8>, FetchErro
         }
     }
     let zip_path = staging.join("monirust.zip");
-    if let Err(error) = std::fs::write(&zip_path, &bytes) {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in our staging folder, beside the bundle that was cleared"
+    )]
+    let saved = std::fs::write(&zip_path, &bytes);
+    if let Err(error) = saved {
         fail_update(controller, token, texts::untouched(texts::not_saved(error)));
         return;
     }
@@ -952,6 +964,10 @@ fn on_zip(controller: &Controller, token: u64, result: Result<Vec<u8>, FetchErro
     );
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "only in a debug build, a file its developer names"
+)]
 fn apply_debug_overrides(bytes: Vec<u8>) -> Vec<u8> {
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("MONIRUST_DEBUG_TAMPERED_ZIP")
@@ -984,8 +1000,13 @@ fn create_staging(destination: &Path, token: u64) -> Result<PathBuf, String> {
         .and_then(|name| name.to_str())
         .unwrap_or("monirust.app");
     let staging = parent.join(format!(".{name}.update-{}-{token}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir_all(staging.join("extract")).map_err(texts::no_staging)?;
+    update::remove_staging(&staging);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "in our staging folder, beside the bundle that was cleared"
+    )]
+    let made = std::fs::create_dir_all(staging.join("extract"));
+    made.map_err(texts::no_staging)?;
     Ok(staging)
 }
 
@@ -1191,7 +1212,7 @@ fn finish_relaunch(controller: &Controller, token: u64, error: Option<String>) {
         return;
     }
     controller.updater().job.borrow_mut().take();
-    let _ = std::fs::remove_dir_all(&staging);
+    update::remove_staging(&staging);
     dismiss_progress(controller);
     NSApplication::sharedApplication(controller.mtm()).terminate(None);
 }
@@ -1213,7 +1234,7 @@ fn fail_update(controller: &Controller, token: u64, message: String) {
     if let Some(job) = runtime.job.borrow_mut().take()
         && let Some(staging) = job.staging
     {
-        let _ = std::fs::remove_dir_all(staging);
+        update::remove_staging(&staging);
     }
     runtime.tool_task.borrow_mut().take();
     dismiss_progress(controller);

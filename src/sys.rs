@@ -601,6 +601,7 @@ pub fn working_folder(pid: pid_t) -> Option<String> {
 /// `folder` spelled as the kernel spells it in [`working_folder`], which can
 /// differ in case or Unicode form. The folder is not read, and a pipe there
 /// does not block.
+#[expect(clippy::disallowed_methods, reason = "for the caller to clear")]
 pub fn path_on_disk(folder: &str) -> Option<String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;

@@ -1,6 +1,11 @@
 //! End-to-end checks of the `monirust-cli` binary, including a real quit and
 //! the dry-run promise that nothing is signalled.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "tests touch their own folders; tests/processes.rs checks the rest"
+)]
+
 #[path = "../src/test_folder.rs"]
 mod test_folder;
 
