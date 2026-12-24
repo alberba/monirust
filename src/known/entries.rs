@@ -227,7 +227,7 @@ known! {
             "VDCAssistant(8)";
         "UVCAssistant" => "Handles the video of USB cameras that follow the webcam standard.",
             "Se ocupa del vídeo de las cámaras USB que siguen el estándar de las cámaras web.",
-            "https://trythrum.app/processes/uvcassistant/";
+            "https://trythrum.app/processes/uvcassistant/, https://github.com/showmewebcam/showmewebcam/issues/164";
         "AudioComponentRegistrar" => "Manages the audio plug-ins that music and sound apps use.",
             "Gestiona los módulos de audio que usan las apps de música y sonido.",
             "https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/, https://ramkeeper.com/processes";
