@@ -1068,6 +1068,7 @@ fn bundle_info(path: &str) -> (Option<String>, Option<String>) {
     if !disk::may_read_declaration(path) {
         return (None, None);
     }
+    #[expect(clippy::disallowed_methods, reason = "cleared above")]
     let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(path)) else {
         return (None, None);
     };

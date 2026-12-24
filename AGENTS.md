@@ -23,9 +23,9 @@ next to the copy they use every day.
 ## Limits of the app
 
 - **macOS must never ask for access because of monirust.** Clippy refuses a disk
-  access and says what to use. It does not see those of `NSBundle`, `NSImage`,
-  `NSWorkspace`, the Security framework or another program: clear the path with
-  `disk::may_read` before giving it to them.
+  access and says what to use. It sees only the calls named in
+  `clippy.toml`: clear the path with `disk::may_read` before giving it to any
+  other of AppKit or Foundation, the Security framework or another program.
 - **A raw argument can hold a password.** It is shown only where someone asks
   for one process's details: Get Info and `inspect`. Names, lists, JSON, logs
   and web searches carry the cleaned name.

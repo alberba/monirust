@@ -184,15 +184,12 @@ impl Socket {
         }
     }
 
-    /// Connects, only if the home folder may be read and the way from there is
-    /// made of folders of the user, with no link, to a socket of the user that a
-    /// process of the user serves.
-    #[expect(
-        clippy::disallowed_methods,
-        reason = "the home is cleared, and no link after it is followed"
-    )]
+    /// Connects, only if the whole way there may be read and, from the home
+    /// folder on, is made of folders of the user, with no link, to a socket of
+    /// the user that a process of the user serves.
+    #[expect(clippy::disallowed_methods, reason = "the whole path is cleared")]
     fn connect(&self) -> Option<UnixStream> {
-        disk::readable(&self.home)?;
+        disk::readable(&self.home.join(SOCKET.join("/")))?;
         let mut path = self.home.clone();
         for (index, name) in SOCKET.iter().enumerate() {
             path.push(name);

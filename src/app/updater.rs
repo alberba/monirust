@@ -964,9 +964,12 @@ fn on_zip(controller: &Controller, token: u64, result: Result<Vec<u8>, FetchErro
     );
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "only in a debug build, a file its developer names"
+#[cfg_attr(
+    debug_assertions,
+    expect(
+        clippy::disallowed_methods,
+        reason = "only in a debug build, a file its developer names"
+    )
 )]
 fn apply_debug_overrides(bytes: Vec<u8>) -> Vec<u8> {
     #[cfg(debug_assertions)]

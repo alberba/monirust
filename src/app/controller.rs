@@ -823,6 +823,7 @@ impl State {
                 ns_string!("apple.logo"),
                 Some(ns_string!("macOS")),
             )?,
+            #[expect(clippy::disallowed_methods, reason = "a program of macOS")]
             _ => NSWorkspace::sharedWorkspace().iconForFile(ns_string!("/bin/sh")),
         };
         icon.setSize(NSSize::new(16.0, 16.0));
@@ -2826,6 +2827,7 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
 fn app_icon(bundle: &str) -> Retained<NSImage> {
     let workspace = NSWorkspace::sharedWorkspace();
     if disk::may_read_icon(bundle) {
+        #[expect(clippy::disallowed_methods, reason = "cleared by the condition")]
         return workspace.iconForFile(&NSString::from_str(bundle));
     }
     #[expect(deprecated, reason = "its successor needs one more dependency")]
