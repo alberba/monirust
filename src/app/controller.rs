@@ -2843,10 +2843,12 @@ mod tests {
 
     use super::{Col, Row, Shown, State, process_tooltip, shown_age};
 
-    /// Only [`a_row_is_rewritten_when_its_process_stops_being_a_helper`] and
-    /// the process it starts call this, one time each.
-    #[expect(clippy::disallowed_methods, reason = "no other test here starts one")]
+    /// One at a time: a process started by a parallel test could otherwise
+    /// inherit the pipe of this one and keep it open.
+    #[expect(clippy::disallowed_methods, reason = "takes a lock of its own")]
     fn start(program: &std::path::Path, test: &str) -> std::process::Child {
+        static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ONE_AT_A_TIME.lock();
         std::process::Command::new(program)
             .args(["--exact", &format!("app::controller::tests::{test}")])
             .arg("--ignored")
@@ -2931,7 +2933,7 @@ mod tests {
     /// path is in the tooltip even when its name is the same.
     #[test]
     fn a_name_is_rewritten_when_only_its_path_is_another() {
-        let folder = std::env::temp_dir().join(format!("monirust-tip-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         let mut children = ["one", "two"].map(|place| {
             let program = folder.join(place).join("acme");
             std::fs::create_dir_all(program.parent().unwrap()).unwrap();
@@ -2951,7 +2953,6 @@ mod tests {
             drop(child.stdin.take());
             let _ = child.wait();
         }
-        let _ = std::fs::remove_dir_all(&folder);
         let [one, two] = seen.map(|seen| seen.expect("it was started"));
         assert_eq!((&*one.0, &*two.0), ("acme", "acme"));
         assert_ne!(one.1, two.1);

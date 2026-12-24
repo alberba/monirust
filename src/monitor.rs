@@ -1444,7 +1444,10 @@ impl Monitor {
         needs: Needs,
     ) {
         let before = self.forget(pid, identity);
-        // By the time a misreading is found, what is read is settled.
+        // By the time a misreading is found, what is read is settled. Checking
+        // it again could go on for ever: a program that keeps rewriting its
+        // arguments, under a parent of the same file that cannot be read,
+        // looks misread each time.
         let check_at = (before != Some(identity)).then(|| sys::now_ns().saturating_add(SETTLE_NS));
         let Some(info) = sys::short_info(pid) else {
             return;
@@ -1751,7 +1754,9 @@ impl Monitor {
 
     /// Whether what was just read of `pid`, a process not seen before, could
     /// be of the program it ran before: until its `exec` it has the path of
-    /// its parent. Unknown counts as yes. Nothing is read to answer.
+    /// its parent, except that launchd starts another program first, which
+    /// then runs the one it was asked for. Unknown counts as yes, also for
+    /// the arguments of another user's process. Nothing is read to answer.
     fn may_be_misread(&self, pid: pid_t) -> bool {
         let Some(process) = self.processes.get(&pid) else {
             return false;
@@ -1760,9 +1765,7 @@ impl Monitor {
         let parent = self.processes.get(&process.ppid);
         path.is_none()
             || parent.is_none_or(|parent| parent.path.as_deref() == path)
-            || (process.args.is_none()
-                && process.uid == self.uid
-                && needs_strings(&process.name, path, process.ppid))
+            || (process.args.is_none() && needs_strings(&process.name, path, process.ppid))
     }
 
     /// Tells a process of an app from the one of the same file that started
@@ -5856,7 +5859,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_process_seen_before_its_exec_gets_its_own_name_and_group() {
-        let folder = std::env::temp_dir().join(format!("monirust-exec-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         let program = copy_in_app(&folder, "Frameworks/Acme Helper");
         let own_name = std::env::current_exe().unwrap();
         let own_name = own_name.file_name().unwrap().to_str().unwrap();
@@ -5902,7 +5905,6 @@ pub(crate) mod tests {
                 due.is_some_and(|due| due >= read_at + SETTLE_NS),
             )
         });
-        let _ = std::fs::remove_dir_all(&folder);
         for (late, before, after, path, due) in seen {
             assert!(due, "it has the path of its parent");
             let (name, _, in_app) = before.expect("it was listed before its exec");
@@ -5914,8 +5916,7 @@ pub(crate) mod tests {
 
     #[test]
     fn arguments_of_the_parent_are_not_kept_but_rewritten_ones_change_nothing() {
-        let folder = std::env::temp_dir().join(format!("monirust-args-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::test_folder::TestFolder::new();
         let script = folder.join("night.sh");
         std::fs::write(&script, "read -r _\n").unwrap();
         let mut child = crate::test_support::spawn(
@@ -5940,7 +5941,6 @@ pub(crate) mod tests {
         let rewritten = shown_after(Some(vec!["day.sh".to_owned()]));
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(from_parent, "night.sh");
         assert_eq!(unread, "night.sh");
         assert_eq!(rewritten, "day.sh");
@@ -5948,7 +5948,7 @@ pub(crate) mod tests {
 
     #[test]
     fn correcting_a_process_corrects_the_ones_it_started() {
-        let folder = std::env::temp_dir().join(format!("monirust-heirs-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         let program = copy_in_app(&folder, "MacOS/Acme");
         let mut first = crate::test_support::spawn(
             std::process::Command::new(&program)
@@ -5984,7 +5984,6 @@ pub(crate) mod tests {
         // Closing its input ends the second one, which ends the first.
         drop(first.stdin.take());
         let _ = first.wait();
-        let _ = std::fs::remove_dir_all(&folder);
         let (before, first, second) = names.expect("the app started itself");
         assert_eq!(before, "Acme");
         assert_eq!((&*first, &*second), ("Acme", "Acme (Helper)"));
@@ -6005,13 +6004,19 @@ pub(crate) mod tests {
         assert!(monitor.may_be_misread(31), "the path of its parent");
         assert!(!monitor.may_be_misread(32));
         assert!(monitor.may_be_misread(33), "its parent is unknown");
-        let process = monitor.processes.get_mut(&32).unwrap();
-        process.args = None;
-        monitor.uid = 501;
+        monitor.processes.get_mut(&32).unwrap().args = None;
         assert!(monitor.may_be_misread(32), "its arguments were not read");
         monitor.processes.get_mut(&32).unwrap().path = None;
-        monitor.uid = 0;
+        monitor.processes.get_mut(&32).unwrap().args = Some(Vec::new());
         assert!(monitor.may_be_misread(32), "its path was not read");
+        add_process(&mut monitor, 1, 5, "/sbin/launchd", None, None);
+        add_process(&mut monitor, 40, 5, "/usr/libexec/xpcproxy", None, None);
+        monitor.processes.get_mut(&40).unwrap().ppid = 1;
+        monitor.uid = 777;
+        assert!(
+            monitor.may_be_misread(40),
+            "of another user, started by launchd"
+        );
     }
 
     /// Its own path, not its parent's, is the one it could have been read with.
@@ -6043,6 +6048,12 @@ pub(crate) mod tests {
         let mut monitor = Monitor::new();
         monitor.refresh(Needs::NONE);
         let settled = monitor.processes[&pid].check_at;
+        // From here on it does, so that only having been corrected spares it
+        // another check.
+        let own = std::process::id() as pid_t;
+        let parent = monitor.processes.get_mut(&own).unwrap();
+        parent.path = Some("/bin/cat".to_owned());
+        parent.check_at = None;
         // Whether a refresh notices that the path is wrong.
         let mut corrects = |check_at: Option<u64>| {
             let process = monitor.processes.get_mut(&pid).unwrap();
