@@ -8,7 +8,7 @@ reached a review.
 
 - **Every safeguard has a test that goes red without it.** Remove the
   safeguard, see the test fail, put it back, and list in the pull request the
-  ones you tried.
+  ones you tried. `scripts/without.py` does this in a copy: see `--help`.
 - **Green tests are no reason to remove a precaution.** They run on one macOS
   version. Remove one only when Apple's documentation makes it unnecessary, and
   otherwise leave a comment that says what it guards against.
