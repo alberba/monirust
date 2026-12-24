@@ -181,10 +181,16 @@ pub struct TrackedProcess {
 
 /// Whether to read the arguments and environment of a process of our user:
 /// it may need attribution (not in an app bundle), may be abandoned (its
-/// parent is launchd) or may run a script that names it (Python lives in a
-/// bundle of its own).
+/// parent is launchd), may run a script that names it (Python lives in a
+/// bundle of its own) or may be one of an app's helpers, named after its role.
+/// What is read for a name changes nothing else: the bundle a process lives in
+/// decides its group first, and only a child of launchd can be abandoned.
 fn needs_strings(name: &str, path: Option<&str>, ppid: pid_t) -> bool {
-    ppid == 1 || naming::is_interpreter(name) || path.and_then(group::user_facing_bundle).is_none()
+    ppid == 1
+        || naming::is_interpreter(name)
+        || path.is_none_or(|path| {
+            group::user_facing_bundle(path).is_none() || naming::is_app_helper(name, path)
+        })
 }
 
 impl TrackedProcess {
@@ -5287,11 +5293,65 @@ mod tests {
     fn arguments_are_read_for_interpreters_inside_bundles() {
         let python = "/opt/python/Resources/Python.app/Contents/MacOS/Python";
         assert!(needs_strings("Python", Some(python), 40));
-        let helper = "/Applications/Acme.app/Contents/MacOS/Acme Helper";
-        assert!(!needs_strings("Acme Helper", Some(helper), 40));
-        assert!(needs_strings("Acme Helper", Some(helper), 1));
+        let app = "/Applications/Acme.app/Contents/MacOS/Acme";
+        assert!(!needs_strings("Acme", Some(app), 40));
+        assert!(needs_strings("Acme", Some(app), 1));
         assert!(needs_strings("tool", Some("/opt/bin/tool"), 40));
         assert!(needs_strings("tool", None, 40));
+    }
+
+    #[test]
+    fn arguments_are_read_for_the_helpers_of_an_app() {
+        for path in [
+            "/Applications/Acme.app/Contents/MacOS/Acme Helper (Beta)",
+            "/Applications/Acme.app/Contents/Frameworks/Engine.framework/Helpers/EngineProcess.app/Contents/MacOS/EngineProcess",
+        ] {
+            let name = path.rsplit('/').next().unwrap();
+            assert!(needs_strings(name, Some(path), 40), "{path}");
+        }
+        for path in [
+            "/Applications/Acme.app/Contents/MacOS/Acme",
+            "/Applications/Acme.app/Contents/Resources/bin/tool",
+            "/Applications/Acme.app/Contents/XPCServices/Sync.xpc/Contents/MacOS/Sync",
+        ] {
+            let name = path.rsplit('/').next().unwrap();
+            assert!(!needs_strings(name, Some(path), 40), "{path}");
+        }
+    }
+
+    /// A helper of an invented app that says in its environment that Finder
+    /// started it, with nothing at the other end of its input and output.
+    #[test]
+    fn a_role_names_a_helper_without_moving_it_or_marking_it_abandoned() {
+        let folder = std::env::temp_dir().join(format!("monirust-role-{}", std::process::id()));
+        let bundle = folder.join("Acme.app");
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        let helper = bundle.join("Contents/MacOS/Acme Helper");
+        std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+        let mut child = crate::test_support::spawn(
+            std::process::Command::new(&helper)
+                .args(["--exact", "test_support::sleeper", "--ignored", "--"])
+                .args(["--type=gpu-process", "--token=hunter2"])
+                .env("__CFBundleIdentifier", "com.apple.finder")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        );
+        drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
+        let pid = child.id() as pid_t;
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        monitor.refresh(Needs::NONE);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&folder);
+        let process = monitor.process(pid).unwrap();
+        assert_eq!(process.display_name(), "Acme Helper (GPU)");
+        assert_eq!(process.web_search_name(), "Acme Helper");
+        assert!(process.strings_read, "nothing reads them again");
+        assert!(!process.abandoned);
+        let group = monitor.group(process.group).unwrap();
+        assert_eq!((group.kind(), &*group.name), (Kind::App, "Acme"));
     }
 
     #[test]

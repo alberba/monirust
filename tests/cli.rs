@@ -107,7 +107,7 @@ impl Drop for SleepGuard {
     }
 }
 
-/// A copy of `/bin/sleep` with a unique executable name, so its process group
+/// A copy of a system program with a unique executable name, so its process group
 /// cannot collide with other processes on the machine.
 struct Fixture {
     dir: PathBuf,
@@ -117,13 +117,17 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::copy_of(Path::new("/bin/sleep"))
+    }
+
+    fn copy_of(program: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("monirust-cli-fixture-{}-{id}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
         fs::create_dir_all(&dir).expect("create fixture dir");
         let path = dir.join(&name);
-        fs::copy("/bin/sleep", &path).expect("copy sleep fixture");
+        fs::copy(program, &path).expect("copy fixture program");
         let mut permissions = fs::metadata(&path).expect("fixture metadata").permissions();
         permissions.set_mode(0o755);
         fs::set_permissions(&path, permissions).expect("make fixture executable");
@@ -683,6 +687,60 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
     for output in [table, json, whole] {
         assert!(!output.contains("hunter2"));
     }
+}
+
+/// An invented app, started for real, whose helpers are its own children. They
+/// all end when its input closes.
+#[test]
+fn list_names_each_helper_of_an_app_after_its_role() {
+    // A moved platform binary is killed unless signed ad hoc again.
+    let shell = Fixture::copy_of(Path::new("/bin/bash"));
+    let app = &shell.name;
+    let programs = shell.dir.join(format!("{app}.app/Contents/MacOS"));
+    fs::create_dir_all(&programs).expect("create fixture app");
+    for name in [app, "Acme Helper", "Acme Helper (Beta)"] {
+        fs::copy(&shell.path, programs.join(name)).expect("copy fixture program");
+    }
+    let start = "cd \"$1\"
+        run() { program=$1; shift; \"./$program\" -c 'read -r _; :' helper \"$@\" <&3 & }
+        exec 3<&0
+        run 'Acme Helper' --type=gpu-process --token=hunter2
+        run 'Acme Helper' --type=utility --utility-sub-type=network.mojom.NetworkService
+        run 'Acme Helper' --type=hunter2
+        run 'Acme Helper (Beta)' --type=gpu-process
+        wait";
+    let mut child = spawn(
+        Command::new(programs.join(app))
+            .args(["-c", start, app])
+            .arg(&programs)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    // Helpers run as the app until `exec`: wait until all have their name.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (json, table) = loop {
+        let json = stdout(&run_cli(&["list", "--json", "--filter", app]));
+        let started = json.matches("\"name\":\"Acme Helper").count() == 4;
+        if started || Instant::now() > deadline {
+            let table = run_cli(&["list", "--expand", "--filter", app]);
+            break (json, stdout(&table));
+        }
+    };
+    drop(child.stdin.take());
+    let _ = child.wait();
+
+    for name in [
+        "Acme Helper (GPU)",
+        "Acme Helper (Network)",
+        "Acme Helper",
+        "Acme Helper (Beta, GPU)",
+    ] {
+        let field = format!("\"display_name\":\"{name}\"");
+        assert_eq!(json.matches(&field).count(), 1, "{name}: {json}");
+        assert!(table.contains(&format!(" {name} ")), "{name}: {table}");
+    }
+    assert!(!json.contains("hunter2") && !table.contains("hunter2"));
 }
 
 #[test]

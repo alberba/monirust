@@ -9,7 +9,7 @@
 //! - the file name of `argv[0]`, for a version-named executable;
 //! - the file name of a script that is the very first argument;
 //! - a tool and one of its subcommands, both in the list below;
-//! - our own word for a known `--type=` value.
+//! - our own words for known `--type=` and `--utility-sub-type=` values.
 //!
 //! Options are never interpreted. After one, telling the script from the
 //! option's value or from inline code takes the exact grammar of each version
@@ -95,11 +95,8 @@ pub fn display_name(executable: &str, argv0: &str, args: &[String]) -> Option<St
     let program = own.unwrap_or(executable);
     let name = if is_interpreter(program) {
         script_name(program, args).filter(|_| names_interpreter(argv0))
-    } else if program.ends_with(')') {
-        // Helpers of Chromium apps can have the role in their own name.
-        None
     } else {
-        chromium_role(args).map(|role| format!("{program} ({role})"))
+        with_roles(program, &chromium_roles(args))
     };
     name.or_else(|| own.map(str::to_owned))
         .filter(|name| name != executable)
@@ -232,18 +229,82 @@ fn tool(name: &str, next: Option<&String>) -> Option<String> {
     })
 }
 
-/// Our word for the role in a Chromium-style `--type=` option.
-fn chromium_role(args: &[String]) -> Option<&'static str> {
-    let kind = args.iter().find_map(|arg| arg.strip_prefix("--type="))?;
-    Some(match kind {
-        "gpu-process" => "GPU",
-        "renderer" => "Renderer",
-        "utility" => "Utility",
-        "ppapi" => "Plugin",
-        "zygote" => "Zygote",
-        "crashpad-handler" => "Crash Handler",
-        _ => return None,
+/// Whether an app's process can be one of several helpers that share an
+/// executable, so its arguments are worth reading for a role. Chromium apps
+/// call them `Acme Helper` or keep them among their frameworks, as Qt does
+/// with `QtWebEngineProcess`.
+pub fn is_app_helper(executable: &str, path: &str) -> bool {
+    executable.contains("Helper") || path.contains(".app/Contents/Frameworks/")
+}
+
+/// Our words for what the Chromium-style options of a child say it does.
+fn chromium_roles(args: &[String]) -> Vec<&'static str> {
+    let value = |option: &str| args.iter().find_map(|arg| arg.strip_prefix(option));
+    let role = match value("--type=") {
+        Some("gpu-process") => "GPU",
+        Some("renderer") => "Renderer",
+        Some("utility") => match value("--utility-sub-type=") {
+            Some("network.mojom.NetworkService") => "Network",
+            Some("storage.mojom.StorageService") => "Storage",
+            Some("audio.mojom.AudioService") => "Audio",
+            Some("video_capture.mojom.VideoCaptureService") => "Video Capture",
+            Some("tracing.mojom.TracingService") => "Tracing",
+            _ => "Utility",
+        },
+        Some("ppapi") => "Plugin",
+        Some("zygote") => "Zygote",
+        Some("crashpad-handler") => "Crash Handler",
+        _ => return Vec::new(),
+    };
+    let mut roles = vec![role];
+    if role == "Renderer" && args.iter().any(|arg| arg == "--extension-process") {
+        roles.push("Extension");
+    }
+    roles
+}
+
+/// `program` with the `roles` it does not say yet, in the parentheses it ends
+/// in or in new ones; `None` when there is nothing to add.
+fn with_roles(program: &str, roles: &[&str]) -> Option<String> {
+    let open = program.strip_suffix(')');
+    let inside = open
+        .and_then(|open| open.rsplit_once('('))
+        .map(|(_, inside)| inside)
+        .filter(|inside| !inside.trim().is_empty());
+    let missing: Vec<&str> = roles
+        .iter()
+        .copied()
+        .filter(|role| match inside {
+            Some(inside) => !has_words(inside, role),
+            // Only at the end: `Network Studio Helper` is named after its app.
+            None => !ends_in_words(program, role),
+        })
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let missing = missing.join(", ");
+    Some(match open.filter(|_| inside.is_some()) {
+        Some(open) => format!("{open}, {missing})"),
+        None => format!("{program} ({missing})"),
     })
+}
+
+/// The words of `text`, in lower case.
+fn words(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn has_words(text: &str, role: &str) -> bool {
+    let role = words(role);
+    words(text).windows(role.len()).any(|found| found == role)
+}
+
+fn ends_in_words(text: &str, role: &str) -> bool {
+    words(text).ends_with(&words(role))
 }
 
 #[cfg(test)]
@@ -545,10 +606,122 @@ mod tests {
             &["--type=renderer"],
             "chrome-headless-shell (Renderer)",
         );
-        assert_eq!(name("Probe Helper (GPU)", &["--type=gpu-process"]), None);
         assert_eq!(name(shell, &["--type=hunter2"]), None);
         assert_eq!(name(shell, &["--type="]), None);
         assert_eq!(name(shell, &["--headless"]), None);
+    }
+
+    #[test]
+    fn helpers_of_an_app_show_what_each_one_does() {
+        let utility = |kind: &str, wanted: &str| {
+            let kind = format!("--utility-sub-type={kind}");
+            check("Acme Helper", &["--type=utility", &kind], wanted);
+        };
+        check("Acme Helper", &["--type=gpu-process"], "Acme Helper (GPU)");
+        utility("network.mojom.NetworkService", "Acme Helper (Network)");
+        utility("storage.mojom.StorageService", "Acme Helper (Storage)");
+        utility("audio.mojom.AudioService", "Acme Helper (Audio)");
+        utility(
+            "video_capture.mojom.VideoCaptureService",
+            "Acme Helper (Video Capture)",
+        );
+        utility("tracing.mojom.TracingService", "Acme Helper (Tracing)");
+        utility("acme.mojom.AcmeService", "Acme Helper (Utility)");
+        check("Acme Helper", &["--type=utility"], "Acme Helper (Utility)");
+        check(
+            "Acme Helper (Beta)",
+            &["--type=gpu-process"],
+            "Acme Helper (Beta, GPU)",
+        );
+        let extension = ["--type=renderer", "--extension-process"];
+        check(
+            "Acme Helper (Beta Renderer)",
+            &extension,
+            "Acme Helper (Beta Renderer, Extension)",
+        );
+        check(
+            "Acme Helper",
+            &extension,
+            "Acme Helper (Renderer, Extension)",
+        );
+        // Only a renderer runs extensions.
+        check(
+            "Acme Helper",
+            &["--type=gpu-process", "--extension-process"],
+            "Acme Helper (GPU)",
+        );
+    }
+
+    #[test]
+    fn a_role_the_name_says_is_not_repeated() {
+        let capture = "--utility-sub-type=video_capture.mojom.VideoCaptureService";
+        for (executable, args) in [
+            ("Acme Helper (Renderer)", &["--type=renderer"][..]),
+            ("Acme Helper (Beta Renderer)", &["--type=renderer"]),
+            ("Acme Helper (GPU)", &["--type=gpu-process"]),
+            ("Acme Helper (gpu)", &["--type=gpu-process"]),
+            ("Acme Renderer", &["--type=renderer"]),
+            ("Acme (Video Capture)", &["--type=utility", capture]),
+        ] {
+            assert_eq!(name(executable, args), None, "{executable}");
+        }
+        // Part of a word, or the name of the app, says no role.
+        let gpu = ["--type=gpu-process"];
+        check("Acme (GPUs)", &gpu, "Acme (GPUs, GPU)");
+        check("GPU Acme Helper", &gpu, "GPU Acme Helper (GPU)");
+        // Parentheses that hold nothing, or never opened.
+        check("Acme ()", &gpu, "Acme () (GPU)");
+        check("Acme)", &gpu, "Acme) (GPU)");
+    }
+
+    #[test]
+    fn unknown_or_malformed_roles_never_reach_a_name() {
+        for kind in [
+            "",
+            " ",
+            "hunter2",
+            "gpu-process ",
+            "GPU-PROCESS",
+            "gpu-process\u{1b}[31m",
+            "gpu-process) (hunter2",
+            "renderer,hunter2",
+            "\u{202e}renderer",
+        ] {
+            let option = format!("--type={kind}");
+            for executable in ["Acme Helper", "Acme Helper (Beta)"] {
+                let args = [option.as_str(), "--extension-process"];
+                assert_eq!(name(executable, &args), None, "{kind:?}");
+            }
+        }
+        for kind in [
+            "",
+            "hunter2",
+            "network",
+            "network.mojom.NetworkService.hunter2",
+            "network.mojom.NetworkService\n",
+            "hunter2/network.mojom.NetworkService",
+        ] {
+            let option = format!("--utility-sub-type={kind}");
+            check(
+                "Acme Helper",
+                &["--type=utility", &option],
+                "Acme Helper (Utility)",
+            );
+            // It says nothing without its type.
+            assert_eq!(name("Acme Helper", &[&option]), None, "{kind:?}");
+        }
+        for args in [
+            &["--type", "gpu-process"][..],
+            &["-type=gpu-process"],
+            &["x--type=gpu-process"],
+        ] {
+            assert_eq!(name("Acme Helper", args), None, "{args:?}");
+        }
+        check(
+            "Acme Helper",
+            &["--type=renderer", "--extension-process=hunter2"],
+            "Acme Helper (Renderer)",
+        );
     }
 
     #[test]
