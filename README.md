@@ -72,7 +72,7 @@ monirust does the sum for you, and puts the strangers on rows of their own.
   project, without leaving the window. [How containers are
   shown](#orbstacks-containers).
 - **Understand what macOS is doing.** The system's own processes are gathered by
-  what they do, and more than 200 of them say it in one plain sentence. [How
+  what they do, and more than 300 of them say it in one plain sentence. [How
   macOS processes are explained](#what-macos-processes-do).
 - **Look at one resource at a time.** All keeps today's table; CPU adds CPU
   Time, Threads and the machine's thread count; Memory adds Compressed Memory
