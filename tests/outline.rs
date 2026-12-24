@@ -280,6 +280,11 @@ impl Host for Source {
         *out = self.ivars().model.borrow().rows(parent);
     }
 
+    fn partly(&self, row: Row) -> bool {
+        let found = self.ivars().model.borrow().found;
+        found.is_some_and(|pid| row.pid() != Some(pid) && row != Row::Container(pid as u64))
+    }
+
     fn holders(&self, row: Row) -> Vec<Row> {
         self.ivars().model.borrow().place(row)
     }
@@ -541,7 +546,7 @@ fn search(source: &Source, found: &Process, before: &[Row], context: &str) {
     let hidden = set(None, Some(found.pid));
     outline::sync(source);
     let itself = |row: Row| row.pid() == Some(found.pid) || row == Row::Container(found.pid as u64);
-    outline::expand_matches(source, &|row| !itself(row));
+    outline::expand_matches(source);
     let mut wanted = vec![source.ivars().model.borrow().top_row(found.group)];
     if wanted[0] == Row::Extensions {
         wanted.push(Row::Group(found.group));
@@ -556,10 +561,20 @@ fn search(source: &Source, found: &Process, before: &[Row], context: &str) {
     let rows = rows_of(view);
     assert_eq!(rows[..rows.len() - 1], wanted, "{context}: search");
     assert!(itself(rows[rows.len() - 1]), "{context}: search");
+    // What is selected in the results stays so, or the row that closes over it.
+    let index = objc2_foundation::NSIndexSet::indexSetWithIndex(rows.len() - 1);
+    view.selectRowIndexes_byExtendingSelection(&index, false);
     set(hidden, None);
     outline::sync(source);
-    outline::expand_matches(source, &|_| false);
+    outline::expand_matches(source);
     assert_eq!(rows_of(view), before, "{context}: after the search");
+    let mut nearest = rows.iter().rev().copied();
+    assert_eq!(
+        outline::selected_row(view),
+        // One that is hidden again did not go into a row.
+        nearest.find(|row| before.contains(row) && hidden != Some(found.group)),
+        "{context}: selected after the search"
+    );
 }
 
 fn rows_of(view: &NSOutlineView) -> Vec<Row> {
@@ -766,6 +781,34 @@ fn apps_move_with_their_extensions(mtm: MainThreadMarker) {
     assert!(!outline::reveal(&*source, inside));
 }
 
+/// An app that closes during a search brings the row of extensions open, unless
+/// the user has closed it since the search changed.
+fn a_match_stays_in_sight(mtm: MainThreadMarker) {
+    let (source, _scroll, _window) = new_table(mtm);
+    let set = |extensions: &[u64]| {
+        source.ivars().model.borrow_mut().extensions = extensions.to_vec();
+        outline::sync(&*source);
+        rows_of(source.outline())
+    };
+    source.ivars().model.borrow_mut().processes = vec![Process {
+        pid: 10,
+        group: 1,
+        project: None,
+        holder: None,
+    }];
+    source.ivars().model.borrow_mut().found = Some(10);
+    outline::sync(&*source);
+    outline::expand_matches(&*source);
+    let (all, app, process) = (Row::Extensions, Row::Group(1), Row::Process(10));
+    assert_eq!(rows_of(source.outline()), [app, process]);
+    assert_eq!(set(&[1]), [all, app, process]);
+    set_open(&source, all, false);
+    assert_eq!(set(&[]), [app, process]);
+    assert_eq!(set(&[1]), [all], "the user closed it");
+    outline::expand_matches(&*source);
+    assert_eq!(rows_of(source.outline()), [all, app, process]);
+}
+
 /// An open and selected holder goes back and forth between two projects, the
 /// other open or closed.
 fn moves_between_projects(mtm: MainThreadMarker, other_open: bool) {
@@ -854,6 +897,7 @@ fn main() {
     objc2::rc::autoreleasepool(|_| {
         moves_into_closed_rows(mtm);
         apps_move_with_their_extensions(mtm);
+        a_match_stays_in_sight(mtm);
         moves_between_projects(mtm, true);
         moves_between_projects(mtm, false);
         a_search_drops_the_selection(mtm);

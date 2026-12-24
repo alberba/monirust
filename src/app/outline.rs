@@ -26,6 +26,8 @@ pub struct Tree {
     /// Rows the search opened, to close again when it changes; each comes
     /// before those inside it.
     auto_expanded: Vec<Row>,
+    /// Rows the user has closed since the search last changed.
+    closed: HashSet<Row>,
     /// Rows that are open, or were when they left the table: they open again
     /// if they come back. Kept here because the outline forgets a row it
     /// removes and says that one inside a closed row is not open.
@@ -62,6 +64,7 @@ impl Tree {
     /// Forgets the rows that no longer stand for anything.
     pub fn prune(&mut self, exists: impl Fn(Row) -> bool) {
         self.open.retain(|&row| exists(row));
+        self.closed.retain(|&row| exists(row));
         self.items.retain(|&row, _| exists(row));
     }
 }
@@ -76,6 +79,8 @@ pub trait Host {
     /// The rows that `row`, or its process, is now inside, nearest first and
     /// without its app; none if the table does not show it.
     fn holders(&self, row: Row) -> Vec<Row>;
+    /// Whether a search shows `row` only for some of what it holds.
+    fn partly(&self, row: Row) -> bool;
 }
 
 /// Data source: how many rows are under `item`, or at the top level.
@@ -156,6 +161,11 @@ pub fn sync(host: &impl Host) -> usize {
     for row in steps.reopen {
         set_open(host, row, true);
     }
+    // An app that closes during a search can bring the row of extensions: what
+    // the search finds stays in sight.
+    if steps.extensions {
+        expand_match(host, Row::Extensions);
+    }
     if let Some((row, before)) = selected
         && selected_row(outline).is_none()
     {
@@ -179,6 +189,8 @@ struct Steps {
     taken: usize,
     /// Rows that came back and were open when they left.
     reopen: Vec<Row>,
+    /// Whether [`Row::Extensions`] has come.
+    extensions: bool,
 }
 
 /// Turns the rows shown under `parent`, or at the top level, into the wanted
@@ -213,6 +225,7 @@ fn sync_children(host: &impl Host, parent: Option<Row>, removals_only: bool, ste
             let tree = &mut *guard;
             if let Op::Insert(_, row) = op {
                 debug_assert!(!tree.has(row), "{row:?}");
+                steps.extensions |= row == Row::Extensions;
                 if tree.open.contains(&row) {
                     steps.reopen.push(row);
                 }
@@ -289,7 +302,11 @@ pub fn row_of(notification: &NSNotification) -> Option<Row> {
 
 /// Called once the outline has opened `row`, whoever asked for it.
 pub fn did_expand(host: &impl Host, row: Row) {
-    host.tree().borrow_mut().open.insert(row);
+    {
+        let mut tree = host.tree().borrow_mut();
+        tree.open.insert(row);
+        tree.closed.remove(&row);
+    }
     // Rows inside that came back while it was closed.
     for inside in loaded_children(host, row) {
         if host.tree().borrow().open.contains(&inside) {
@@ -311,14 +328,16 @@ pub fn did_collapse(host: &impl Host, row: Row) {
     let mut tree = host.tree().borrow_mut();
     if in_sight && tree.has(row) {
         tree.open.remove(&row);
+        tree.closed.insert(row);
         tree.auto_expanded.retain(|&other| other != row);
     }
 }
 
 /// While searching, opens the rows shown only for some of what they hold, so
-/// the matches are visible; first closes those the last search opened.
-/// `partly` says whether the search shows a row for that reason.
-pub fn expand_matches(host: &impl Host, partly: &impl Fn(Row) -> bool) {
+/// the matches are visible; first closes those the last search opened. If that
+/// leaves the selected row inside a closed one, this is selected in its place.
+pub fn expand_matches(host: &impl Host) {
+    let selected = selected_row(host.outline()).map(|row| (row, ancestors(host, row)));
     let previous = std::mem::take(&mut host.tree().borrow_mut().auto_expanded);
     for row in previous.into_iter().rev() {
         let shown = {
@@ -330,16 +349,25 @@ pub fn expand_matches(host: &impl Host, partly: &impl Fn(Row) -> bool) {
             set_open(host, row, false);
         }
     }
+    host.tree().borrow_mut().closed.clear();
     let groups = host.tree().borrow().root.clone();
     for group in groups {
-        expand_match(host, group, partly);
+        expand_match(host, group);
+    }
+    // The outline drops the selection with the row that closes.
+    if let Some((row, ancestors)) = selected
+        && selected_row(host.outline()).is_none()
+    {
+        let mut nearest = [row].into_iter().chain(ancestors);
+        nearest.any(|row| select_row(host, row));
     }
 }
 
 /// Opens `row` if the search shows it only for some of what it holds, and
-/// then the same inside it. A row the user had open stays theirs.
-fn expand_match(host: &impl Host, row: Row, partly: &impl Fn(Row) -> bool) {
-    if !partly(row) {
+/// then the same inside it. A row the user had open stays theirs, and so does
+/// one they closed.
+fn expand_match(host: &impl Host, row: Row) {
+    if !host.partly(row) || host.tree().borrow().closed.contains(&row) {
         return;
     }
     if !host.tree().borrow().open.contains(&row) {
@@ -347,7 +375,7 @@ fn expand_match(host: &impl Host, row: Row, partly: &impl Fn(Row) -> bool) {
         set_open(host, row, true);
     }
     for inside in loaded_children(host, row) {
-        expand_match(host, inside, partly);
+        expand_match(host, inside);
     }
 }
 
@@ -430,6 +458,13 @@ fn reselect(host: &impl Host, row: Row, before: &[Row]) {
 
 /// The rows the outline shows `row` inside, nearest first, without its app.
 fn parents(host: &impl Host, row: Row) -> Vec<Row> {
+    let mut rows = ancestors(host, row);
+    rows.retain(|row| !matches!(row, Row::Group(_)));
+    rows
+}
+
+/// The rows the outline shows `row` inside, nearest first.
+fn ancestors(host: &impl Host, row: Row) -> Vec<Row> {
     let mut item = host.tree().borrow_mut().item(row);
     let mut rows = Vec::new();
     // SAFETY: the item is a row of this outline.
@@ -437,9 +472,7 @@ fn parents(host: &impl Host, row: Row) -> Vec<Row> {
         let Some(row) = Row::from_item(&parent) else {
             break;
         };
-        if !matches!(row, Row::Group(_)) {
-            rows.push(row);
-        }
+        rows.push(row);
         item = host.tree().borrow_mut().item(row);
     }
     rows

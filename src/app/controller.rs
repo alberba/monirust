@@ -2442,7 +2442,7 @@ impl Controller {
 
     /// While searching, opens the rows shown only for some of what they hold.
     fn expand_search_matches(&self) {
-        outline::expand_matches(self, &|row| self.state().shown_partly(row));
+        outline::expand_matches(self);
     }
 
     fn cell_view(
@@ -2684,6 +2684,10 @@ impl outline::Host for Controller {
 
     fn wanted(&self, parent: Option<Row>, out: &mut Vec<Row>) {
         self.state().wanted_rows(parent, out);
+    }
+
+    fn partly(&self, row: Row) -> bool {
+        self.state().shown_partly(row)
     }
 
     fn holders(&self, row: Row) -> Vec<Row> {

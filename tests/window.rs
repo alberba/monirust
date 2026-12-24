@@ -49,7 +49,7 @@ use graph::GraphView;
 use menu_bar::MenuBar;
 use monirust::busiest::Usage;
 use monirust::format::MISSING;
-use monirust::lang::{Lang, with};
+use monirust::lang::{Lang, Text, with};
 use monirust::texts;
 use monirust::views::{GraphKind, VIEWS};
 use objc2::rc::Retained;
@@ -530,6 +530,12 @@ fn apps_with_only_extensions_have_their_row() {
     let at = |row| shown().iter().position(|&shown| shown == row);
     assert!(shown().contains(&Row::Extensions) && !shown().contains(&app_row));
 
+    let select = |row| {
+        let index = NSIndexSet::indexSetWithIndex(at(row).unwrap());
+        ui.outline
+            .selectRowIndexes_byExtendingSelection(&index, false);
+    };
+
     // As picked in the menu bar item.
     controller.show_app(id);
     assert!(selected() == Some(app_row), "it is not found in its row");
@@ -553,6 +559,42 @@ fn apps_with_only_extensions_have_their_row() {
     // The search opens the row, or finds it by its own name with all it has.
     controller.apply_search(&bundle.name);
     assert!(shown() == [Row::Extensions, app_row]);
+    controller.apply_search("");
+
+    // It closes while a search shows it: it stays in sight, and selected.
+    // SAFETY: the row is one of this outline.
+    let close_row = |row| unsafe {
+        let item = ui.outline.itemAtRow(at(row).unwrap() as isize);
+        ui.outline.collapseItem(item.as_deref());
+    };
+    close_row(Row::Extensions);
+    let main = bundle.start(Bundle::MAIN);
+    refresh_until("the app is not seen to open again", &|app| {
+        app.is_some_and(|app| app.2 == 2)
+    });
+    controller.apply_search(&bundle.name);
+    assert!(shown() == [app_row]);
+    select(app_row);
+    drop(main);
+    refresh_until("the app is not seen to close again", &|app| {
+        app.is_some_and(|app| app.2 == 1)
+    });
+    assert!(shown() == [Row::Extensions, app_row], "the match is hidden");
+    assert!(selected() == Some(app_row));
+    // One that the user closes is not opened again.
+    close_row(Row::Extensions);
+    controller.refresh();
+    assert!(shown() == [Row::Extensions]);
+    controller.apply_search("");
+
+    // Without a search the row that the search opened closes, and stands for
+    // the app that was selected in it.
+    controller.apply_search(&bundle.name);
+    select(app_row);
+    controller.apply_search("");
+    assert!(!shown().contains(&app_row));
+    assert!(selected() == Some(Row::Extensions), "the selection is lost");
+    controller.show_app(id);
     controller.apply_search(texts::EXTENSIONS.get());
     assert!(shown().contains(&app_row));
     // SAFETY: the row is one of this outline.
@@ -564,12 +606,32 @@ fn apps_with_only_extensions_have_their_row() {
     controller.apply_search("");
 
     // The row itself is no app.
-    let index = NSIndexSet::indexSetWithIndex(at(Row::Extensions).unwrap());
-    ui.outline
-        .selectRowIndexes_byExtendingSelection(&index, false);
+    select(Row::Extensions);
     assert!(!quit::can_quit(&controller) && !reopen::can_reopen(&controller));
     assert!(web::row_name(&controller, Row::Extensions).is_none());
     assert!(info::can_open_selected(&controller));
+    for language in Lang::ALL {
+        with(language, || {
+            let (text, buttons) = info::preview(&controller, Row::Extensions).unwrap();
+            let lines: Vec<&str> = text.lines().collect();
+            let says = |label: Text, value: &str| {
+                let line = format!("{label}: {value}");
+                assert!(lines.contains(&line.as_str()), "{language:?}: {label}");
+            };
+            says(texts::NAME, texts::EXTENSIONS.get());
+            says(texts::WHAT_IT_IS, texts::EXTENSIONS_ARE.get());
+            let state = controller.state();
+            let figures = state.monitor.extension_figures(state.hidden).unwrap();
+            says(texts::PROCESSES, &figures.members.to_string());
+            says(texts::MEMORY, &state.memory_text(figures.readable_memory()));
+            for label in [texts::CPU_PERCENT, texts::CPU_TIME] {
+                let start = format!("{label}: ");
+                let line = lines.iter().find(|line| line.starts_with(&start));
+                assert!(line.is_some_and(|line| !line.ends_with(MISSING)), "{label}");
+            }
+            assert_eq!(buttons, [texts::COPY.get(), texts::CLOSE.get()]);
+        });
+    }
 
     ui.window.orderOut(None);
     let_go(&controller);

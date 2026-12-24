@@ -292,11 +292,9 @@ fn open(controller: &Controller, row: Row) {
     if window.attachedSheet().is_some() || !exists(controller, row) {
         return;
     }
-    let Some(content) = build_content(controller, row) else {
+    let Some((sheet, ask_manual)) = sheet_of(controller, row) else {
         return;
     };
-    let ask_manual = content.ask_manual.clone();
-    let sheet = build_sheet(controller, content, row);
     let id = sheet.id;
     let sheet_window = sheet.window.clone();
     controller.info_mut(|slot| *slot = Some(sheet));
@@ -319,6 +317,32 @@ fn open(controller: &Controller, row: Row) {
     if let Some(name) = ask_manual {
         read_manual(id, name);
     }
+}
+
+/// The sheet of `row`, not on screen yet, and the program to look up in the
+/// system manual for it.
+fn sheet_of(controller: &Controller, row: Row) -> Option<(Sheet, Option<String>)> {
+    let content = build_content(controller, row)?;
+    let ask_manual = content.ask_manual.clone();
+    Some((build_sheet(controller, content, row), ask_manual))
+}
+
+/// What the sheet of `row` says after a sample, and its buttons, without
+/// showing it. For `tests/window.rs`.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn preview(controller: &Controller, row: Row) -> Option<(String, Vec<String>)> {
+    let (sheet, _) = sheet_of(controller, row)?;
+    let buttons = sheet.content_view.subviews();
+    let buttons = buttons
+        .iter()
+        .filter_map(|view| view.downcast::<NSButton>().ok())
+        .map(|button| button.title().to_string())
+        .collect();
+    controller.info_mut(|slot| *slot = Some(sheet));
+    controller.refresh();
+    let sheet = controller.info_mut(Option::take)?;
+    Some((sheet_text(&sheet), buttons))
 }
 
 /// Looks `name` up in the system manual, off the main thread, and shows the
