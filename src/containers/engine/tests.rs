@@ -286,6 +286,12 @@ fn a_reply_is_read_after_the_engine_has_closed() {
     assert_eq!(client.fill(&mut ours), Some(2));
     assert_eq!(client.fill(&mut ours), Some(0));
     assert_eq!(client.pending, b"[]");
+    // SAFETY: the descriptor is open.
+    let flags = unsafe { libc::fcntl(ours.as_raw_fd(), libc::F_GETFL) };
+    assert!(
+        flags & libc::O_NONBLOCK != 0,
+        "it could wait without a limit"
+    );
 }
 
 /// Small enough to arrive long before the time limit, which would end them too.
