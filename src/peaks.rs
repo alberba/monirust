@@ -86,7 +86,9 @@ impl Top {
             GraphKind::Gpu => (TrackedGroup::readable_gpu, 0.05),
         };
         Top::of(
-            monitor.groups().map(|group| (&group.name, figure(group))),
+            monitor
+                .groups()
+                .map(|group| (&group.shown_name, figure(group))),
             floor,
         )
     }
@@ -381,6 +383,14 @@ mod tests {
     }
 
     #[test]
+    fn a_point_names_the_apps_as_the_table_does() {
+        let monitor = crate::monitor::tests::monitor_with_finder_names();
+        let top = Top::read(GraphKind::Memory, &monitor);
+        let expected = [("Buscar", 100.0), ("Buscar", 100.0), ("Calc", 100.0)];
+        assert_eq!(names(&top), expected);
+    }
+
+    #[test]
     fn the_groups_of_this_mac_give_their_names() {
         let mut monitor = Monitor::new();
         monitor.refresh(GraphKind::Memory.needs().union(crate::monitor::Needs {
@@ -395,6 +405,10 @@ mod tests {
             .unwrap();
         let (name, figure) = top.apps().next().unwrap();
         assert_eq!(figure, largest as f32);
-        assert!(monitor.groups().any(|group| Rc::ptr_eq(&group.name, name)));
+        assert!(
+            monitor
+                .groups()
+                .any(|group| Rc::ptr_eq(&group.shown_name, name))
+        );
     }
 }

@@ -44,7 +44,7 @@ Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look
 | [menu-bar-item](docs/design/menu-bar-item.md) | The menu bar item, and the app without its window | `src/app/menu_bar.rs`, `src/busiest.rs`, `src/app/controller.rs` |
 | [views](docs/design/views.md) | Views, columns, number formats | `src/views.rs`, `src/app/controller.rs`, `src/app/cells.rs`, `src/app/prefs.rs`, `src/format.rs` |
 | [figures](docs/design/figures.md) | Where each figure is read | `src/monitor.rs`, `src/sys.rs`, `src/nstat.rs`, `src/gpu.rs` |
-| [table](docs/design/table.md) | Rows, search, filters | `src/monitor.rs`, `src/app/controller.rs`, `src/app/outline.rs`, `src/app/rows.rs`, `src/diff.rs`, `src/group.rs`, `src/extensions.rs`, `src/bundle.rs`, `src/signature.rs` |
+| [table](docs/design/table.md) | Rows, search, filters | `src/monitor.rs`, `src/app/controller.rs`, `src/app/outline.rs`, `src/app/rows.rs`, `src/diff.rs`, `src/group.rs`, `src/extensions.rs`, `src/bundle.rs`, `src/app_names.rs`, `src/signature.rs` |
 | [names](docs/design/names.md) | What each process is called | `src/naming.rs`, `src/monitor.rs` |
 | [projects](docs/design/projects.md) | Repositories, branches, guarded folders | `src/project.rs`, `src/monitor.rs` |
 | [macos-areas](docs/design/macos-areas.md) | Areas, explanations, system manual | `src/known.rs`, `src/known/`, `src/manual.rs` |
@@ -55,5 +55,5 @@ Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look
 | [clean-up](docs/design/clean-up.md) | Leftovers, Unknown, Startup, abandoned processes | `src/app/clean_up.rs`, `src/cleanup.rs`, `src/abandoned.rs`, `src/app/ignored.rs`, `src/candidates.rs`, `src/unknown.rs`, `src/startup.rs`, `src/launch_items.rs`, `src/launch_control.rs`, `src/plist.rs` |
 | [information](docs/design/information.md) | Get Info, Search the Web | `src/app/info.rs`, `src/app/web.rs` |
 | [updates](docs/design/updates.md) | What's New, updating | `src/app/updater.rs`, `src/update.rs`, `src/app/whats_new.rs`, `src/release_notes.rs` |
-| [language](docs/design/language.md) | Texts, Spanish terms, Language menu | `src/texts.rs`, `src/lang.rs`, `src/app/lang.rs` |
+| [language](docs/design/language.md) | Texts, Spanish terms, Language menu | `src/texts.rs`, `src/lang.rs`, `src/app/lang.rs`, `src/app_names.rs` |
 | none | The command line, which [README.md](README.md) describes, and support code | `src/bin/monirust-cli/`, `src/main.rs`, `src/lib.rs`, `src/test_support.rs` |

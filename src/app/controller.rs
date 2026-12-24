@@ -598,7 +598,7 @@ impl State {
                 Row::Extensions => out.push_str(texts::EXTENSIONS.get()),
                 Row::Group(id) => {
                     if let Some(group) = self.monitor.group(id) {
-                        out.push_str(&group.name);
+                        out.push_str(&group.shown_name);
                     }
                 }
                 Row::Project(id) => {
