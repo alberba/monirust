@@ -385,6 +385,17 @@ fn select_row(host: &impl Host, row: Row) -> bool {
     index >= 0
 }
 
+/// Selects `row` and scrolls to it, if the outline shows it; returns whether
+/// it does.
+pub fn reveal(host: &impl Host, row: Row) -> bool {
+    let shown = select_row(host, row);
+    if shown {
+        let outline = host.outline();
+        outline.scrollRowToVisible(outline.selectedRow());
+    }
+    shown
+}
+
 /// Selects the process of `row` again: replacing a row or moving it to
 /// another parent is a removal and an insertion, which drops the selection.
 fn reselect(host: &impl Host, row: Row, before: &[Row]) {

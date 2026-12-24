@@ -1,6 +1,7 @@
 //! Builds monirust's own window, with its real controller, and checks what
 //! joins the history graphs to it: the apps of each sample, the Tab key and
-//! the clicks. What the graph does by itself is in `tests/graph.rs`.
+//! the clicks; and the menu bar item, which keeps the app without a window. What
+//! the graph does by itself is in `tests/graph.rs`.
 //!
 //! AppKit only works on the main thread, which the usual test harness does not
 //! give, so this is a plain program. Its window is never seen: it is on screen
@@ -26,6 +27,7 @@ modules! {
     "../src/app/info.rs" info;
     "../src/app/lang.rs" lang;
     "../src/app/menu.rs" menu;
+    "../src/app/menu_bar.rs" menu_bar;
     "../src/app/outline.rs" outline;
     "../src/app/prefs.rs" prefs;
     "../src/app/quit.rs" quit;
@@ -37,18 +39,28 @@ modules! {
     "../src/app/window.rs" window;
 }
 
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
 use controller::Controller;
 use graph::GraphView;
+use menu_bar::MenuBar;
+use monirust::busiest::Usage;
+use monirust::format::MISSING;
 use monirust::texts;
 use monirust::views::{GraphKind, VIEWS};
-use objc2::msg_send;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
+use objc2::{DefinedClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
-    NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
-    NSEventType,
+    NSApplication, NSApplicationActivationPolicy, NSApplicationTerminateReply, NSEvent,
+    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
+    NSWindow,
 };
-use objc2_foundation::{MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSPoint, NSString};
+use objc2_foundation::{
+    MainThreadMarker, NSDate, NSDefaultRunLoopMode, NSIndexSet, NSPoint, NSRunLoop, NSString,
+};
+use rows::Row;
 
 fn graph_of(controller: &Controller, kind: GraphKind) -> Retained<GraphView> {
     let bar = controller.ui().summary.borrow();
@@ -100,6 +112,330 @@ fn click(controller: &Controller, graph: &GraphView, kind: NSEventType, mask: NS
     ui.window.sendEvent(&event);
 }
 
+/// Lets timers and notifications in for `seconds`, in the run-loop mode of an
+/// open menu.
+fn wait(seconds: f64) {
+    let end = NSDate::dateWithTimeIntervalSinceNow(seconds);
+    while end.timeIntervalSinceNow() > 0.0 {
+        // SAFETY: reading an AppKit constant.
+        let mode = unsafe { NSEventTrackingRunLoopMode };
+        NSRunLoop::currentRunLoop().runMode_beforeDate(mode, &end);
+    }
+}
+
+/// What the rows of the menu of the menu bar item say: name and figure.
+fn menu_rows(menu: &NSMenu) -> Vec<(String, String)> {
+    let row = |item: Retained<NSMenuItem>| {
+        let text = item.attributedTitle()?.string().to_string();
+        let (name, figure) = text.split_once('\t')?;
+        Some((name.to_owned(), figure.to_owned()))
+    };
+    menu.itemArray().iter().filter_map(row).collect()
+}
+
+/// Tells the menu's delegate that it opens, as AppKit does.
+fn open_menu(menu_bar: &MenuBar) {
+    // SAFETY: a method of the menu's delegate, with its signature.
+    unsafe { msg_send![menu_bar, menuWillOpen: &*menu_bar.ivars().menu] }
+}
+
+fn close_menu(menu_bar: &MenuBar) {
+    // SAFETY: as above.
+    unsafe { msg_send![menu_bar, menuDidClose: &*menu_bar.ivars().menu] }
+}
+
+/// Lets timers in until `done`. A busy Mac can take long; only a fault takes
+/// ten seconds.
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        wait(0.02);
+    }
+}
+
+/// A process of the test's own, which ends with it.
+struct Throwaway(Child);
+
+impl Drop for Throwaway {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The place that the user has in the table.
+fn place(controller: &Controller) -> (isize, isize, f64) {
+    let ui = controller.ui();
+    let scrolled = ui.scroll.contentView().bounds().origin.y;
+    (
+        ui.outline.selectedRow(),
+        ui.outline.numberOfRows(),
+        scrolled,
+    )
+}
+
+/// Whether the app would quit with its window closed, as AppKit asks it.
+fn quits_with_the_window(controller: &Controller) -> bool {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    // SAFETY: a method of the application's delegate, with its signature.
+    unsafe { msg_send![controller, applicationShouldTerminateAfterLastWindowClosed: &*app] }
+}
+
+/// The Dock icon, or the app opened again. Returns whether AppKit is left to
+/// do what it does by itself.
+fn reopen_app(controller: &Controller) -> bool {
+    let app = NSApplication::sharedApplication(MainThreadMarker::new().unwrap());
+    // SAFETY: as above.
+    unsafe { msg_send![controller, applicationShouldHandleReopen: &*app, hasVisibleWindows: false] }
+}
+
+/// The window closes and comes back while the menu bar item is on. The item
+/// has no icon here, and the window is transparent.
+fn the_menu_bar_item_keeps_the_app(controller: &Controller) {
+    let ui = controller.ui();
+    assert!(quits_with_the_window(controller), "off, it quits as ever");
+    assert!(reopen_app(controller), "off, AppKit does what it did");
+
+    controller.set_menu_bar(true, false);
+    assert!(!quits_with_the_window(controller));
+    ui.window.setAlphaValue(0.0);
+    ui.window.orderBack(None);
+    // SAFETY: the first row is an item of this outline.
+    unsafe { ui.outline.expandItem(ui.outline.itemAtRow(0).as_deref()) };
+    ui.outline
+        .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(3), false);
+    ui.scroll
+        .contentView()
+        .scrollToPoint(NSPoint::new(0.0, 30.0));
+    let before = place(controller);
+    assert_eq!((before.0, before.2), (3, 30.0));
+
+    ui.window.performClose(None);
+    assert!(controller.is_closed() && !ui.window.isVisible());
+    assert!(!reopen_app(controller), "the window is brought back here");
+    assert!(!controller.is_closed() && ui.window.isVisible());
+    assert_eq!(place(controller), before, "the place in the table");
+
+    // Off with the window closed: the app does not go on unseen.
+    ui.window.performClose(None);
+    controller.set_menu_bar(false, false);
+    assert!(!controller.is_closed() && ui.window.isVisible());
+    assert!(quits_with_the_window(controller));
+
+    // A sheet cannot open on a window that is not there.
+    controller.set_menu_bar(true, false);
+    ui.window.performClose(None);
+    assert!(controller.sheet_window().isVisible() && !controller.is_closed());
+
+    // Nor does the window close with one open.
+    // SAFETY: `sheet` keeps the window alive, also once closed.
+    let sheet = unsafe {
+        let sheet = NSWindow::new(controller.mtm());
+        sheet.setReleasedWhenClosed(false);
+        sheet
+    };
+    sheet.setAlphaValue(0.0);
+    // SAFETY: a method of the window's delegate, with its signature.
+    let closes = || -> bool { unsafe { msg_send![controller, windowShouldClose: &*ui.window] } };
+    assert!(closes());
+    ui.window.beginSheet_completionHandler(&sheet, None);
+    assert!(!closes(), "a sheet is open");
+    ui.window.endSheet(&sheet);
+    sheet.orderOut(None);
+}
+
+/// The menu reads only while it is open, and a click on an app shows its row.
+fn the_menu_shows_the_apps(controller: &Controller) {
+    let menu_bar = controller.menu_bar().unwrap();
+    let menu = menu_bar.ivars().menu.clone();
+    controller.ui().window.performClose(None);
+    let open = || open_menu(&menu_bar);
+    let close = || close_menu(&menu_bar);
+    let unknown = |rows: &[(String, String)]| {
+        rows[0].1 == MISSING
+            && rows[2..]
+                .iter()
+                .all(|row| row.0 == MISSING && row.1 == MISSING)
+    };
+    assert!(!menu_bar.is_open());
+
+    open();
+    let rows = menu_rows(&menu);
+    let width = menu.size().width;
+    assert_eq!(rows.len(), 5, "CPU, memory and three apps");
+    assert!(unknown(&rows), "nothing has been measured yet");
+    assert!(rows[1].1.ends_with(" GB"), "memory is known at once");
+    wait(0.5);
+    assert!(unknown(&menu_rows(&menu)), "one reading measures nothing");
+    let measured = || menu_rows(&menu).iter().all(|row| row.1 != MISSING);
+    wait_until("two readings measure nothing", measured);
+    let rows = menu_rows(&menu);
+    assert_eq!(menu.size().width, width, "the menu keeps its width");
+    close();
+    assert!(!menu_bar.is_open(), "a closed menu has no timer");
+    wait(1.2);
+    assert!(rows == menu_rows(&menu), "a closed menu is read");
+    open();
+    assert!(
+        unknown(&menu_rows(&menu)),
+        "old figures are not shown again"
+    );
+    wait_until("the menu is not read again", measured);
+    close();
+
+    // The last app, with a search that leaves it out.
+    let ui = controller.ui();
+    let items = menu.itemArray();
+    let item = items.iter().filter(|item| item.tag() != 0).last().unwrap();
+    controller.apply_search("no app has this name");
+    assert_eq!(ui.outline.numberOfRows(), 0);
+    // SAFETY: an action, which takes its sender.
+    let _: () = unsafe { msg_send![&*menu_bar, openApp: &*item] };
+    assert!(ui.window.isVisible());
+    let selected = outline::selected_row(&ui.outline);
+    assert!(selected == Some(Row::Group(item.tag() as u64)));
+    ui.window.orderOut(None);
+}
+
+/// With the window closed nobody else lists the processes.
+fn the_menu_finds_what_started_since(controller: &Controller) {
+    let menu_bar = controller.menu_bar().unwrap();
+    controller.sheet_window().performClose(None);
+    assert!(controller.is_closed());
+    let mut command = Command::new("/bin/sleep");
+    command.arg("60").stdin(Stdio::null());
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    // No other test runs in this program, whose pipes it could inherit.
+    #[allow(clippy::disallowed_methods)]
+    let started = Throwaway(command.spawn().unwrap());
+    let known = || {
+        let pid = started.0.id() as i32;
+        controller.state().monitor.process(pid).is_some()
+    };
+    wait(0.1);
+    assert!(!known(), "a closed menu lists nothing");
+    open_menu(&menu_bar);
+    wait_until("the menu does not see a new process", known);
+    close_menu(&menu_bar);
+}
+
+/// Taking the item off does not count on the menu to say that it closes.
+fn removing_the_item_stops_an_open_menu(controller: &Controller) {
+    let menu_bar = controller.menu_bar().unwrap();
+    open_menu(&menu_bar);
+    assert!(menu_bar.is_open());
+    controller.set_menu_bar(false, false);
+    assert!(!menu_bar.is_open(), "the menu goes on reading");
+    controller.set_menu_bar(true, false);
+}
+
+/// Quitting with the window closed while containers stop. Only the note that
+/// a stop is under way is real: no engine is asked anything.
+fn quitting_during_a_stop_brings_the_window_back(controller: &Controller) {
+    let window = &controller.ui().window;
+    let runtime = controller.containers();
+    controller.sheet_window().performClose(None);
+    assert!(controller.is_closed());
+    assert!(runtime.stops.begin());
+
+    let app = NSApplication::sharedApplication(controller.mtm());
+    // SAFETY: a method of the application's delegate, with its signature.
+    let reply: NSApplicationTerminateReply =
+        unsafe { msg_send![controller, applicationShouldTerminate: &*app] };
+    let question = runtime.question.borrow().clone().expect("a question");
+    assert_eq!(question.alphaValue(), 0.0, "the test shows its sheet");
+    assert_eq!(reply, NSApplicationTerminateReply::TerminateCancel);
+    assert!(!controller.is_closed() && window.isVisible());
+    assert!(
+        window
+            .attachedSheet()
+            .is_some_and(|sheet| sheet == question)
+    );
+
+    // The stop ends, and with it the question.
+    runtime.stops.end();
+    window.endSheet(&question);
+    wait_until("the question stays", || runtime.question.borrow().is_none());
+    window.orderOut(None);
+}
+
+/// A controller of its own whose window, of the view `key`, is sampled as one
+/// in sight. It is never on screen: a locked Mac would say it is covered.
+fn sampled(key: &str) -> Retained<Controller> {
+    let controller = Controller::new(MainThreadMarker::new().unwrap());
+    let index = VIEWS.iter().position(|view| view.key == key).unwrap();
+    controller.build_window(index, false);
+    controller.refresh();
+    controller.start_timer();
+    controller.set_menu_bar(true, false);
+    controller
+}
+
+/// Takes the item off and leaves only the slow timer.
+fn let_go(controller: &Controller) {
+    controller.set_menu_bar(false, false);
+    controller.pause_sampling();
+}
+
+/// The menu has the figures of a window that measures the CPU, and measures by
+/// itself next to one that does not.
+fn the_menu_shares_the_sample_of_the_window() {
+    let measured = |rows: &[(String, String)]| rows[0].1 != MISSING;
+
+    let controller = sampled("cpu");
+    let menu_bar = controller.menu_bar().unwrap();
+    let rows = || menu_rows(&menu_bar.ivars().menu);
+    let of_window = || {
+        let state = controller.state();
+        let usage = Usage::of_sample(&state.monitor, state.hidden)?;
+        let percent = |cpu| monirust::format::percent(cpu, controller.decimal());
+        let apps = usage.apps.iter();
+        let mut all = vec![format!("{:.0} %", usage.total.unwrap())];
+        all.extend(apps.map(|app| percent(app.cpu)));
+        Some(all)
+    };
+    // Without memory, which this view does not read.
+    let of_menu = || {
+        let figures = rows().into_iter().map(|row| row.1).enumerate();
+        let figures = figures.filter(|(index, _)| *index != 1);
+        Some(figures.map(|(_, figure)| figure).collect::<Vec<_>>())
+    };
+    open_menu(&menu_bar);
+    wait_until("the menu has no figures", || measured(&rows()));
+    assert!(of_menu() == of_window(), "the menu measures by itself");
+    for _ in 0..2 {
+        // Asked too often, macOS repeats its counters, and that measures
+        // nothing.
+        wait_until("the window has no new sample", || {
+            wait(0.5);
+            controller.refresh();
+            of_window().is_some()
+        });
+        assert!(of_menu() == of_window(), "the menu does not follow");
+    }
+    close_menu(&menu_bar);
+    let_go(&controller);
+
+    let controller = sampled("memory");
+    let menu_bar = controller.menu_bar().unwrap();
+    open_menu(&menu_bar);
+    wait_until("the menu does not measure by itself", || {
+        measured(&menu_rows(&menu_bar.ivars().menu))
+    });
+    let state = controller.state();
+    assert!(!state.monitor.summary().fresh.system_cpu);
+    assert!(
+        state
+            .monitor
+            .processes()
+            .all(|process| process.cpu.is_none())
+    );
+    drop(state);
+    close_menu(&menu_bar);
+    let_go(&controller);
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -120,6 +456,14 @@ fn main() {
     );
 
     tab_reaches_the_graphs(&controller, &[GraphKind::Cpu, GraphKind::Memory]);
+
+    the_menu_bar_item_keeps_the_app(&controller);
+    the_menu_shows_the_apps(&controller);
+    the_menu_finds_what_started_since(&controller);
+    removing_the_item_stops_an_open_menu(&controller);
+    quitting_during_a_stop_brings_the_window_back(&controller);
+    controller.set_menu_bar(false, false);
+    the_menu_shares_the_sample_of_the_window();
 
     // Another view brings its own graph.
     let cpu = VIEWS.iter().find(|view| view.key == "cpu").unwrap();

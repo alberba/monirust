@@ -41,6 +41,7 @@ Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look
 | --- | --- | --- |
 | [look](docs/design/look.md) | Colours, type, spacing, icons, motion | `src/app/cells.rs`, `src/app/controller.rs`, `assets/icon.svg` |
 | [window](docs/design/window.md) | Window, toolbar, bottom panel, menu bar | `src/app/window.rs`, `src/app/controller.rs`, `src/app/menu.rs`, `src/app/mod.rs` |
+| [menu-bar-item](docs/design/menu-bar-item.md) | The menu bar item, and the app without its window | `src/app/menu_bar.rs`, `src/busiest.rs`, `src/app/controller.rs` |
 | [views](docs/design/views.md) | Views, columns, number formats | `src/views.rs`, `src/app/controller.rs`, `src/app/cells.rs`, `src/app/prefs.rs`, `src/format.rs` |
 | [figures](docs/design/figures.md) | Where each figure is read | `src/monitor.rs`, `src/sys.rs`, `src/nstat.rs` |
 | [table](docs/design/table.md) | Rows, names, search, filters | `src/monitor.rs`, `src/app/controller.rs`, `src/app/outline.rs`, `src/app/rows.rs`, `src/diff.rs`, `src/group.rs`, `src/bundle.rs`, `src/naming.rs`, `src/signature.rs` |

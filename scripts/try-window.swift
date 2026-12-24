@@ -70,7 +70,7 @@ func staysInside(_ target: Target) -> Bool {
     let plain = name.replacingOccurrences(of: #" \(\d+\)$"#, with: "", options: .regularExpression)
     if role == kAXMenuItemRole {
         return holders.last == kAXMenuBarRole && [
-            "selectView:", "toggleHideMacOS:", "toggleHideApple:", "getInfo:", "focusSearch:", "whatsNew:",
+            "selectView:", "toggleHideMacOS:", "toggleHideApple:", "toggleMenuBarItem:", "getInfo:", "focusSearch:", "whatsNew:",
             "checkForUpdates:", "toggleAutomaticUpdates:", "chooseLanguage:", "orderFrontStandardAboutPanel:",
             "hide:", "terminate:", "performMiniaturize:", "performZoom:",
             // These only open the sheet that asks.
@@ -272,7 +272,35 @@ func target(_ element: AXUIElement) -> Target {
         action: read(element, kAXIdentifierAttribute), holders: holders)
 }
 
+/// The icon that the copy has in the menu bar.
+func menuBarItem() -> AXUIElement {
+    guard let bar: AXUIElement = attribute(app, "AXExtrasMenuBar"), let item = children(bar).first else {
+        fail("the copy has no menu bar item")
+    }
+    return item
+}
+
 switch command {
+case "close":
+    guard let button: AXUIElement = attribute(mainWindow(), kAXCloseButtonAttribute) else { fail("no close button") }
+    check(AXUIElementPerformAction(button, kAXPressAction as CFString), "closing the window")
+case "menu":
+    // The menu takes the clicks of the whole Mac while it is open, so it is
+    // this program that closes it, SECONDS later.
+    guard arguments.count == 3, let seconds = Double(arguments[2]), seconds > 0, seconds <= 120 else {
+        fail("menu needs SECONDS, up to 120")
+    }
+    alarm(UInt32(seconds) + 30)
+    let item = menuBarItem()
+    print("icon: “\(name(item))”")
+    // The call does not return while the menu is open.
+    DispatchQueue.global().async { AXUIElementPerformAction(item, kAXPressAction as CFString) }
+    Thread.sleep(forTimeInterval: seconds)
+    guard let menu = children(item).first else { fail("the menu did not open") }
+    for row in children(menu) {
+        print("  “\(name(row))” | \(read(row, kAXDescriptionAttribute) ?? "?")\(enabled(row) ? "" : " disabled")")
+    }
+    check(AXUIElementPerformAction(menu, kAXCancelAction as CFString), "closing the menu")
 case "place":
     guard arguments.count == 4, let x = Double(arguments[2]), let y = Double(arguments[3]) else { fail("place needs X Y") }
     var point = CGPoint(x: x, y: y)

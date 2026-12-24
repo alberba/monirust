@@ -18,6 +18,7 @@ use std::fmt::Write;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 use monirust::background::Sampler;
+use monirust::busiest::{Reader, Usage};
 use monirust::containers::{self as engine, Entry, Figures, Machine, Tracker};
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
@@ -28,7 +29,7 @@ use monirust::monitor::{
     Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary,
 };
 use monirust::peaks::{Moment, Top};
-use monirust::sys::{self, Identity};
+use monirust::sys::{self, Identity, MemoryStats};
 use monirust::texts;
 use monirust::views::{self, Counts, View};
 use objc2::rc::{Retained, autoreleasepool};
@@ -57,6 +58,7 @@ use super::containers;
 use super::ignored;
 use super::info;
 use super::lang::{self, ns};
+use super::menu_bar::MenuBar;
 use super::outline::{self, Tree};
 use super::prefs;
 use super::quit;
@@ -780,6 +782,14 @@ pub struct Ivars {
     syncing_view: Cell<bool>,
     /// The information sheet attached to the window, if open.
     info: RefCell<Option<info::Sheet>>,
+    /// The menu bar item, while the user has it on.
+    menu_bar: RefCell<Option<Retained<MenuBar>>>,
+    /// Whether the window was closed and the menu bar item keeps the app
+    /// running. AppKit does not tell it apart from a minimised or hidden one.
+    closed: Cell<bool>,
+    /// The app picked in the menu of that item while the window was out of
+    /// sight, until its rows are in the order of new figures.
+    to_reveal: Cell<Option<GroupId>>,
     /// Counters for the `MONIRUST_DEBUG` log: samples taken, and outline
     /// steps and rewritten rows in the last refresh.
     samples: Cell<u64>,
@@ -824,6 +834,10 @@ define_class!(
             // does nothing if the window was hidden in the meantime.
             if self.sampling() {
                 self.refresh();
+                // This order is by CPUs just measured, not by none.
+                if let Some(id) = self.ivars().to_reveal.take() {
+                    outline::reveal(self, Row::Group(id));
+                }
             }
         }
 
@@ -833,18 +847,14 @@ define_class!(
             else {
                 return;
             };
-            let text = field.stringValue().to_string();
-            let open = self.has_containers_open();
-            self.ivars().state.borrow_mut().search(&text, open);
-            autoreleasepool(|_| {
-                self.sync_rows();
-                self.expand_search_matches();
-                self.update_cells();
-            });
+            self.apply_search(&field.stringValue().to_string());
         }
 
         #[unsafe(method(focusSearch:))]
         fn focus_search(&self, _sender: Option<&AnyObject>) {
+            if self.is_closed() {
+                self.bring_back();
+            }
             if let (Some(ui), Some(search)) = (self.ivars().ui.get(), self.ivars().search.get()) {
                 ui.window.makeFirstResponder(Some(search));
             }
@@ -900,6 +910,13 @@ define_class!(
         #[unsafe(method(toggleHideApple:))]
         fn toggle_hide_apple(&self, _sender: Option<&AnyObject>) {
             self.toggle_hidden(|hidden| hidden.apple = !hidden.apple);
+        }
+
+        #[unsafe(method(toggleMenuBarItem:))]
+        fn toggle_menu_bar_item(&self, _sender: Option<&AnyObject>) {
+            let on = !self.keeps_running();
+            prefs::save_shows_menu_bar(&NSUserDefaults::standardUserDefaults(), on);
+            self.set_menu_bar(on, true);
         }
 
         #[unsafe(method(searchWeb:))]
@@ -1029,13 +1046,26 @@ define_class!(
                 self.refresh_after(RESUME_DELAY);
             }
             NSApplication::sharedApplication(mtm).activate();
+            if prefs::shows_menu_bar(&NSUserDefaults::standardUserDefaults()) {
+                self.set_menu_bar(true, true);
+            }
             whats_new::show_on_update(self, previous_install);
             updater::check_at_launch(self);
         }
 
         #[unsafe(method(applicationShouldTerminateAfterLastWindowClosed:))]
         fn should_terminate_after_last_window_closed(&self, _app: &NSApplication) -> bool {
-            true
+            !self.keeps_running()
+        }
+
+        /// The Dock icon was clicked, or the app opened again.
+        #[unsafe(method(applicationShouldHandleReopen:hasVisibleWindows:))]
+        fn should_handle_reopen(&self, _app: &NSApplication, _visible: bool) -> bool {
+            let closed = self.is_closed();
+            if closed {
+                self.bring_back();
+            }
+            !closed
         }
 
         #[unsafe(method(applicationSupportsSecureRestorableState:))]
@@ -1071,10 +1101,24 @@ define_class!(
     }
 
     unsafe impl NSWindowDelegate for Controller {
-        // Closing the window quits, and by then there is none to ask in.
+        // Without the menu bar item closing the window quits, and by then
+        // there is none to ask in. With it the window comes back, but not in
+        // the middle of what a sheet is asking.
         #[unsafe(method(windowShouldClose:))]
-        fn window_should_close(&self, _sender: &NSWindow) -> bool {
-            containers::may_quit(self)
+        fn window_should_close(&self, sender: &NSWindow) -> bool {
+            if self.keeps_running() {
+                sender.attachedSheet().is_none()
+            } else {
+                containers::may_quit(self)
+            }
+        }
+
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, _notification: &NSNotification) {
+            if self.keeps_running() {
+                self.ivars().closed.set(true);
+                self.pause_sampling();
+            }
         }
 
         #[unsafe(method(windowDidChangeOcclusionState:))]
@@ -1395,6 +1439,14 @@ define_class!(
                     });
                     true
                 }
+                Some(action) if action == sel!(toggleMenuBarItem:) => {
+                    item.setState(if self.keeps_running() {
+                        NSControlStateValueOn
+                    } else {
+                        NSControlStateValueOff
+                    });
+                    true
+                }
                 Some(action) if action == sel!(getInfo:) => info::can_open_selected(self),
                 Some(action) if action == sel!(getInfoClicked:) => info::can_open_clicked(self),
                 Some(action) if action == sel!(quitProcess:) => quit::can_quit(self),
@@ -1475,6 +1527,9 @@ impl Controller {
             abandoned_button: RefCell::new(None),
             syncing_view: Cell::new(false),
             info: RefCell::new(None),
+            menu_bar: RefCell::new(None),
+            closed: Cell::new(false),
+            to_reveal: Cell::new(None),
             samples: Cell::new(0),
             steps: Cell::new(0),
             rewritten: Cell::new(0),
@@ -1731,6 +1786,9 @@ impl Controller {
             self.update_abandoned_toolbar();
             info::update(self);
             containers::refresh(self);
+            if let Some(menu_bar) = self.menu_bar() {
+                menu_bar.window_sampled(self);
+            }
             self.ivars().state.borrow_mut().prune();
             let state = self.state();
             self.ivars()
@@ -1845,7 +1903,7 @@ impl Controller {
         unsafe { self.performSelector_withObject_afterDelay(sel!(refreshDelayed:), None, seconds) };
     }
 
-    fn start_timer(&self) {
+    pub fn start_timer(&self) {
         // Lets macOS batch our wake-ups with others to save energy.
         self.schedule(INTERVAL, INTERVAL / 10.0, sel!(tick:));
     }
@@ -1957,7 +2015,7 @@ impl Controller {
     /// Stops sampling the window and leaves only its graphs' counters being
     /// read, on a slow timer. Hiding, minimising and covering can each report
     /// the same pause; only the first one counts.
-    fn pause_sampling(&self) {
+    pub fn pause_sampling(&self) {
         if self.ivars().background.borrow().is_some() || self.ivars().ui.get().is_none() {
             return;
         }
@@ -2039,6 +2097,138 @@ impl Controller {
         }
         self.refresh_after(RESUME_DELAY);
         self.start_timer();
+    }
+
+    /// Whether the menu bar item is on, so that the app goes on without a
+    /// window.
+    pub fn keeps_running(&self) -> bool {
+        self.ivars().menu_bar.borrow().is_some()
+    }
+
+    /// Puts the menu bar item on or takes it off. Without it and without a
+    /// window the app would seem gone while it runs, so the window comes back.
+    /// Only the tests do without the `icon`.
+    pub fn set_menu_bar(&self, on: bool, icon: bool) {
+        if on == self.keeps_running() {
+            return;
+        }
+        if on {
+            let menu_bar = MenuBar::new(self, icon);
+            *self.ivars().menu_bar.borrow_mut() = Some(menu_bar);
+            return;
+        }
+        // Dropped at the end: this can be an action of its own menu.
+        let menu_bar = self.ivars().menu_bar.borrow_mut().take();
+        if let Some(menu_bar) = &menu_bar {
+            menu_bar.remove();
+        }
+        if self.is_closed() {
+            self.bring_back();
+        }
+    }
+
+    pub fn menu_bar(&self) -> Option<Retained<MenuBar>> {
+        self.ivars().menu_bar.borrow().clone()
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.ivars().closed.get()
+    }
+
+    /// Shows the window as it was left, wherever it is: closed, minimised,
+    /// hidden or covered.
+    pub fn bring_back(&self) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        let window = &self.ui().window;
+        self.ivars().closed.set(false);
+        if app.isHidden() {
+            app.unhide(None);
+        }
+        if window.isMiniaturized() {
+            window.deminiaturize(None);
+        }
+        window.makeKeyAndOrderFront(None);
+        app.activate();
+        self.resume_sampling();
+    }
+
+    /// The window, to open a sheet on. A sheet needs it on screen, so one that
+    /// was closed comes back, behind the app in use: what the sheet says can
+    /// arrive long after it was asked for.
+    pub fn sheet_window(&self) -> &NSWindow {
+        let window = &self.ui().window;
+        if self.ivars().closed.replace(false) {
+            window.orderFront(None);
+            self.resume_sampling();
+        }
+        window
+    }
+
+    /// Brings the window back with the row of an app selected, unless the app
+    /// has quit. A search that leaves it out is cleared: every view has its
+    /// row.
+    pub fn show_app(&self, id: GroupId) {
+        self.ivars().to_reveal.set((!self.sampling()).then_some(id));
+        self.bring_back();
+        let row = Row::Group(id);
+        if !self.state().exists(row) {
+            return;
+        }
+        self.sync_rows();
+        // Left by a view switch out of sight: it has the selection of then.
+        let pending = self.ivars().state.borrow_mut().pending_outline.take();
+        if let Some(saved) = pending {
+            self.restore_outline(saved);
+        }
+        if !outline::reveal(self, row) && self.state().is_searching() {
+            if let Some(search) = self.ivars().search.get() {
+                search.setStringValue(ns_string!(""));
+            }
+            self.apply_search("");
+            outline::reveal(self, row);
+        }
+    }
+
+    /// CPU for the menu of the menu bar item: that of the window's last
+    /// sample, if its view measures it, or what `reader` measures by itself.
+    /// The two never mix, so the window's baselines and graphs do not change.
+    pub(super) fn menu_usage(&self, reader: &mut Reader) -> Option<Usage> {
+        if self.window_measures_cpu() {
+            *reader = Reader::default();
+            let state = self.state();
+            return Usage::of_sample(&state.monitor, state.hidden);
+        }
+        if !self.sampling() {
+            self.ivars().state.borrow_mut().monitor.list_apps();
+        }
+        let state = self.state();
+        reader.sample(&state.monitor, state.hidden)
+    }
+
+    /// Whether the window is being sampled with the figures of the menu.
+    pub(super) fn window_measures_cpu(&self) -> bool {
+        let needs = self.state().view().needs();
+        self.sampling() && needs.cpu && needs.system_cpu
+    }
+
+    /// Memory for the same menu, read only if the window does not.
+    pub(super) fn menu_memory(&self) -> Option<MemoryStats> {
+        let state = self.state();
+        if self.sampling() && state.view().needs().system_memory {
+            Some(state.monitor.summary().memory)
+        } else {
+            sys::memory_stats()
+        }
+    }
+
+    pub fn apply_search(&self, text: &str) {
+        let open = self.has_containers_open();
+        self.ivars().state.borrow_mut().search(text, open);
+        autoreleasepool(|_| {
+            self.sync_rows();
+            self.expand_search_matches();
+            self.update_cells();
+        });
     }
 
     /// Brings the outline's rows in line with the monitor.

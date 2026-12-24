@@ -10,6 +10,7 @@ mod ignored;
 mod info;
 mod lang;
 mod menu;
+mod menu_bar;
 mod outline;
 mod prefs;
 mod quit;

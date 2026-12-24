@@ -22,8 +22,14 @@ Usage: scripts/try-window.sh COMMAND
                             a cell that says exactly TEXT: a name or a PID
   search RUN TEXT           Type TEXT in the search field; "" clears it
   shot RUN FILE.png [sheet] Capture the window with its sheet, or the sheet only
-  measure RUN [SECONDS]     CPU and memory, over 60 seconds by default, 12
-                            at least; fails when a window was covered
+  close RUN                 Press the close button: the copy goes on only with
+                            its menu bar item, --pref ShowInMenuBar -bool true
+  menu RUN [SECONDS]        Open the menu of that item, for 5 seconds by default,
+                            and list its rows, which are of REAL apps
+  measure RUN [SECONDS] [closed]
+                            CPU and memory, over 60 seconds by default, 12
+                            at least; fails when a window was covered or, with
+                            `closed`, when it was sampled as if it were not
   stop RUN                  Quit the copy and remove all it left
   self-test                 Check the rule that decides what `press` refuses
   clean                     Remove what earlier runs of this script left, and
@@ -225,13 +231,16 @@ start() {
 refreshes() { grep -c '^sample ' "$dir/$1/log" || true; }
 
 measure() {
-	local seconds=${1:-60} copy pid count number=0 processes=() copies=() before=() counts=() bad=''
+	local seconds=${1:-60} closed=${2:-} copy pid count number=0 processes=() copies=() before=() counts=() bad=''
 	[[ $seconds =~ ^[1-9][0-9]{1,3}$ && $seconds -ge 12 ]] || fail "SECONDS is a whole number from 12"
+	[[ -z $closed || $closed == closed ]] || fail "measure takes SECONDS and closed"
+	[[ -z $closed || ! -d $dir/against ]] || fail "a closed window is measured in a run without --against"
 	for copy in this against; do
 		[[ $copy == this || -d $dir/$copy ]] || continue
 		pid=$(pid_of "$copy")
 		copies+=("$copy")
 		processes+=("$copy=$pid")
+		[[ -z $closed ]] || continue
 		# One beside the other enough for both to be seen, and in front.
 		driver place "$pid" $((60 + ${#copies[@]} * 120)) $((80 + ${#copies[@]} * 120)) ||
 			echo "measuring the window of '$copy' where it is"
@@ -244,6 +253,10 @@ measure() {
 		count=$(($(refreshes "$copy") - before[number]))
 		counts+=("$count")
 		number=$((number + 1))
+		if [[ $closed ]]; then
+			((count == 0)) || bad="the window of '$copy' was sampled $count times"
+			continue
+		fi
 		echo "$copy: refreshed $count times of $((seconds / 2))"
 		# Nine of ten, and one that falls on the edge.
 		(((count + 1) * 20 >= seconds * 9)) || bad="the window of '$copy' was covered, hidden or slow"
@@ -286,7 +299,8 @@ command=${1:---help}
 (($# == 0)) || shift
 case $command in
 start) start "$@" ;;
-look) use "${1:-}"; pid=$(pid_of this); driver look "$pid" ;;
+look | close) use "${1:-}"; pid=$(pid_of this); driver "$command" "$pid" ;;
+menu) use "${1:-}"; pid=$(pid_of this); driver menu "$pid" "${2:-5}" ;;
 press | row | search)
 	(($# >= 2)) || fail "$command needs RUN and a text"
 	use "$1"

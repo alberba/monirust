@@ -127,7 +127,7 @@ pub fn confirm(controller: &Controller) {
             start(&this, target.clone());
         }
     });
-    alert.beginSheetModalForWindow_completionHandler(&controller.ui().window, Some(&handler));
+    alert.beginSheetModalForWindow_completionHandler(controller.sheet_window(), Some(&handler));
 }
 
 fn start(controller: &Controller, target: Target) {
