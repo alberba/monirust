@@ -602,8 +602,10 @@ pub fn path(pid: pid_t) -> Option<String> {
 /// directly under `/`.
 pub const DATA_VOLUME: &str = "/System/Volumes/Data";
 
-/// Working folder of `pid`, without symbolic links. `None` when the kernel
-/// does not disclose it, as for another user's process.
+/// Working folder of `pid`, as the kernel knows it. It has no symbolic links
+/// unless the folder was deleted: then it keeps its old path, where a link can
+/// be now. `None` when the kernel does not disclose it, as for another user's
+/// process.
 pub fn working_folder(pid: pid_t) -> Option<String> {
     // SAFETY: `proc_vnodepathinfo` is the layout of this flavor.
     let info = unsafe { pid_info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO) }?;

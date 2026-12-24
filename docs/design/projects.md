@@ -6,8 +6,8 @@
 
 ## Do
 
-- Decide from the path alone, before any disk access, whether a working folder may be looked into; keep the answer for about a minute.
+- Decide from the path alone, before any disk access, whether each step to a working folder may be looked into, and follow links one at a time: the kernel keeps reporting the old path of a deleted folder, where a link can be now. Keep the answer for about a minute.
 
 ## Don't
 
-- Touch the disk, not even with `stat`, inside a home's Desktop, Documents, Downloads, Movies, Music, Pictures, Trash or Library, or on any volume but the startup disk: macOS would ask the user for access. Nor run `git`. A folder that its path and the mount list cannot clear has no project. The same goes for the `HEAD` of a worktree, whose main repository can be elsewhere. Take what `HEAD` says as untrusted text.
+- Touch the disk, not even with `stat`, inside a home's Desktop, Documents, Downloads, Movies, Music, Pictures, Trash or Library, or on any volume but the startup disk: macOS would ask the user for access. Nor run `git`. A folder that its path and the mount list cannot clear has no project. Every step counts, those of links too: a path that enters a guarded folder and leaves it with `..` is not cleared. The same goes for the `HEAD` of a worktree, whose main repository can be elsewhere. Take what `HEAD` says as untrusted text.
