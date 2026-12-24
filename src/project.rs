@@ -107,12 +107,20 @@ pub fn can_read(path: &str) -> bool {
 
 fn leads_to_allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
     path.starts_with('/')
+        // Some of what opens a path tidies its `..` as text first.
         && allowed(path, homes, mounts)
-        && allowed(&without_links(path, homes, mounts), homes, mounts)
+        && without_links(path, homes, mounts).is_ok_and(|real| allowed(&real, homes, mounts))
 }
 
+/// Whether `path` leads only through places that may be looked at, taking none
+/// of its folders for a link. Each step counts: `..` leaves a guarded folder
+/// only after going into it.
 fn allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
-    !is_private(path, homes) && on_startup_disk(path, mounts)
+    let mut at = String::from("/");
+    path.split('/').all(|name| {
+        at = resolve(&at, name);
+        !is_private(&at, homes) && on_startup_disk(&at, mounts)
+    })
 }
 
 /// Finds repositories and remembers the answers by folder.
@@ -172,8 +180,10 @@ impl Finder {
             return found.clone();
         }
         self.read_mounts(sample);
-        let real = without_links(folder, &self.homes, &self.mounts);
-        let found = find(&real, &self.homes, &self.mounts);
+        let found = without_links(folder, &self.homes, &self.mounts)
+            .map_or(Found::Nothing, |real| {
+                find(&real, &self.homes, &self.mounts)
+            });
         self.cache
             .insert(folder.to_owned(), (sample, found.clone()));
         found
@@ -236,18 +246,22 @@ impl Finder {
 /// it.
 fn homes(home: &str, mounts: &[String]) -> Vec<String> {
     let mut homes = vec![without_data_volume(home).to_owned()];
-    let real = without_links(home, &[], mounts);
+    // As far as it could be followed: this only names the folder.
+    let real = without_links(home, &[], mounts).unwrap_or_else(|stopped| stopped);
     if real != homes[0] {
         homes.push(real);
     }
     homes
 }
 
-/// `path` with its symbolic links replaced, one folder at a time. It stops,
-/// keeping the rest as written, before anything on another volume or in a
-/// private folder, so unlike `fs::canonicalize` it never waits for a server or
-/// asks the user for access.
-fn without_links(path: &str, homes: &[String], mounts: &[String]) -> String {
+/// `path` with its symbolic links replaced, one folder at a time. It stops
+/// before anything on another volume or in a private folder, so unlike
+/// `fs::canonicalize` it never waits for a server or asks the user for access.
+///
+/// `Err` when it stopped, or found more links than the kernel follows. It has
+/// the rest as written, with `..` removed as text, so it no longer shows what
+/// the path goes through: it is never a path to open.
+fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<String, String> {
     let mut real = String::from("/");
     let mut rest = path.to_owned();
     // As many links as the kernel follows.
@@ -258,14 +272,16 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> String {
         if name.is_empty() {
             // A name can be written in more than one Unicode form.
             let real = sys::path_on_disk(&real).unwrap_or(real);
-            return without_data_volume(&real).to_owned();
+            return Ok(without_data_volume(&real).to_owned());
         }
         let next = resolve(&real, name);
+        let stopped = || Err(without_data_volume(&resolve(&next, after)).to_owned());
         if !on_startup_disk(&next, mounts) || is_private(&next, homes) {
-            return without_data_volume(&resolve(&next, after)).to_owned();
+            return stopped();
         }
         match fs::read_link(&next) {
-            Ok(target) if links < 32 => {
+            Ok(_) if links == 32 => return stopped(),
+            Ok(target) => {
                 links += 1;
                 let target = target.to_string_lossy();
                 if target.starts_with('/') {
@@ -350,9 +366,9 @@ fn repository_at(folder: &str) -> Option<(Repository, Option<String>)> {
 /// The contents of `HEAD` in `git_dir`, unless its path leads, also through
 /// symbolic links, to a private folder or another volume.
 fn read_head(git_dir: &str, homes: &[String], mounts: &[String]) -> Option<String> {
-    let git_dir = without_links(git_dir, homes, mounts);
+    let git_dir = without_links(git_dir, homes, mounts).ok()?;
     let head = format!("{git_dir}/HEAD");
-    if is_private(&head, homes) || !on_startup_disk(&head, mounts) {
+    if !allowed(&head, homes, mounts) {
         return None;
     }
     // Anyone can put anything there: a link would lead elsewhere, and a pipe
@@ -496,9 +512,11 @@ fn contains_home(folder: &str, homes: &[String]) -> bool {
 
 /// `/System/Volumes/Data/Users/…` is another name for `/Users/…`.
 fn without_data_volume(path: &str) -> &str {
-    path.strip_prefix(sys::DATA_VOLUME)
-        .filter(|rest| rest.starts_with('/'))
-        .unwrap_or(path)
+    // The disk ignores case.
+    match below(path, sys::DATA_VOLUME) {
+        Some(_) => &path[sys::DATA_VOLUME.len()..],
+        None => path,
+    }
 }
 
 fn parent(path: &str) -> &str {
@@ -962,17 +980,19 @@ mod tests {
         symlink(root.path("real"), root.path("nas/eve")).unwrap();
         symlink("nas/eve", root.path("home")).unwrap();
         let home = root.path("home");
-        assert_eq!(without_links(&home, &[], &[]), root.path("real"));
+        assert_eq!(without_links(&home, &[], &[]), Ok(root.path("real")));
         let mount = root.path("nas");
         for mount in [format!("{}{mount}", sys::DATA_VOLUME), mount] {
-            assert_eq!(without_links(&home, &[], &[mount]), root.path("nas/eve"));
+            assert_eq!(
+                without_links(&home, &[], &[mount]),
+                Err(root.path("nas/eve"))
+            );
         }
         symlink("/Users/bob/Documents/eve", root.path("private")).unwrap();
         assert_eq!(
             without_links(&root.path("private/x"), &[], &[]),
-            "/Users/bob/Documents/eve/x"
+            Err("/Users/bob/Documents/eve/x".to_owned())
         );
-        // Neither a loop nor a missing folder matters.
         // The same from the outside, for a file in a folder that is a link.
         let mounts = [root.path("nas")];
         let leads = |path: &str| leads_to_allowed(&root.path(path), &[], &mounts);
@@ -986,15 +1006,190 @@ mod tests {
         assert!(!leads("far/tool"), "a link to another volume");
         assert!(!leads_to_allowed("bin/tool", &[], &mounts), "not a path");
 
+        // A loop leads nowhere, and a missing folder does not matter.
         symlink("loop", root.path("loop")).unwrap();
         assert_eq!(
             without_links(&root.path("loop"), &[], &[]),
-            root.path("loop")
+            Err(root.path("loop"))
         );
         assert_eq!(
             without_links(&root.path("no/one"), &[], &[]),
-            root.path("no/one")
+            Ok(root.path("no/one"))
         );
+    }
+
+    #[test]
+    fn no_step_of_a_path_can_be_a_guarded_place() {
+        let mounts = ["/", sys::DATA_VOLUME, "/nas"].map(str::to_owned);
+        let homes = [alice(), vec!["/home/eve".to_owned()]].concat();
+        let look = |path: &str| allowed(path, &homes, &mounts);
+        for folder in PRIVATE_FOLDERS {
+            for home in ["/Users/alice", "/Users/bob", "/home/eve"] {
+                for path in [
+                    format!("{home}/{folder}/../x"),
+                    format!("{home}/code/../{folder}/../x"),
+                    format!("{home}//{folder}/./x"),
+                    format!("{}{home}/{folder}/../x", sys::DATA_VOLUME),
+                    format!("/system/volumes/data{home}/{folder}/x"),
+                ] {
+                    assert!(!look(&path), "{path}");
+                }
+            }
+        }
+        for path in ["/Volumes/../x", "/x/../Volumes/Backup/../../y", "/nas/../x"] {
+            assert!(!look(path), "{path}");
+        }
+        for path in [
+            "/opt/bin/../Cellar/tool/bin/tool",
+            "/Users/alice/code/../bin/./tool",
+            "/Users/alice/../../opt//tool",
+            "/",
+        ] {
+            assert!(look(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_link_through_a_guarded_place_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        // The home and the volume are invented; what is guarded there is real,
+        // and leads back out, so following any of it would clear the path.
+        let root = Folder::new("through");
+        root.repository("home/x");
+        root.folder("home/code/deep");
+        root.folder("nas/in");
+        for folder in PRIVATE_FOLDERS {
+            root.folder(&format!("home/{folder}/in"));
+        }
+        let homes = [root.path("home")];
+        let mounts = [root.path("nas")];
+        let leads = |path: &str| leads_to_allowed(path, &homes, &mounts);
+        let mut finder = Finder {
+            homes: homes.to_vec(),
+            // Those of sample 1, so that they are not read.
+            mounts: mounts.to_vec(),
+            mounts_read: 1,
+            ..Finder::default()
+        };
+        let mut count = 0;
+        let mut link = |target: &str| {
+            count += 1;
+            let link = root.path(&format!("link{count}"));
+            symlink(target, &link).unwrap();
+            link
+        };
+        // Links lead out of here as they do with the folders written plainly.
+        for plain in ["home/x", "home/code/../x", "home/code/deep/../../x"] {
+            for target in [root.path(plain), plain.to_owned()] {
+                let first = link(&target);
+                let chain = link(&first);
+                for path in [&first, &chain] {
+                    assert!(leads(path), "{target}");
+                    assert!(leads(&format!("{path}/.git/HEAD")), "{target}");
+                    let found = finder.find_written(path, 1);
+                    assert!(matches!(found, Found::Repository(..)), "{target}");
+                    let git_dir = format!("{path}/.git");
+                    assert!(read_head(&git_dir, &homes, &mounts).is_some(), "{target}");
+                }
+            }
+        }
+        let guarded = PRIVATE_FOLDERS.map(|folder| format!("home/{folder}"));
+        for place in guarded.iter().map(String::as_str).chain(["nas"]) {
+            for target in [
+                format!("{place}/../home/x"),
+                format!("{place}/../x"),
+                format!("{place}/in/../../x"),
+                format!("home/code/../../{place}/../home/x"),
+                format!("missing/../{place}/../home/x"),
+            ] {
+                for target in [root.path(&target), target.clone()] {
+                    let first = link(&target);
+                    // A chain, `..` after a link, and a link to a folder of it.
+                    let chain = link(&first);
+                    let after = link(&format!("{chain}/../x"));
+                    for path in [&first, &chain, &after] {
+                        assert!(!leads(path), "{target}");
+                        assert!(!leads(&format!("{path}/.git/HEAD")), "{target}");
+                        assert_eq!(finder.find_written(path, 1), Found::Nothing, "{target}");
+                        let git_dir = format!("{path}/.git");
+                        assert_eq!(read_head(&git_dir, &homes, &mounts), None, "{target}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_follows_a_link_starts_where_it_leads() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("after-link");
+        for inside in ["home/code", "home/x", "home/Music", "far/x", "far/deep"] {
+            root.folder(inside);
+        }
+        symlink("home/code", root.path("near")).unwrap();
+        symlink(root.path("far/deep"), root.path("home/out")).unwrap();
+        let homes = [root.path("home")];
+        let leads = |path: &str| leads_to_allowed(&root.path(path), &homes, &[]);
+        // As text these are `x` and `Music`, outside the home folder.
+        assert!(leads("near/../x"));
+        assert!(!leads("near/../Music"));
+        assert!(!leads("near/../Music/../x"));
+        assert_eq!(
+            without_links(&root.path("near/../x"), &homes, &[]),
+            Ok(root.path("home/x"))
+        );
+        // This one is in `far`, but as text in a guarded folder.
+        assert!(leads("home/out/../x"));
+        assert!(!leads("home/out/../Music"));
+    }
+
+    #[test]
+    fn the_links_of_package_managers_are_cleared() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("packages");
+        root.file("brew/Cellar/tool/1.0/bin/tool", "");
+        root.file("home/.store/pkg@2.0/node_modules/pkg/bin/cli.js", "");
+        for folder in ["brew/bin", "brew/opt", "home/.local/bin", "home/Library"] {
+            root.folder(folder);
+        }
+        for (target, link) in [
+            ("../Cellar/tool/1.0", "brew/opt/tool"),
+            ("../Cellar/tool/1.0/bin/tool", "brew/bin/tool"),
+            ("../.store/pkg@2.0/node_modules/pkg", "home/.local/pkg"),
+            ("../pkg/bin/cli.js", "home/.local/bin/cli"),
+        ] {
+            symlink(target, root.path(link)).unwrap();
+        }
+        let homes = [root.path("home")];
+        for path in [
+            "brew/bin/tool",
+            "brew/opt/tool/bin/tool",
+            "brew/opt/../bin/tool",
+            "home/.local/bin/cli",
+        ] {
+            let path = root.path(path);
+            assert!(fs::metadata(&path).is_ok(), "{path} leads somewhere");
+            assert!(leads_to_allowed(&path, &homes, &[]), "{path}");
+        }
+    }
+
+    #[test]
+    fn more_links_than_the_kernel_follows_clear_nothing() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("many-links");
+        root.repository("shop");
+        symlink("shop", root.path("link1")).unwrap();
+        for n in 2..=33 {
+            symlink(format!("link{}", n - 1), root.path(&format!("link{n}"))).unwrap();
+        }
+        let mut finder = Finder::new(None);
+        for (link, cleared) in [("link32", true), ("link33", false)] {
+            let path = root.path(link);
+            assert_eq!(fs::metadata(&path).is_ok(), cleared, "{link}, the kernel");
+            assert_eq!(leads_to_allowed(&path, &[], &[]), cleared, "{link}");
+            let found = finder.find_written(&path, 1);
+            assert_eq!(matches!(found, Found::Repository(..)), cleared, "{link}");
+        }
     }
 
     #[test]
