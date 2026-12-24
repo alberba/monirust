@@ -602,8 +602,10 @@ pub fn path(pid: pid_t) -> Option<String> {
 /// directly under `/`.
 pub const DATA_VOLUME: &str = "/System/Volumes/Data";
 
-/// Working folder of `pid`, without symbolic links. `None` when the kernel
-/// does not disclose it, as for another user's process.
+/// Working folder of `pid`, as the kernel knows it. It has no symbolic links
+/// unless the folder was deleted: then it keeps its old path, where a link can
+/// be now. `None` when the kernel does not disclose it, as for another user's
+/// process.
 pub fn working_folder(pid: pid_t) -> Option<String> {
     // SAFETY: `proc_vnodepathinfo` is the layout of this flavor.
     let info = unsafe { pid_info::<libc::proc_vnodepathinfo>(pid, libc::PROC_PIDVNODEPATHINFO) }?;
@@ -1894,8 +1896,7 @@ mod tests {
     #[test]
     fn real_processes_keep_an_empty_argv0() {
         use std::os::unix::process::CommandExt;
-        let folder = std::env::temp_dir().join(format!("monirust-argv-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::test_folder::TestFolder::new();
         // The block holds the path as it was given: links of every length
         // cover every padding.
         for length in 1..=8 {
@@ -1917,7 +1918,6 @@ mod tests {
             assert_eq!(strings.args, ["-u", "-"], "{length}");
             assert_eq!(all.unwrap(), ["", "-u", "-"], "{length}");
         }
-        let _ = std::fs::remove_dir_all(&folder);
         assert!(!arguments(std::process::id() as pid_t).unwrap().is_empty());
     }
 
@@ -2074,15 +2074,14 @@ mod tests {
         );
         let before = usage(pid, true, false).expect("own usage with disk");
         let before_disk = before.disk.expect("requested disk counters");
-        let path = std::env::temp_dir().join(format!("monirust-test-disk-{pid}"));
-        let mut file = std::fs::File::create(&path).expect("temp file");
+        let folder = crate::test_folder::TestFolder::new();
+        let mut file = std::fs::File::create(folder.join("written")).expect("temp file");
         use std::io::Write;
         file.write_all(&[0x5a; 1024 * 1024]).expect("write");
         file.sync_all().expect("sync");
         drop(file);
         let after = usage(pid, true, false).expect("own usage with disk");
         let after_disk = after.disk.expect("requested disk counters");
-        let _ = std::fs::remove_file(&path);
         assert!(after_disk.bytes_written >= before_disk.bytes_written);
         assert!(
             after_disk.bytes_written > before_disk.bytes_written,

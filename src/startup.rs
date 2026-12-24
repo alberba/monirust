@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::group::bundle_name;
+use crate::app_names;
 use crate::lang::Text;
 use crate::launch_control::{self, Action, HomeError, Listed, ListedItem};
 use crate::launch_items::{self, Locked, Reason, Refusal, Scope};
@@ -375,7 +375,7 @@ fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
         let Some(path) = path.to_str() else { continue };
         if let Some((team, _)) = developer(signatures.get(path)) {
             let names = apps.entry(team).or_default();
-            names.push(bundle_name(path).to_owned());
+            names.push(app_names::shown(path).into_owned());
         }
     }
     apps
@@ -474,7 +474,7 @@ fn shown_program(program: &str, seen: Program) -> String {
 fn part_name(source: &Source) -> String {
     let item = &source.listed.item;
     if let (Some((bundle, _)), false) = (&source.opens, matches!(author(source), Author::Script)) {
-        return bundle_name(bundle).to_owned();
+        return app_names::shown(bundle).into_owned();
     }
     let by_label = || last_word(&item.label).to_owned();
     let Some(program) = item.program.as_deref() else {
@@ -488,7 +488,7 @@ fn part_name(source: &Source) -> String {
         return by_label();
     }
     if let Some(app) = outermost_app(program) {
-        return bundle_name(app).to_owned();
+        return app_names::shown(app).into_owned();
     }
     let file = file_name(program);
     if file.is_empty() {
@@ -723,6 +723,33 @@ mod tests {
     }
 
     #[test]
+    fn an_item_of_an_app_has_the_name_the_table_shows() {
+        let inside = source(
+            Scope::SystemAgent,
+            "com.example.seek",
+            "/System/Applications/FindMy.app/Contents/MacOS/agent",
+            Some(Signature::Apple),
+        );
+        let mut opener = source(
+            Scope::UserAgent,
+            "com.example.start",
+            "/usr/bin/open",
+            Some(Signature::Apple),
+        );
+        opener.opens = Some((
+            "/System/Applications/FindMy.app".to_owned(),
+            Signature::Apple,
+        ));
+        for source in [inside, opener] {
+            assert_eq!(part_name(&source), "FindMy");
+            app_names::with(
+                |_| "Buscar".to_owned(),
+                || assert_eq!(part_name(&source), "Buscar"),
+            );
+        }
+    }
+
+    #[test]
     fn a_group_of_one_counts_no_parts_and_says_its_state() {
         let sources = [source(
             Scope::UserAgent,
@@ -926,7 +953,7 @@ mod tests {
 
     #[test]
     fn finds_apps_only_one_folder_deep() {
-        let folder = std::env::temp_dir().join(format!("monirust-apps-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         for app in ["One.app", "Suite/Two.app", "Suite/More/Three.app"] {
             std::fs::create_dir_all(folder.join(app)).unwrap();
         }
@@ -936,7 +963,6 @@ mod tests {
             signatures.insert(path.to_str().unwrap(), signed("T1", "Acme").unwrap());
         }
         let mut found = installed_apps(&folder, &mut signatures);
-        std::fs::remove_dir_all(&folder).unwrap();
         let mut names = found.remove("T1").unwrap();
         names.sort();
         assert_eq!(names, ["One", "Two"]);
@@ -963,8 +989,9 @@ mod tests {
     #[test]
     fn a_program_that_cannot_be_read_is_not_gone() {
         use std::os::unix::fs::PermissionsExt;
-        let folder = std::env::temp_dir().join(format!("monirust-look-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let root = crate::test_folder::TestFolder::new();
+        let folder = root.join("closed");
+        std::fs::create_dir(&folder).unwrap();
         let program = folder.join("tool");
         std::fs::write(&program, "x").unwrap();
         let allow = |path: &Path, mode| {

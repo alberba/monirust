@@ -33,9 +33,10 @@ pub fn title(name: &str) -> String {
     texts::search_web_for(name)
 }
 
-/// The name to search for: the app name of a group, the executable name of a
-/// process, even when the row shows the script it runs. None for a project
-/// and for the macOS group, which is no app to search for.
+/// The name to search for: the file's of an app, even when the row shows the
+/// one Finder gives it, and the executable's of a process, even when the row
+/// shows the script it runs. None for a project and for the macOS group, which
+/// is no app to search for.
 pub fn row_name(controller: &Controller, row: Row) -> Option<String> {
     name_in(&controller.state(), row)
 }

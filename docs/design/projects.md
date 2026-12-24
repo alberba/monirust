@@ -6,7 +6,7 @@
 
 ## Do
 
-- Decide from the path alone, before any disk access, whether a working folder may be looked into; keep the answer for about a minute.
+- Decide from the path alone, before any disk access, whether each step to a working folder may be looked into, and follow links one at a time: the kernel keeps reporting the old path of a deleted folder, where a link can be now. Keep the answer for about a minute.
 
 ## Don't
 

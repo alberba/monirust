@@ -272,6 +272,32 @@ fn set(defaults: &NSUserDefaults, value: &NSString, key: &NSString) {
     unsafe { defaults.setObject_forKey(Some(object), key) };
 }
 
+/// Defaults for a test, in a file of its own that goes with them. macOS keeps
+/// a file in the Preferences folder for any other name, also once it is empty.
+#[cfg(test)]
+pub struct TestDefaults {
+    pub defaults: Retained<NSUserDefaults>,
+    pub name: Retained<NSString>,
+    _folder: crate::test_folder::TestFolder,
+}
+
+#[cfg(test)]
+impl TestDefaults {
+    pub fn new() -> Self {
+        let folder = crate::test_folder::TestFolder::new();
+        let name = NSString::from_str(folder.join("test-defaults").to_str().unwrap());
+        TestDefaults {
+            defaults: Self::open(&name),
+            name,
+            _folder: folder,
+        }
+    }
+
+    pub fn open(name: &NSString) -> Retained<NSUserDefaults> {
+        NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(name)).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,20 +305,13 @@ mod tests {
 
     #[test]
     fn the_menu_bar_item_is_off_until_it_is_turned_on() {
-        // Defaults in a file of the test's own: macOS keeps an empty one in the
-        // Preferences folder for every other name.
-        let folder = std::env::temp_dir().join(format!("monirust-prefs-{}", std::process::id()));
-        std::fs::create_dir(&folder).unwrap();
-        let name = NSString::from_str(folder.join("menu-bar").to_str().unwrap());
-        let defaults =
-            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name)).unwrap();
-        let first = shows_menu_bar(&defaults);
+        let own = TestDefaults::new();
+        let defaults = &own.defaults;
+        let first = shows_menu_bar(defaults);
         let saved = [true, false].map(|on| {
-            save_shows_menu_bar(&defaults, on);
-            shows_menu_bar(&defaults)
+            save_shows_menu_bar(defaults, on);
+            shows_menu_bar(defaults)
         });
-        defaults.removePersistentDomainForName(&name);
-        std::fs::remove_dir_all(&folder).unwrap();
         assert!(!first);
         assert_eq!(saved, [true, false]);
     }

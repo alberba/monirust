@@ -9,13 +9,14 @@
 //! The "Never mark as abandoned" choices are a plain [`Ignored`] set here;
 //! the app loads and saves it through `NSUserDefaults`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use libc::pid_t;
 
+use crate::app_names;
 use crate::bundle;
 use crate::format;
-use crate::group;
 use crate::sys::{self, Identity};
 use crate::texts;
 
@@ -128,16 +129,15 @@ pub struct Evidence {
 impl Evidence {
     /// The app name shown in the reason: the resolved bundle name, or the
     /// bundle identifier when no installed app matches it.
-    pub fn app_name(&self) -> &str {
+    pub fn app_name(&self) -> Cow<'_, str> {
         self.app
             .as_deref()
-            .map(group::bundle_name)
-            .unwrap_or(&self.bundle_id)
+            .map_or(Cow::Borrowed(&*self.bundle_id), app_names::shown)
     }
 
     /// Tooltip and sheet reason as of the evaluation.
     pub fn reason(&self) -> String {
-        reason(self.app_name(), self.running_secs)
+        reason(&self.app_name(), self.running_secs)
     }
 }
 
@@ -444,12 +444,7 @@ mod tests {
             "Started by Finder, which has quit; nothing is connected to its input or output; running for "
         ));
 
-        let key = IgnoreKey::new(
-            std::env::current_exe()
-                .expect("test executable")
-                .to_string_lossy(),
-            evidence.args,
-        );
+        let key = IgnoreKey::new(test_support::own_executable(), evidence.args);
         let ignored = Ignored::from_keys([key]);
         assert!(evaluate(orphan.pid, uid, &ignored).is_none());
     }

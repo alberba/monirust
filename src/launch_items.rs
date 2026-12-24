@@ -565,6 +565,7 @@ pub fn is_stopping(output: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folder::TestFolder;
     use crate::unknown::Reason as U;
 
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -664,19 +665,12 @@ mod tests {
 
     #[test]
     fn discovers_plists_under_a_fake_home() {
-        let root = std::env::temp_dir().join(format!(
-            "monirust-launch-items-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
+        let root = TestFolder::new();
         let agents = root.join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).expect("create fake home");
         std::fs::write(agents.join("test.plist"), XML).expect("write plist");
         std::fs::write(agents.join("notes.txt"), b"not a plist").expect("write notes");
         let items = discover_in(root.to_str().expect("utf-8 path"), &[Scope::UserAgent]);
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "io.github.alberba.test");
         assert_eq!(items[0].scope, Scope::UserAgent);
@@ -802,23 +796,11 @@ mod tests {
         assert_eq!(resolve(&items, "missing"), Resolution::NotFound);
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "monirust-launch-items-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
-        std::fs::create_dir_all(&root).expect("create temp dir");
-        root
-    }
-
     #[test]
     fn ignores_symlinks_pointing_outside_a_launch_directory() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("symlink");
+        let root = TestFolder::new();
         let home = root.join("home");
         let agents = home.join("Library/LaunchAgents");
         let outside = root.join("outside");
@@ -837,7 +819,6 @@ mod tests {
         symlink(agents.join("test.plist"), agents.join("alias.plist"))
             .expect("create inner symlink");
         let items = discover_in(home.to_str().expect("utf-8 path"), &[Scope::UserAgent]);
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "io.github.alberba.test");
         assert_eq!(items[0].plist, agents_display(&home));
@@ -851,7 +832,7 @@ mod tests {
     fn compares_canonical_plist_paths() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("canonical");
+        let root = TestFolder::new();
         let real = root.join("real.plist");
         let other = root.join("other.plist");
         let alias = root.join("alias.plist");
@@ -865,7 +846,6 @@ mod tests {
         assert!(same_plist_path(real_text, real_text));
         assert!(!same_plist_path(real_text, other_text));
         assert!(!same_plist_path("/nonexistent/x.plist", real_text));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -898,14 +878,13 @@ mod tests {
 
     #[test]
     fn canonicalises_missing_trailing_components() {
-        let root = temp_dir("lenient-canonical");
+        let root = TestFolder::new();
         let canonical_root = root.canonicalize().expect("canonical temp root");
         let missing = root.join("Library/LaunchAgents");
         assert_eq!(
             canonical_path(&missing),
             Some(canonical_root.join("Library/LaunchAgents"))
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -976,8 +955,7 @@ gui/501 = {
     #[test]
     fn protected_folders_follow_symlinks_and_the_user_folder_does_not() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("monirust-links-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestFolder::new();
         let target = root.join("target");
         std::fs::create_dir_all(&target).unwrap();
         let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -990,7 +968,6 @@ gui/501 = {
         let home = root.join("home");
         let found = discover_in(home.to_str().unwrap(), &[Scope::UserAgent]);
         assert!(found.is_empty(), "a symlink in the user folder is skipped");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

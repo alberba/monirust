@@ -5,6 +5,7 @@
 //! build on it.
 
 pub mod abandoned;
+pub mod app_names;
 pub mod background;
 pub mod bundle;
 pub mod busiest;
@@ -39,5 +40,7 @@ pub mod unknown;
 pub mod update;
 pub mod views;
 
+#[cfg(test)]
+mod test_folder;
 #[cfg(test)]
 mod test_support;

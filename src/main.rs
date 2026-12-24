@@ -3,6 +3,8 @@
 //! same table in a terminal.
 
 mod app;
+#[cfg(test)]
+mod test_folder;
 
 fn main() {
     app::run();
