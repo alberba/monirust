@@ -40,4 +40,6 @@ pub mod update;
 pub mod views;
 
 #[cfg(test)]
+mod test_folder;
+#[cfg(test)]
 mod test_support;

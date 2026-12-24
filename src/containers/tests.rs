@@ -2,6 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use super::*;
+use crate::test_folder::TestFolder;
 
 const SECOND: u64 = 1_000_000_000;
 const MEMORY: Sort = Sort {
@@ -269,15 +270,16 @@ fn a_project_adds_up_what_is_known() {
     assert_eq!(figures(&tracker).memory, None);
 }
 
-struct Folder(PathBuf);
+/// A folder of the test's own, by its real path.
+struct Folder(
+    PathBuf,
+    #[expect(dead_code, reason = "removed with it")] TestFolder,
+);
 
 impl Folder {
-    fn new(name: &str) -> Folder {
-        let name = format!("monirust-containers-{name}-{}", std::process::id());
-        let folder = std::env::temp_dir().join(name);
-        let _ = fs::remove_dir_all(&folder);
-        fs::create_dir_all(&folder).unwrap();
-        Folder(folder.canonicalize().unwrap())
+    fn new() -> Folder {
+        let folder = TestFolder::new();
+        Folder(folder.canonicalize().unwrap(), folder)
     }
 
     fn path(&self, inside: &str) -> String {
@@ -291,15 +293,9 @@ impl Folder {
     }
 }
 
-impl Drop for Folder {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
 #[test]
 fn projects_are_named_by_their_repository_and_branch() {
-    let root = Folder::new("names");
+    let root = Folder::new();
     root.file("shop/.git/HEAD", "ref: refs/heads/main\n");
     root.file("shop/docker/x", "");
     root.file("shop/other/x", "");
@@ -360,7 +356,7 @@ fn projects_are_named_by_their_repository_and_branch() {
 
 #[test]
 fn two_repositories_of_one_name_say_which() {
-    let root = Folder::new("twins");
+    let root = Folder::new();
     root.file("acme/api/.git/HEAD", "ref: refs/heads/main\n");
     root.file("bolt/api/.git/HEAD", "ref: refs/heads/main\n");
     let mut tracker = Tracker::default();
