@@ -41,9 +41,10 @@ JSON (--json), schema_version 1:
                 (parent first, up to and including launchd)
     launch_item {label, plist, scope} or null (scope as in launch-items --help)
     area        what a macOS process works on, as in `list`; null for others
-    explanation {text, source, reference} or null when not known or not of
-                macOS; source is monirust (our words) or manual (quoted from
-                the system manual), reference is where it was read
+    explanation {text, source, reference} or null when not known or not
+                Apple's; source is monirust (our words) or manual (quoted from
+                the system manual, only for the macOS group), reference is
+                where it was read
   On a missing or stale process: error \"not_found\", pid, message.
   On a usage error: schema_version, error \"usage\", message.
 
@@ -328,8 +329,11 @@ pub fn run(args: &[String]) -> i32 {
             .bundle()
             .map_or_else(String::new, |bundle| format!(" {bundle}")),
     );
+    let of_macos = area.is_some();
     if let Some(area) = area {
         println!("Area:        {area}");
+    }
+    if of_macos || explanation.is_some() {
         println!(
             "Does:        {}",
             explanation.map_or_else(
@@ -410,8 +414,8 @@ struct Explanation {
 
 const MANUAL: &str = "manual";
 
-/// What a process of the macOS group does: our text or, failing that, the
-/// system manual's.
+/// What a process of macOS does: our text or, failing that and only in the
+/// macOS group, the system manual's.
 fn explanation(process: &TrackedProcess, kind: Kind) -> Option<Explanation> {
     if let Some(known) = process.known {
         return Some(Explanation {

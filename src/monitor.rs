@@ -66,7 +66,7 @@ pub struct TrackedProcess {
     /// What it runs, when that says more than `name` (see [`naming`]).
     running: Option<String>,
     pub path: Option<String>,
-    /// What it does, for a macOS process we know.
+    /// What it does, for a macOS process we know, in whatever group it is.
     pub known: Option<&'static Known>,
     pub group: GroupId,
     /// Project the process works in, inside an app's group, or its area in
@@ -1565,15 +1565,13 @@ impl Monitor {
                     id
                 }
             };
-            let mut known = None;
             if let Some(group) = self.groups.get_mut(&id) {
                 group.members.push(process.pid);
-                if group.kind() == Kind::System {
-                    known =
-                        self.explanations
-                            .find(process.pid, &process.name, process.path.as_deref());
-                }
             }
+            // Also inside an app: only the file says whose a process is.
+            let known = self
+                .explanations
+                .find(process.pid, &process.name, process.path.as_deref());
             self.processes.insert(
                 process.pid,
                 TrackedProcess {
@@ -4758,10 +4756,7 @@ mod tests {
         memory: Option<u64>,
     ) {
         let name = path.rsplit('/').next().unwrap_or(path).to_owned();
-        let system = monitor.groups[&group].kind() == Kind::System;
-        let known = system
-            .then(|| known::find(pid, &name, Some(path)))
-            .flatten();
+        let known = known::find(pid, &name, Some(path));
         monitor.processes.insert(
             pid,
             TrackedProcess {
@@ -5581,6 +5576,70 @@ mod tests {
         assert!(monitor.process(31).unwrap().known.is_none());
         let other = monitor.process(31).unwrap().project.unwrap();
         assert_eq!(monitor.project(other).unwrap().area(), Some(Area::Other));
+    }
+
+    #[test]
+    fn apples_services_are_explained_inside_an_app_without_an_area() {
+        const APP: &str = "/Applications/Lamps.app";
+        const DECODER: &str = "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTDecoderXPCService.xpc/Contents/MacOS/VTDecoderXPCService";
+        let mut monitor = Monitor::default();
+        let paths = [
+            (50, format!("{APP}/Contents/MacOS/Lamps")),
+            (51, DECODER.to_owned()),
+            // The app's own copy of the name, and a service without a sentence.
+            (52, format!("{APP}/Contents/MacOS/VTDecoderXPCService")),
+            (53, "/usr/libexec/nobody-knows-this".to_owned()),
+        ];
+        for (pid, path) in paths {
+            monitor.fresh.push(Process {
+                pid,
+                ppid: 1,
+                uid: 501,
+                name: path.rsplit('/').next().unwrap().to_owned(),
+                path: Some(path),
+                responsible: Some(50),
+                bundle_id: None,
+                memory: None,
+                cpu: None,
+            });
+            monitor.fresh_state.push(Fresh {
+                running: None,
+                identity: Identity {
+                    unique_id: pid as u64,
+                    version: 1,
+                },
+                cpu_ns: 0,
+                cpu_time: None,
+                threads: None,
+                compressed: None,
+                bytes_read: None,
+                bytes_written: None,
+                read_rate: None,
+                write_rate: None,
+                disk_bytes_read: 0,
+                disk_bytes_written: 0,
+                energy_nj: None,
+                readable: true,
+                ppid: 1,
+                started_ns: 0,
+                args: None,
+                bundle_id: None,
+                starter_app: None,
+                strings_read: true,
+            });
+        }
+        monitor.adopt_fresh();
+        monitor.assign_projects();
+        let known = |pid| {
+            let process = monitor.process(pid).unwrap();
+            assert_eq!(monitor.groups[&process.group].key.bundle(), Some(APP));
+            assert_eq!(process.project, None, "{pid} has an area");
+            process.known.map(|known| known.name)
+        };
+        assert_eq!(known(50), None);
+        assert_eq!(known(51), Some("VTDecoderXPCService"));
+        assert_eq!(known(52), None);
+        assert_eq!(known(53), None);
     }
 
     #[test]

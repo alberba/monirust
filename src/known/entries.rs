@@ -356,6 +356,9 @@ known! {
             "AssetCacheTetheratorService(8)";
     }
     Security {
+        "com.apple.SafariPlatformSupport.Helper" => "Offers AutoFill, such as one-time codes, in the text fields of apps.",
+            "Ofrece el autorrelleno, como los códigos de un solo uso, en los campos de texto de las apps.",
+            "https://github.com/your-moon/tern/issues/82, https://github.com/anthropics/claude-code/issues/106108, https://developer.apple.com/documentation/bundleresources/information-property-list/nsautofillrequirestextcontenttypeforonetimecodeonmac";
         "tccd" => "Controls which apps can use private data, the camera or the microphone.",
             "Controla qué apps pueden usar datos privados, la cámara o el micrófono.",
             "https://github.com/yo-yo-yo-jbo/macos_tcc";
@@ -549,6 +552,9 @@ known! {
             "https://developer.apple.com/documentation/accessibility";
     }
     Files {
+        "com.apple.appkit.xpc.openAndSavePanelService" => "Shows the panels where you choose a file to open or where to save it.",
+            "Muestra los paneles donde eliges qué archivo abrir o dónde guardarlo.",
+            "https://eclecticlight.co/2026/02/07/explainer-xpc/, https://developer.apple.com/documentation/security/accessing-files-from-the-macos-app-sandbox";
         "apfsd" => "Looks after the disks in Apple's format, including their encryption.",
             "Se ocupa de los discos con el formato de Apple, incluido su cifrado.",
             "apfsd(8)";
@@ -758,6 +764,9 @@ known! {
             "cloudtelemetryd(8)";
     }
     System {
+        "MTLCompilerService" => "Prepares the graphics code of apps to run on this Mac's GPU.",
+            "Prepara el código gráfico de las apps para la GPU de este Mac.",
+            "https://developer.apple.com/videos/play/wwdc2020/10615/";
         "kernel_task" => "Is the core of macOS, and also helps keep the processor from getting too hot.",
             "Es el núcleo de macOS y también ayuda a evitar que el procesador se caliente demasiado.",
             "https://support.apple.com/102172";
