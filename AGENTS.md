@@ -37,7 +37,7 @@ next to the copy they use every day.
   Read that index, then only the topic files in `docs/design/` that its table
   gives for the files you change.
 - [CODING_STANDARDS.md](CODING_STANDARDS.md): before writing or reviewing code.
-- [README.md](README.md#development): the four checks to run before a push.
+- [README.md](README.md#development): the checks to run before a push.
 - [release-notes/README.md](release-notes/README.md): before writing one.
 
 A screen that does not exist yet starts as a mock-up that the owner approves.
