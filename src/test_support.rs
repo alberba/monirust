@@ -3,7 +3,7 @@
 //! Each process is started under a disclaimed intermediate shell (so the
 //! shell, then its background child, has no app responsible for it) and the
 //! shell exits, leaving the child adopted by launchd. [`Orphan`] kills the
-//! child, closes its terminal and removes its file when dropped, even when
+//! child, closes its terminal and removes its folder when dropped, even when
 //! the test panics.
 
 #![cfg(test)]
@@ -11,7 +11,6 @@
 use std::ffi::{CString, c_char, c_void};
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +20,10 @@ use std::time::{Duration, Instant};
 use libc::{c_int, pid_t};
 
 use crate::sys::{self, Identity};
+use crate::test_folder::TestFolder;
+
+/// Tells the process of an [`Orphan`] which folder is its own.
+const FOLDER: &str = "MONIRUST_TEST_FOLDER";
 
 /// Serializes spawning with the short window where pipes do not yet have
 /// close-on-exec set, so a parallel test's spawn cannot inherit another
@@ -50,6 +53,82 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+#[test]
+fn a_folder_goes_with_its_test_also_when_it_fails() {
+    let mut paths = Vec::new();
+    for fails in [false, true] {
+        let (send, path) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let folder = TestFolder::new();
+            std::fs::create_dir(folder.join("inside")).unwrap();
+            std::fs::write(folder.join("inside/file"), "x").unwrap();
+            send.send(folder.to_path_buf()).unwrap();
+            assert!(!fails, "a failure made on purpose");
+        });
+        assert_eq!(test.join().is_err(), fails);
+        paths.push(path.recv().unwrap());
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert!(!paths.iter().any(|path| path.exists()));
+}
+
+#[test]
+fn a_new_folder_that_cannot_be_used_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = TestFolder::new();
+    let closed = parent.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(crate::test_folder::claim(&closed).is_err());
+    assert!(!closed.exists());
+}
+
+#[test]
+fn only_folders_of_tests_that_ended_are_leftovers() {
+    use crate::test_folder::{is_leftover, make, open, remove_leftovers};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // A process being started holds what is open here until its `exec`.
+    let _guard = spawn_lock();
+    let parent = TestFolder::new();
+    let (used, lock) = make(&parent);
+    let (left, ended) = make(&parent);
+    // macOS closes it in the same way for a process that is killed.
+    drop(ended);
+    let closed = left.join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::write(closed.join("file"), "x").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // Like those of the tests, but nothing says that they made them.
+    let folder = parent.join("monirust-tmp-1-0");
+    let file = parent.join("monirust-tmp-1-1");
+    let link = parent.join("monirust-tmp-1-2");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, "x").unwrap();
+    // One that has the mark, by another name and by a link to it.
+    let (marked, ended) = make(&parent);
+    drop(ended);
+    let renamed = parent.join("lamps");
+    let opened = open(&marked).unwrap();
+    assert!(is_leftover(&marked, &opened));
+    fs::rename(&marked, &renamed).unwrap();
+    fs::create_dir(&marked).unwrap();
+    assert!(!is_leftover(&marked, &opened), "another folder by now");
+    drop(opened);
+    symlink(&renamed, &link).unwrap();
+    assert!(open(&link).is_err());
+
+    remove_leftovers(&parent);
+    assert!(!left.exists());
+    for path in [&used, &folder, &file, &link, &marked, &renamed] {
+        assert!(path.exists(), "{}", path.display());
+    }
+    drop(lock);
+    remove_leftovers(&parent);
+    assert!(!used.exists());
+}
+
 /// An app that starts its own executable again and stays until that one ends.
 #[test]
 #[ignore = "helper process for the helper test"]
@@ -71,6 +150,43 @@ fn waits_for_input_to_close() {
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
 }
 
+/// Seconds a helper stays when its test does not stop it, if not the usual.
+const LIMIT: &str = "MONIRUST_TEST_LIMIT";
+
+/// Makes macOS end this helper after a while, as nobody else does once the
+/// test program is killed. It holds too after running another program.
+fn end_alone() {
+    let limit = std::env::var(LIMIT).ok().and_then(|text| text.parse().ok());
+    // SAFETY: it only sets a timer, whose signal nothing here handles.
+    unsafe { libc::alarm(limit.unwrap_or(300)) };
+}
+
+#[test]
+fn helpers_end_when_nobody_stops_them() {
+    use std::os::unix::process::ExitStatusExt;
+    let helpers = ["", "stubborn_", "changing_", "stdout_to_file_"].map(|kind| {
+        let name = format!("test_support::{kind}sleeper");
+        let mut command = Command::new(own_executable());
+        command.args(["--exact", &name, "--ignored"]);
+        command.env(LIMIT, "1").stdin(std::process::Stdio::null());
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        (name, spawn(&mut command))
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ended = helpers.map(|(name, mut child)| {
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        (name, child.wait().unwrap().signal())
+    });
+    for (name, signal) in ended {
+        assert_eq!(signal, Some(libc::SIGALRM), "{name}");
+    }
+}
+
 /// The process [`spawn_orphan`] starts in the background. Ignored so a
 /// normal test run never reaches it; it only exists to be spawned as a
 /// non-system executable (the kernel hides the environment of system
@@ -78,6 +194,7 @@ fn waits_for_input_to_close() {
 #[test]
 #[ignore = "helper process for orphan tests"]
 fn sleeper() {
+    end_alone();
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -87,6 +204,7 @@ fn sleeper() {
 #[test]
 #[ignore = "helper process for orphan tests"]
 fn stubborn_sleeper() {
+    end_alone();
     // SAFETY: installing SIG_IGN needs no handler state.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
@@ -107,6 +225,7 @@ extern "C" fn request_program_change(_signal: libc::c_int) {
 #[ignore = "helper process for orphan tests"]
 fn changing_sleeper() {
     use std::os::unix::process::CommandExt;
+    end_alone();
     // SAFETY: the handler only sets an atomic flag.
     unsafe {
         libc::signal(
@@ -131,6 +250,7 @@ extern "C" fn request_stdout_switch(_signal: libc::c_int) {
 #[test]
 #[ignore = "helper process for orphan tests"]
 fn stdout_to_file_sleeper() {
+    end_alone();
     // SAFETY: the handler only sets an atomic flag.
     unsafe {
         libc::signal(
@@ -140,8 +260,8 @@ fn stdout_to_file_sleeper() {
     }
     loop {
         if SWITCH_STDOUT.swap(false, Ordering::Relaxed) {
-            let path =
-                std::env::temp_dir().join(format!("monirust-test-stdout-{}", std::process::id()));
+            let folder = std::env::var_os(FOLDER).expect("folder of the orphan");
+            let path = std::path::Path::new(&folder).join("switched-stdout");
             if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
                 // SAFETY: valid C path and plain descriptor calls.
                 unsafe {
@@ -180,10 +300,11 @@ pub enum Stdio {
 pub struct Orphan {
     pub pid: pid_t,
     pub identity: Identity,
-    file: Option<PathBuf>,
     pty_master: Option<RawFd>,
     /// Parent ends of the pipes held open by [`Stdio::OpenPipes`].
     peers: Vec<RawFd>,
+    /// Goes once the process has ended.
+    _folder: TestFolder,
 }
 
 impl Orphan {
@@ -220,9 +341,6 @@ impl Drop for Orphan {
             // SAFETY: we own this descriptor.
             unsafe { libc::close(master) };
         }
-        if let Some(file) = self.file.take() {
-            let _ = std::fs::remove_file(file);
-        }
     }
 }
 
@@ -235,22 +353,12 @@ fn dup_high(fd: RawFd) -> RawFd {
     high
 }
 
-fn temp_file() -> (RawFd, PathBuf) {
-    let unique = format!(
-        "monirust-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_nanos())
-    );
-    let path = std::env::temp_dir().join(unique);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .expect("temporary file");
-    (file.into_raw_fd(), path)
+/// The path of this program as macOS gives it for the process of an
+/// [`Orphan`]: a checkout can be under a link, as `/tmp` is.
+pub fn own_executable() -> String {
+    let path = std::env::current_exe().and_then(|path| path.canonicalize());
+    let path = path.expect("current test executable");
+    path.to_str().expect("utf-8 path").to_owned()
 }
 
 /// Starts a real orphaned process with `bundle_id` in its environment (or
@@ -274,7 +382,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     let keep_peers = matches!(stdio, Stdio::OpenPipes);
     let mut peers: Vec<RawFd> = Vec::new();
 
-    let mut file = None;
+    let folder = TestFolder::new();
     let mut pty_master = None;
     let (child_stdout, child_stderr, parent_stdout, parent_stderr) = match stdio {
         Stdio::ClosedPipes | Stdio::OpenPipes => {
@@ -290,9 +398,8 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
             (child_out, child_err, Some(parent_out), Some(parent_err))
         }
         Stdio::FileStdout => {
-            let (fd, path) = temp_file();
-            file = Some(path);
-            let child_out = dup_high(fd);
+            let file = std::fs::File::create(folder.join("stdout")).expect("temporary file");
+            let child_out = dup_high(file.into_raw_fd());
             let mut err = [0 as RawFd; 2];
             assert_eq!(unsafe { libc::pipe(err.as_mut_ptr()) }, 0);
             let child_err = dup_high(err[1]);
@@ -356,8 +463,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
         );
     }
 
-    let exe = std::env::current_exe().expect("current test executable");
-    let exe_text = exe.to_string_lossy().into_owned();
+    let exe_text = own_executable();
     let program = CString::new("/bin/sh").unwrap();
     let script = CString::new(format!(
         "\"$1\" --exact {helper} --ignored --nocapture --test-threads=1 <&0 >&1 2>&2 & echo $! >&3"
@@ -379,7 +485,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     let mut env_storage: Vec<CString> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.as_bytes();
-            if name == b"__CFBundleIdentifier" {
+            if name == b"__CFBundleIdentifier" || name == FOLDER.as_bytes() {
                 return None;
             }
             let mut entry = name.to_vec();
@@ -391,6 +497,9 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     if let Some(bundle_id) = bundle_id {
         env_storage.push(CString::new(format!("__CFBundleIdentifier={bundle_id}")).unwrap());
     }
+    let mut own_folder = format!("{FOLDER}=").into_bytes();
+    own_folder.extend_from_slice(folder.as_os_str().as_bytes());
+    env_storage.push(CString::new(own_folder).unwrap());
     let mut envp: Vec<*mut c_char> = env_storage
         .iter()
         .map(|entry| entry.as_ptr().cast_mut())
@@ -537,9 +646,9 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     Orphan {
         pid,
         identity,
-        file,
         pty_master,
         peers,
+        _folder: folder,
     }
 }
 
@@ -594,24 +703,23 @@ pub const REFUSED_APP: &str = "/System/Cryptexes/App/../App/System/Applications/
 /// The launch agents beside [`REFUSED_APP`].
 pub const REFUSED_AGENTS: &str = "/System/Cryptexes/App/../App/System/Library/LaunchAgents";
 
-/// A folder that is removed with it.
-pub struct Scratch(std::path::PathBuf);
+/// A folder for the files of a test, by its real path: `can_read` follows the
+/// links on the way.
+pub struct Scratch {
+    folder: std::path::PathBuf,
+    _files: crate::test_folder::TestFolder,
+}
 
 impl Scratch {
-    pub fn new(name: &str) -> Self {
-        let name = format!("monirust-{name}-{}", std::process::id());
-        let folder = std::env::temp_dir().join(name);
-        std::fs::create_dir_all(&folder).unwrap();
-        Scratch(folder.canonicalize().unwrap())
+    pub fn new() -> Self {
+        let files = crate::test_folder::TestFolder::new();
+        Scratch {
+            folder: files.canonicalize().unwrap(),
+            _files: files,
+        }
     }
 
     pub fn path(&self, name: &str) -> String {
-        self.0.join(name).to_str().unwrap().to_owned()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        self.folder.join(name).to_str().unwrap().to_owned()
     }
 }

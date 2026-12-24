@@ -168,15 +168,13 @@ pub fn discover_in(home: &str, scopes: &[Scope]) -> Vec<LaunchItem> {
         if dir.is_empty() {
             continue;
         }
-        let may_read = if scope == Scope::UserAgent {
-            may_read_user_agents(home)
+        let mut paths = if scope != Scope::UserAgent {
+            machine_plists_in(&dir)
+        } else if may_read_user_agents(home) {
+            plists_in(Path::new(&dir), false)
         } else {
-            disk::may_read(&dir)
+            Vec::new()
         };
-        if !may_read {
-            continue;
-        }
-        let mut paths = plists_in(Path::new(&dir), scope != Scope::UserAgent);
         paths.sort();
         for path in paths {
             let Some(path_text) = path.to_str() else {
@@ -226,6 +224,14 @@ fn plists_in(folder: &Path, follow_links: bool) -> Vec<PathBuf> {
         })
         .map(|entry| entry.path())
         .collect()
+}
+
+/// The same in a root-owned folder, if it may be read.
+fn machine_plists_in(folder: &str) -> Vec<PathBuf> {
+    if !disk::may_read(folder) {
+        return Vec::new();
+    }
+    plists_in(Path::new(folder), true)
 }
 
 /// Whether the launch agents of the user whose home is `home` may be read. They
@@ -339,6 +345,9 @@ impl Reason {
             Reason::MissingProgram => texts::PROGRAM_MISSING,
             Reason::Unknown(UnknownReason::Unsigned) => texts::PROGRAM_UNSIGNED,
             Reason::Unknown(UnknownReason::AdHoc) => texts::PROGRAM_AD_HOC,
+            Reason::Unknown(UnknownReason::SignatureNotChecked) => {
+                texts::PROGRAM_SIGNATURE_NOT_CHECKED
+            }
             Reason::Unknown(UnknownReason::TemporaryDirectory) => texts::PROGRAM_TEMPORARY,
             Reason::Unknown(UnknownReason::DownloadsDirectory) => texts::PROGRAM_DOWNLOADS,
             Reason::Unknown(UnknownReason::HiddenDirectory) => texts::PROGRAM_HIDDEN,
@@ -352,7 +361,8 @@ impl Reason {
 }
 
 /// Reasons a launch item is marked, in a stable order. `program_exists` and
-/// `signature` are ignored when there is no program path.
+/// `signature` are ignored when there is no program path; without a `signature`
+/// it could not be read.
 pub fn classify_program(
     program: Option<&str>,
     program_exists: bool,
@@ -364,10 +374,11 @@ pub fn classify_program(
     if !program_exists {
         return vec![Reason::MissingProgram];
     }
-    let Some(signature) = signature else {
-        return Vec::new();
-    };
-    unknown::app_reasons(program, signature)
+    signature
+        .map_or_else(
+            || unknown::unread_reasons(program),
+            |signature| unknown::app_reasons(program, signature),
+        )
         .into_iter()
         .map(Reason::Unknown)
         .collect()
@@ -377,6 +388,14 @@ pub fn classify_program(
 /// path alone gives.
 pub fn classify_path(program: &str) -> Vec<Reason> {
     unknown::location_reasons(program)
+        .into_iter()
+        .map(Reason::Unknown)
+        .collect()
+}
+
+/// The same for one that could not be looked at, although it should.
+pub fn classify_unread(program: &str) -> Vec<Reason> {
+    unknown::unread_reasons(program)
         .into_iter()
         .map(Reason::Unknown)
         .collect()
@@ -604,6 +623,7 @@ pub fn is_stopping(output: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folder::TestFolder;
     use crate::unknown::Reason as U;
 
     const XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -703,19 +723,12 @@ mod tests {
 
     #[test]
     fn discovers_plists_under_a_fake_home() {
-        let root = std::env::temp_dir().join(format!(
-            "monirust-launch-items-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
+        let root = TestFolder::new();
         let agents = root.join("Library/LaunchAgents");
         std::fs::create_dir_all(&agents).expect("create fake home");
         std::fs::write(agents.join("test.plist"), XML).expect("write plist");
         std::fs::write(agents.join("notes.txt"), b"not a plist").expect("write notes");
         let items = discover_in(root.to_str().expect("utf-8 path"), &[Scope::UserAgent]);
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "io.github.alberba.test");
         assert_eq!(items[0].scope, Scope::UserAgent);
@@ -738,6 +751,10 @@ mod tests {
         assert_eq!(
             classify_program(Some("/bin/ls"), true, Some(&Signature::AdHoc)),
             [Reason::Unknown(U::AdHoc)]
+        );
+        assert_eq!(
+            classify_program(Some("/bin/ls"), true, None),
+            [Reason::Unknown(U::SignatureNotChecked)]
         );
         assert!(classify_program(Some("/bin/ls"), true, Some(&Signature::Apple)).is_empty());
         assert!(classify_program(Some("/bin/ls"), true, Some(&developer_id())).is_empty());
@@ -841,23 +858,11 @@ mod tests {
         assert_eq!(resolve(&items, "missing"), Resolution::NotFound);
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "monirust-launch-items-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |duration| duration.as_nanos())
-        ));
-        std::fs::create_dir_all(&root).expect("create temp dir");
-        root
-    }
-
     #[test]
     fn ignores_symlinks_pointing_outside_a_launch_directory() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("symlink");
+        let root = TestFolder::new();
         let home = root.join("home");
         let agents = home.join("Library/LaunchAgents");
         let outside = root.join("outside");
@@ -876,7 +881,6 @@ mod tests {
         symlink(agents.join("test.plist"), agents.join("alias.plist"))
             .expect("create inner symlink");
         let items = discover_in(home.to_str().expect("utf-8 path"), &[Scope::UserAgent]);
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].label, "io.github.alberba.test");
         assert_eq!(items[0].plist, agents_display(&home));
@@ -896,7 +900,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .find(|name| name.ends_with(".plist"))
             .expect("Safari has launch agents");
-        let root = Scratch::new("launch-links");
+        let root = Scratch::new();
         let folder = root.path("agents");
         std::fs::create_dir_all(&folder).unwrap();
         std::fs::write(root.path("real.plist"), XML).unwrap();
@@ -907,7 +911,8 @@ mod tests {
         let safari = format!("/System/Cryptexes/App/System/Library/LaunchAgents/{refused}");
         symlink(safari, root.path("agents/safari.plist")).unwrap();
         assert!(Path::new(&root.path("agents/away.plist")).is_file());
-        let mut found = plists_in(Path::new(&folder), true);
+        assert!(machine_plists_in(REFUSED_AGENTS).is_empty());
+        let mut found = machine_plists_in(&folder);
         found.sort();
         let paths = ["near", "safari"].map(|name| root.path(&format!("agents/{name}.plist")));
         assert_eq!(found, paths.map(PathBuf::from));
@@ -921,7 +926,7 @@ mod tests {
         use crate::test_support::{REFUSED_AGENTS, Scratch};
         use std::os::unix::fs::symlink;
 
-        let root = Scratch::new("agents-link");
+        let root = Scratch::new();
         std::fs::create_dir_all(root.path("dotfiles/LaunchAgents")).unwrap();
         std::fs::write(root.path("dotfiles/LaunchAgents/a.plist"), XML).unwrap();
         let above = REFUSED_AGENTS.strip_suffix("/LaunchAgents").unwrap();
@@ -950,7 +955,7 @@ mod tests {
     fn compares_canonical_plist_paths() {
         use std::os::unix::fs::symlink;
 
-        let root = temp_dir("canonical");
+        let root = TestFolder::new();
         let real = root.join("real.plist");
         let other = root.join("other.plist");
         let alias = root.join("alias.plist");
@@ -964,7 +969,6 @@ mod tests {
         assert!(same_plist_path(real_text, real_text));
         assert!(!same_plist_path(real_text, other_text));
         assert!(!same_plist_path("/nonexistent/x.plist", real_text));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -997,14 +1001,13 @@ mod tests {
 
     #[test]
     fn canonicalises_missing_trailing_components() {
-        let root = temp_dir("lenient-canonical");
+        let root = TestFolder::new();
         let canonical_root = root.canonicalize().expect("canonical temp root");
         let missing = root.join("Library/LaunchAgents");
         assert_eq!(
             canonical_path(&missing),
             Some(canonical_root.join("Library/LaunchAgents"))
         );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1075,8 +1078,7 @@ gui/501 = {
     #[test]
     fn protected_folders_follow_symlinks_and_the_user_folder_does_not() {
         use std::os::unix::fs::symlink;
-        let root = std::env::temp_dir().join(format!("monirust-links-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestFolder::new();
         let target = root.join("target");
         std::fs::create_dir_all(&target).unwrap();
         let plist = br#"<?xml version="1.0" encoding="UTF-8"?>
@@ -1089,7 +1091,6 @@ gui/501 = {
         let home = root.join("home");
         let found = discover_in(home.to_str().unwrap(), &[Scope::UserAgent]);
         assert!(found.is_empty(), "a symlink in the user folder is skipped");
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

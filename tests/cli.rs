@@ -1,6 +1,9 @@
 //! End-to-end checks of the `monirust-cli` binary, including a real quit and
 //! the dry-run promise that nothing is signalled.
 
+#[path = "../src/test_folder.rs"]
+mod test_folder;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
@@ -12,6 +15,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use libc::pid_t;
+use test_folder::TestFolder;
 
 const CLI: &str = env!("CARGO_BIN_EXE_monirust-cli");
 
@@ -110,7 +114,7 @@ impl Drop for SleepGuard {
 /// A copy of a program with a unique executable name, so its process group
 /// cannot collide with other processes on the machine.
 struct Fixture {
-    dir: PathBuf,
+    dir: TestFolder,
     name: String,
     path: PathBuf,
 }
@@ -139,11 +143,9 @@ impl Fixture {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("monirust-cli-fixture-{}-{id}", std::process::id());
-        let dir = std::env::temp_dir().join(&name);
+        let dir = TestFolder::new();
         let path = dir.join(&name);
-        // First of all, so that a failure below removes the folder too.
         let fixture = Fixture { dir, name, path };
-        fs::create_dir_all(&fixture.dir).expect("create fixture dir");
         fs::copy(program, &fixture.path).expect("copy fixture program");
         let mut permissions = fs::metadata(&fixture.path)
             .expect("fixture metadata")
@@ -151,12 +153,6 @@ impl Fixture {
         permissions.set_mode(0o755);
         fs::set_permissions(&fixture.path, permissions).expect("make fixture executable");
         fixture
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -521,10 +517,7 @@ fn usage_errors_are_json_with_json_flag() {
 fn launch_items_ignores_home_for_the_user_scope() {
     // Even an ordinary fake HOME is ignored: the user scope comes from the
     // user database, not $HOME.
-    let fake_home = std::env::temp_dir().join(format!(
-        "monirust-cli-untrusted-home-{}",
-        std::process::id()
-    ));
+    let fake_home = TestFolder::new();
     fs::create_dir_all(fake_home.join("Library/LaunchAgents")).expect("create fake home");
     let fake_label = format!("com.monirust.test.fakehome.{}", std::process::id());
     fs::write(
@@ -540,7 +533,6 @@ fn launch_items_ignores_home_for_the_user_scope() {
     .expect("write fake plist");
     let output = run_cli_with_home(&["launch-items", "--json"], &fake_home);
     let body = stdout(&output);
-    let _ = fs::remove_dir_all(&fake_home);
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(
         !body.contains(&fake_label),
@@ -667,8 +659,15 @@ fn launch_items_help_and_missing_label() {
 #[test]
 fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
     let name = format!("monirust-report-{}.sh", std::process::id());
-    let script = std::env::temp_dir().join(&name);
-    fs::write(&script, "while :; do /bin/sleep 300; done\n").expect("write script");
+    let folder = TestFolder::new();
+    let script = folder.join(&name);
+    // Waits by itself, as a program it started would outlive it, and only for
+    // a while, in case these tests are killed.
+    let pipe = folder.join("pipe");
+    let made = output(Command::new("/usr/bin/mkfifo").arg(&pipe));
+    assert!(made.status.success(), "{}", stderr(&made));
+    let wait = format!("read -r -t 300 _ <> '{}'; :", pipe.display());
+    fs::write(&script, &wait).expect("write script");
     let shell = SleepGuard::spawn_program(
         Path::new("/bin/bash"),
         &[script.to_str().unwrap(), "--password=hunter2"],
@@ -676,12 +675,9 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
 
     let table = run_cli(&["list", "--expand", "--filter", &name]);
     let json = run_cli(&["list", "--json", "--filter", &name]);
-    let inline = SleepGuard::spawn_program(
-        Path::new("/bin/bash"),
-        &["-c", "read -r _ < /dev/zero; : hunter2"],
-    );
+    let inline =
+        SleepGuard::spawn_program(Path::new("/bin/bash"), &["-c", &format!("{wait} hunter2")]);
     let whole = run_cli(&["list", "--expand"]);
-    let _ = fs::remove_file(&script);
 
     let table = stdout(&table);
     // The human table cuts long names.
@@ -784,6 +780,38 @@ fn list_names_each_helper_of_an_app_after_its_role() {
         assert!(table.contains(&format!(" {name} ")), "{name}: {table}");
     }
     assert!(!json.contains("hunter2") && !table.contains("hunter2"));
+}
+
+/// The broken declaration of an invented app could name any file, so its
+/// signature is not read, and that must show.
+#[test]
+fn unknown_lists_an_app_whose_signature_was_not_read() {
+    let program = Fixture::copy_of(&std::env::current_exe().expect("own path"));
+    let bundle = program.dir.join(format!("{}.app", program.name));
+    let programs = bundle.join("Contents/MacOS");
+    fs::create_dir_all(&programs).expect("create fixture app");
+    fs::write(bundle.join("Contents/Info.plist"), "broken").expect("write declaration");
+    let app = programs.join(&program.name);
+    fs::copy(&program.path, &app).expect("copy fixture program");
+    let mut child = spawn(
+        Command::new(&app)
+            .args(["--exact", "acme_helper", "--ignored"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    let json = stdout(&run_cli(&["unknown", "--json"]));
+    drop(child.stdin.take());
+    let _ = child.wait();
+    let start = json
+        .find(&format!("{}.app\"", program.name))
+        .expect("listed");
+    let end = json[start..].find("\"processes\"").expect("its processes");
+    let entry = &json[start..start + end];
+    assert!(entry.contains("\"signature\":null"), "{entry}");
+    for reason in ["signature_not_checked", "temporary_directory"] {
+        assert!(entry.contains(reason), "{entry}");
+    }
 }
 
 /// The invented app of the test below: starts itself again, an extension of

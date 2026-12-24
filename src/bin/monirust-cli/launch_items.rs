@@ -4,7 +4,6 @@
 use std::collections::HashMap;
 
 use libc::pid_t;
-use monirust::disk;
 use monirust::format::MISSING;
 use monirust::launch_control::{self, Action, HomeError, current_home, launchctl_output};
 use monirust::launch_items::{self as rules, Scope};
@@ -34,6 +33,7 @@ Each item reports:
     missing_program      no Program/ProgramArguments, or the path is gone
     unsigned             program is not code signed
     ad_hoc               program is signed ad hoc
+    signature_not_checked  the signature of the program could not be read
     temporary_directory  program path is under /tmp, /var/folders or similar
     downloads_directory  program path has a Downloads directory
     hidden_directory     program path has a hidden (dot) directory
@@ -203,7 +203,7 @@ fn list(json: bool, all: bool) -> i32 {
     } else {
         &[Scope::UserAgent, Scope::LocalAgent, Scope::LocalDaemon]
     };
-    let listed = launch_control::list(&home, uid, scopes, disk::may_read);
+    let listed = launch_control::list(&home, uid, scopes, |_| true);
     if json {
         let items = listed
             .iter()

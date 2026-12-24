@@ -11,8 +11,8 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::app_names;
 use crate::disk;
-use crate::group::bundle_name;
 use crate::lang::Text;
 use crate::launch_control::{self, Action, HomeError, Listed, ListedItem};
 use crate::launch_items::{self, Locked, Reason, Refusal, Scope};
@@ -252,7 +252,7 @@ pub fn unchanged(action: Action, asked: &[Part], now: &[Thing]) -> Vec<Part> {
 pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
     let home = launch_control::current_home()?;
     let scopes = [Scope::UserAgent, Scope::LocalAgent, Scope::LocalDaemon];
-    let listed = launch_control::list(&home, sys::current_uid(), &scopes, disk::may_read);
+    let listed = launch_control::list(&home, sys::current_uid(), &scopes, |_| true);
     // Whether a label is only the user's takes knowing them all.
     let items = launch_items::discover(&home);
     let mut signatures = SignatureCache::default();
@@ -288,7 +288,7 @@ pub fn list_macos() -> Result<Vec<Thing>, HomeError> {
 /// The same with who signed each program. There are hundreds, and reading them
 /// can take many seconds the first time; it stops early once `cancelled`.
 pub fn read_macos(cancelled: &AtomicBool) -> Result<Vec<Thing>, HomeError> {
-    macos(|path| !cancelled.load(Ordering::Relaxed) && disk::may_read(path))
+    macos(|_| !cancelled.load(Ordering::Relaxed))
 }
 
 fn macos(may_look: impl Fn(&str) -> bool) -> Result<Vec<Thing>, HomeError> {
@@ -375,7 +375,7 @@ fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
         let Some(path) = path.to_str() else { continue };
         if let Some((team, _)) = signatures.get(path).and_then(developer) {
             let names = apps.entry(team).or_default();
-            names.push(bundle_name(path).to_owned());
+            names.push(app_names::shown(path).into_owned());
         }
     }
     apps
@@ -474,7 +474,7 @@ fn shown_program(program: &str, seen: Program) -> String {
 fn part_name(source: &Source) -> String {
     let item = &source.listed.item;
     if let (Some((bundle, _)), false) = (&source.opens, matches!(author(source), Author::Script)) {
-        return bundle_name(bundle).to_owned();
+        return app_names::shown(bundle).into_owned();
     }
     let by_label = || last_word(&item.label).to_owned();
     let Some(program) = item.program.as_deref() else {
@@ -488,7 +488,7 @@ fn part_name(source: &Source) -> String {
         return by_label();
     }
     if let Some(app) = outermost_app(program) {
-        return bundle_name(app).to_owned();
+        return app_names::shown(app).into_owned();
     }
     let file = file_name(program);
     if file.is_empty() {
@@ -723,6 +723,33 @@ mod tests {
     }
 
     #[test]
+    fn an_item_of_an_app_has_the_name_the_table_shows() {
+        let inside = source(
+            Scope::SystemAgent,
+            "com.example.seek",
+            "/System/Applications/FindMy.app/Contents/MacOS/agent",
+            Some(Signature::Apple),
+        );
+        let mut opener = source(
+            Scope::UserAgent,
+            "com.example.start",
+            "/usr/bin/open",
+            Some(Signature::Apple),
+        );
+        opener.opens = Some((
+            "/System/Applications/FindMy.app".to_owned(),
+            Signature::Apple,
+        ));
+        for source in [inside, opener] {
+            assert_eq!(part_name(&source), "FindMy");
+            app_names::with(
+                |_| "Buscar".to_owned(),
+                || assert_eq!(part_name(&source), "Buscar"),
+            );
+        }
+    }
+
+    #[test]
     fn a_group_of_one_counts_no_parts_and_says_its_state() {
         let sources = [source(
             Scope::UserAgent,
@@ -833,6 +860,20 @@ mod tests {
     }
 
     #[test]
+    fn a_program_with_an_unread_signature_gets_a_warning() {
+        let mut unread = source(Scope::UserAgent, "com.acme.sync", "/opt/sync", None);
+        unread.program = Program::There;
+        for (path, expected) in [
+            ("/opt/sync", texts::WARN_NOT_CHECKED),
+            // It says more.
+            ("/Users/me/Downloads/sync", texts::WARN_DOWNLOADS),
+        ] {
+            unread.listed.reasons = launch_items::classify_program(Some(path), true, None);
+            assert_eq!(warning(&unread), Some(expected), "{path}");
+        }
+    }
+
+    #[test]
     fn a_command_in_place_of_a_path_shows_no_argument() {
         let secret = source(
             Scope::UserAgent,
@@ -926,7 +967,7 @@ mod tests {
 
     #[test]
     fn finds_apps_only_one_folder_deep() {
-        let folder = std::env::temp_dir().join(format!("monirust-apps-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         for app in ["One.app", "Suite/Two.app", "Suite/More/Three.app"] {
             std::fs::create_dir_all(folder.join(app)).unwrap();
         }
@@ -936,7 +977,6 @@ mod tests {
             signatures.insert(path.to_str().unwrap(), signed("T1", "Acme").unwrap());
         }
         let mut found = installed_apps(&folder, &mut signatures);
-        std::fs::remove_dir_all(&folder).unwrap();
         let mut names = found.remove("T1").unwrap();
         names.sort();
         assert_eq!(names, ["One", "Two"]);
@@ -963,8 +1003,9 @@ mod tests {
     #[test]
     fn a_program_that_cannot_be_read_is_not_gone() {
         use std::os::unix::fs::PermissionsExt;
-        let folder = std::env::temp_dir().join(format!("monirust-look-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let root = crate::test_folder::TestFolder::new();
+        let folder = root.join("closed");
+        std::fs::create_dir(&folder).unwrap();
         let program = folder.join("tool");
         std::fs::write(&program, "x").unwrap();
         let allow = |path: &Path, mode| {

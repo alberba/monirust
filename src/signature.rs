@@ -92,8 +92,8 @@ impl SignatureCache {
     }
 
     #[cfg(test)]
-    pub(crate) fn insert(&mut self, path: &str, signature: Signature) {
-        self.entries.insert(path.to_owned(), Some(signature));
+    pub(crate) fn insert(&mut self, path: &str, signature: impl Into<Option<Signature>>) {
+        self.entries.insert(path.to_owned(), signature.into());
     }
 }
 
@@ -236,7 +236,12 @@ fn bundle_of(path: &Path) -> Option<&Path> {
     }
     let folder = path.parent()?;
     if folder.ends_with("MacOS") {
-        return Some(folder.parent()?.parent().unwrap_or(folder));
+        // `Contents` or, in the old layout, `Support Files/Executables`.
+        let mut contents = folder.parent()?;
+        if contents.ends_with("Executables") {
+            contents = contents.parent()?;
+        }
+        return Some(contents.parent().unwrap_or(folder));
     }
     Some(folder)
 }
@@ -576,6 +581,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+    use crate::test_folder::TestFolder;
 
     #[test]
     fn apple_binaries_are_apple() {
@@ -589,11 +595,10 @@ mod tests {
             Some(Signature::Unsigned)
         );
         assert_eq!(classify(""), Some(Signature::Unsigned));
-        let path =
-            std::env::temp_dir().join(format!("monirust-unsigned-{}.txt", std::process::id()));
+        let folder = TestFolder::new();
+        let path = folder.join("unsigned.txt");
         std::fs::write(&path, b"not code").expect("write temp file");
         let signature = classify(path.to_str().expect("utf-8 path"));
-        let _ = std::fs::remove_file(&path);
         assert_eq!(signature, Some(Signature::Unsigned));
     }
 
@@ -615,20 +620,14 @@ mod tests {
     /// An invented app in a temporary folder, beside a folder that may not be
     /// read.
     struct Bundle {
-        root: PathBuf,
-    }
-
-    impl Drop for Bundle {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.root);
-        }
+        root: TestFolder,
     }
 
     impl Bundle {
-        fn new(name: &str) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("monirust-parts-{name}-{}", std::process::id()));
-            let bundle = Bundle { root };
+        fn new() -> Self {
+            let bundle = Bundle {
+                root: TestFolder::new(),
+            };
             for folder in [
                 "App.app/Contents/MacOS",
                 "App.app/Contents/_CodeSignature",
@@ -696,7 +695,7 @@ mod tests {
             "Versions/Current",
             "WrappedBundle",
         ] {
-            let bundle = Bundle::new("out");
+            let bundle = Bundle::new();
             assert_eq!(bundle.classify(""), Some(Signature::Apple), "{part}");
             bundle.link_out(part);
             assert_eq!(bundle.classify(""), None, "{part}");
@@ -705,7 +704,7 @@ mod tests {
 
     #[test]
     fn an_executable_is_read_with_its_bundle() {
-        let bundle = Bundle::new("executable");
+        let bundle = Bundle::new();
         assert_eq!(
             bundle.classify("Contents/MacOS/Tool"),
             Some(Signature::Apple)
@@ -717,8 +716,19 @@ mod tests {
     }
 
     #[test]
+    fn an_executable_in_the_old_layout_is_read_with_its_bundle() {
+        let bundle = Bundle::new();
+        let program = "Support Files/Executables/MacOS/Tool";
+        fs::create_dir_all(bundle.at("Support Files/Executables/MacOS")).unwrap();
+        fs::copy("/bin/ls", bundle.at(program)).unwrap();
+        assert_eq!(bundle.classify(program), Some(Signature::Apple));
+        bundle.link_out("Contents");
+        assert_eq!(bundle.classify(program), None);
+    }
+
+    #[test]
     fn a_declared_executable_cannot_leave_the_bundle() {
-        let bundle = Bundle::new("declared");
+        let bundle = Bundle::new();
         let declaration = "App.app/Contents/Info.plist";
         for key in EXECUTABLE_KEYS {
             bundle.declare(declaration, key, "../../../guarded/thing");
@@ -730,7 +740,7 @@ mod tests {
 
     #[test]
     fn links_that_may_be_followed_or_are_not_leave_it_read() {
-        let bundle = Bundle::new("inside");
+        let bundle = Bundle::new();
         // The signature does not open these.
         bundle.link_out("Contents/Resources");
         bundle.link_out("Contents/Frameworks/Part.framework");
@@ -750,7 +760,7 @@ mod tests {
     fn says_nothing_of_what_may_not_be_read() {
         use crate::test_support::{REFUSED_APP, Scratch};
         assert_eq!(read(REFUSED_APP), Signature::Apple, "it is there");
-        let root = Scratch::new("signature");
+        let root = Scratch::new();
         std::os::unix::fs::symlink(REFUSED_APP, root.path("Link.app")).unwrap();
         let mut cache = SignatureCache::default();
         for path in [REFUSED_APP, &root.path("Link.app")] {

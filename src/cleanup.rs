@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use libc::pid_t;
 
 use crate::abandoned::{self, Ignored, Recheck};
+use crate::app_names;
 use crate::candidates::{self, Reason, Thresholds};
 use crate::group::Kind;
 use crate::lang::Text;
@@ -134,7 +135,7 @@ fn process_item(
     let name = process.display_name().to_owned();
     Item {
         owner: group
-            .map(|group| group.name.to_string())
+            .map(|group| group.shown_name.to_string())
             .filter(|group| *group != name),
         memory: process.memory,
         why,
@@ -169,12 +170,12 @@ pub fn abandoned<'a>(
             let reason = process.abandoned_reason(now)?;
             let why = process.starter_app.as_deref().map_or_else(
                 || texts::LEFT_RUNNING.to_string(),
-                |app| texts::left_by(crate::group::bundle_name(app)),
+                |app| texts::left_by(app_names::shown(app)),
             );
             let mut item = process_item(monitor, process, true, why, reason, &safety);
             // The app that started it, which the reason names too.
             if let Some(app) = &process.starter_app {
-                item.owner = Some(crate::group::bundle_name(app).to_owned());
+                item.owner = Some(app_names::shown(app).into_owned());
             }
             // Views without a Memory column do not read it; the sheet does.
             item.memory = item
@@ -289,9 +290,7 @@ pub fn read_unknown() -> Vec<Item> {
     let mut monitor = Monitor::new();
     monitor.refresh(unknown::NEEDS);
     let mut cache = SignatureCache::default();
-    let found = unknown::find(&monitor, |bundle, group| {
-        read_signature(&monitor, &mut cache, bundle, group)
-    });
+    let found = unknown::find(&monitor, |bundle, _| cache.get(bundle).cloned());
     let safety = Safety::current();
     found
         .into_iter()
@@ -352,41 +351,6 @@ fn plain(reasons: &[unknown::Reason]) -> String {
     reasons
         .first()
         .map_or_else(String::new, |reason| reason.plain().to_string())
-}
-
-/// The signature of an app that is running or, where the disk may not be read,
-/// what the kernel says of it.
-pub fn read_signature(
-    monitor: &Monitor,
-    cache: &mut SignatureCache,
-    bundle: &str,
-    group: &TrackedGroup,
-) -> Option<Signature> {
-    let read = cache.get(bundle).cloned();
-    read.or_else(|| running_signature(monitor, bundle, group))
-}
-
-/// What the kernel says of the signature of an app that runs from where the
-/// disk is not to be touched: enough to tell the two that are listed.
-fn running_signature(monitor: &Monitor, bundle: &str, group: &TrackedGroup) -> Option<Signature> {
-    let inside = |pid: pid_t| {
-        monitor
-            .process(pid)
-            .and_then(|process| process.path.as_deref())
-            .and_then(|path| path.strip_prefix(bundle))
-            .is_some_and(|rest| rest.starts_with("/Contents/MacOS/"))
-    };
-    let main = group
-        .members
-        .iter()
-        .copied()
-        .filter(|&pid| inside(pid))
-        .min()?;
-    match sys::running_signature(main)? {
-        (false, _) => Some(Signature::Unsigned),
-        (true, true) => Some(Signature::AdHoc),
-        (true, false) => None,
-    }
 }
 
 /// What happened to one process.
@@ -587,6 +551,41 @@ mod tests {
     use crate::lang::{Lang, with};
     use crate::test_support::{self, Orphan, Stdio};
 
+    /// Runs an invented app whose signature is not read, as its broken
+    /// declaration could name any other file.
+    #[test]
+    fn an_app_with_an_unread_signature_is_listed_and_not_ticked() {
+        let root = crate::test_folder::TestFolder::new();
+        let programs = root.join("Sealed.app/Contents/MacOS");
+        std::fs::create_dir_all(&programs).unwrap();
+        std::fs::write(root.join("Sealed.app/Contents/Info.plist"), "broken").unwrap();
+        let program = programs.join("Sealed");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let mut child = test_support::spawn(
+            std::process::Command::new(&program)
+                .args([
+                    "--exact",
+                    "test_support::waits_for_input_to_close",
+                    "--ignored",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null()),
+        );
+        // As the kernel gives it, so that it is not that of another run.
+        let own = root.join("Sealed.app").canonicalize().unwrap();
+        let found = read_unknown().into_iter().find(
+            |item| matches!(&item.subject, Subject::App { bundle, .. } if own == std::path::Path::new(bundle)),
+        );
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let found = found.expect("listed");
+        assert_eq!(found.signature, None);
+        assert_eq!(found.why, texts::WARN_TEMPORARY.to_string());
+        let unread = texts::UNKNOWN_NOT_CHECKED.to_string();
+        assert!(found.reasons.contains(&unread), "{}", found.reasons);
+        assert!(!found.starts_ticked() && !found.may_be_forced());
+    }
+
     fn item(orphan: &Orphan, abandoned: bool) -> Item {
         Item {
             subject: Subject::Process {
@@ -782,6 +781,27 @@ mod tests {
             let items = candidate_items(&monitor, &found);
             assert!(items[0].reasons.starts_with("La app o el terminal"));
         });
+    }
+
+    #[test]
+    fn a_leftover_names_its_app_as_the_table_does() {
+        let orphan = test_support::spawn_orphan(Some("com.apple.Chess"), Stdio::ClosedPipes);
+        app_names::with(
+            |_| "Ajedrez".to_owned(),
+            || {
+                let mut monitor = Monitor::new();
+                candidates::sample(&mut monitor);
+                let process = monitor.process(orphan.pid).expect("orphan tracked");
+                let items = abandoned(&monitor, std::iter::once(process));
+                assert_eq!(items[0].owner.as_deref(), Some("Ajedrez"));
+                assert_eq!(items[0].why, texts::left_by("Ajedrez"));
+                assert!(items[0].reasons.contains("Ajedrez"));
+                let safety = Safety::current();
+                let (why, reasons) = (String::new(), String::new());
+                let item = process_item(&monitor, process, false, why, reasons, &safety);
+                assert_eq!(item.owner.as_deref(), Some("Ajedrez"));
+            },
+        );
     }
 
     #[test]

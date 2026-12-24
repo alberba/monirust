@@ -454,9 +454,10 @@ The window speaks English and Spanish. It follows the preferred languages of
 your Mac, with English for any other language. Choose one in monirust ›
 Language, or for monirust in System Settings › General › Language & Region ›
 Applications: both change the same setting. A change applies the next time
-monirust opens, and the menu offers to reopen it at once. Decimal separators
-follow your region, not the language. Release notes and `monirust-cli`, with
-its JSON, are always in English.
+monirust opens, and the menu offers to reopen it at once. The names of the apps
+that come with macOS follow the language too; decimal separators follow your
+region instead. Release notes and `monirust-cli`, with its JSON, are always in
+English.
 
 ### Processes left behind by closed apps
 
@@ -540,7 +541,7 @@ cargo run --release --bin monirust-cli -- quit <token>
 | `list` (default) | Today's table and flags, plus `--json`. |
 | `summary` | Whole-machine CPU, memory and swap. |
 | `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage, the launch item that started it, if any, and what it does if it is one of macOS's. |
-| `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed or running from temporary folders, Downloads or hidden directories, each with its reasons. |
+| `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed, with a signature that could not be read, or running from temporary folders, Downloads or hidden directories, each with its reasons. |
 | `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, standalone processes whose parent app or terminal exited and whose responsible process is gone, groups of identical leftover standalone processes (same executable path and arguments, also meeting another reason), and heavy idle standalone processes (never app processes). |
 | `launch-items` | Launch agents and daemons from the Library property lists: label, defining file, program, signer, loaded/running state and PID, and reasons when the program is missing, unsigned or flagged by `unknown`. |
 | `launch-items disable <label>` / `launch-items enable <label>` | Stop a launch agent of the current user and keep it stopped, or undo it; `--dry-run` prints the exact `launchctl` commands. |
@@ -787,6 +788,17 @@ Closed, nothing is asked.
 <sub>Release build, on a Mac in use with 577 processes and its display asleep, so what
 drawing the rows takes is not included. The figures of OrbStack vary by several points
 from one spell to the next, also when nothing is asked.</sub>
+
+## How apps are named
+
+An app goes by the name of its file, without `.app`. In the window, the apps that
+come with macOS, in `/System/Applications`, have the name Finder gives them
+instead, in the language of the window: `FindMy` is Find My, or Buscar in Spanish.
+Search finds them by either name. Apps of other developers always keep the name of
+their file, as any app could declare the name of another one.
+
+`monirust-cli`, its JSON and `--group` use the name of the file in every case, so
+scripts do not depend on the language. So does **Search the Web**.
 
 ## How processes are named
 

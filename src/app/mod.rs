@@ -33,6 +33,7 @@ pub fn run() {
     // Gives a Dock icon and menu bar even when started outside a bundle.
     app.setActivationPolicy(NSApplicationActivationPolicy::Regular);
     lang::set_at_launch();
+    monirust::app_names::use_finder_names();
     let controller = Controller::new(mtm);
     menu::install(&app, mtm, &controller);
     app.setDelegate(Some(ProtocolObject::from_ref(&*controller)));

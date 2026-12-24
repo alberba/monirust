@@ -322,12 +322,11 @@ mod tests {
         <string>com.apple.share-services</string></dict></dict></plist>"#;
 
     /// An invented extension of another program, removed when dropped.
-    struct Bundle(std::path::PathBuf);
+    struct Bundle(crate::test_folder::TestFolder);
 
     impl Bundle {
-        fn new(name: &str) -> Self {
-            let folder = format!("monirust-{name}-{}", std::process::id());
-            let bundle = Self(std::env::temp_dir().join(folder));
+        fn new() -> Self {
+            let bundle = Self(crate::test_folder::TestFolder::new());
             std::fs::create_dir_all(bundle.contents()).unwrap();
             bundle
         }
@@ -347,18 +346,12 @@ mod tests {
         }
     }
 
-    impl Drop for Bundle {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// What the bundle declares is a link out of the startup disk, to a file
     /// that can be read there without asking anyone: this program's own.
     #[test]
     fn an_extension_that_leads_out_of_the_startup_disk_is_not_read() {
         use std::os::fd::AsRawFd;
-        let bundle = Bundle::new("link");
+        let bundle = Bundle::new();
         std::fs::write(bundle.declaration(), SHARE).unwrap();
         assert_eq!(bundle.point().as_deref(), Some("com.apple.share-services"));
         let open = std::fs::File::open(bundle.declaration()).unwrap();
@@ -370,7 +363,7 @@ mod tests {
 
     #[test]
     fn a_pipe_in_place_of_a_declaration_does_not_block() {
-        let bundle = Bundle::new("pipe");
+        let bundle = Bundle::new();
         let path = bundle.declaration();
         let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
         // SAFETY: `name` is a C string that outlives the call.
@@ -390,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_huge_declaration_is_not_read() {
-        let bundle = Bundle::new("huge");
+        let bundle = Bundle::new();
         let room = plist::MAX_DECLARATION as usize - SHARE.len();
         std::fs::write(bundle.declaration(), SHARE.to_owned() + &" ".repeat(room)).unwrap();
         assert!(bundle.point().is_some());

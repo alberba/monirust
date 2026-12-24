@@ -15,8 +15,6 @@ use libc::{c_int, pid_t};
 use crate::abandoned::{Descriptor, DescriptorKind};
 
 unsafe extern "C" {
-    /// Code signing status of a running process, as `codesign` reads it.
-    fn csops(pid: pid_t, ops: u32, useraddr: *mut c_void, usersize: usize) -> c_int;
     /// Private libSystem call: the process macOS holds responsible for `pid`
     /// (e.g. the app that owns an XPC service spawned by launchd).
     fn responsibility_get_pid_responsible_for_pid(pid: pid_t) -> pid_t;
@@ -566,26 +564,6 @@ pub fn identity(pid: pid_t) -> Option<Identity> {
         unique_id: info.unique_id,
         version: info.id_version,
     })
-}
-
-/// Whether a running process is signed, and whether only ad hoc, as the kernel
-/// checked it when it started: `None` when the kernel does not say. Nothing is
-/// read from the disk.
-pub fn running_signature(pid: pid_t) -> Option<(bool, bool)> {
-    const CS_OPS_STATUS: u32 = 0;
-    const CS_ADHOC: u32 = 0x0000_0002;
-    const CS_SIGNED: u32 = 0x2000_0000;
-    let mut flags = 0u32;
-    // SAFETY: this operation writes the four bytes of `flags`.
-    let status = unsafe {
-        csops(
-            pid,
-            CS_OPS_STATUS,
-            (&raw mut flags).cast::<c_void>(),
-            size_of::<u32>(),
-        )
-    };
-    (status == 0).then_some((flags & CS_SIGNED != 0, flags & CS_ADHOC != 0))
 }
 
 /// Absolute path of the process executable.
@@ -1934,8 +1912,7 @@ mod tests {
     #[test]
     fn real_processes_keep_an_empty_argv0() {
         use std::os::unix::process::CommandExt;
-        let folder = std::env::temp_dir().join(format!("monirust-argv-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::test_folder::TestFolder::new();
         // The block holds the path as it was given: links of every length
         // cover every padding.
         for length in 1..=8 {
@@ -1957,7 +1934,6 @@ mod tests {
             assert_eq!(strings.args, ["-u", "-"], "{length}");
             assert_eq!(all.unwrap(), ["", "-u", "-"], "{length}");
         }
-        let _ = std::fs::remove_dir_all(&folder);
         assert!(!arguments(std::process::id() as pid_t).unwrap().is_empty());
     }
 
@@ -2114,15 +2090,14 @@ mod tests {
         );
         let before = usage(pid, true, false).expect("own usage with disk");
         let before_disk = before.disk.expect("requested disk counters");
-        let path = std::env::temp_dir().join(format!("monirust-test-disk-{pid}"));
-        let mut file = std::fs::File::create(&path).expect("temp file");
+        let folder = crate::test_folder::TestFolder::new();
+        let mut file = std::fs::File::create(folder.join("written")).expect("temp file");
         use std::io::Write;
         file.write_all(&[0x5a; 1024 * 1024]).expect("write");
         file.sync_all().expect("sync");
         drop(file);
         let after = usage(pid, true, false).expect("own usage with disk");
         let after_disk = after.disk.expect("requested disk counters");
-        let _ = std::fs::remove_file(&path);
         assert!(after_disk.bytes_written >= before_disk.bytes_written);
         assert!(
             after_disk.bytes_written > before_disk.bytes_written,

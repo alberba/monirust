@@ -1,6 +1,5 @@
 //! `unknown`: processes outside apps and macOS, and suspicious apps.
 
-use monirust::cleanup;
 use monirust::monitor::Monitor;
 use monirust::signature::SignatureCache;
 use monirust::unknown::{self as rules, Finding};
@@ -19,7 +18,8 @@ Usage: monirust-cli unknown [--json]
 
 Finds:
   - processes that belong neither to an app nor to macOS (standalone groups);
-  - apps that are unsigned or signed ad hoc;
+  - apps that are unsigned or signed ad hoc, or whose signature could not be
+    read, as macOS could ask for access or it is on another volume;
   - apps running from a temporary directory, a Downloads directory or a hidden
     directory.
 
@@ -27,6 +27,7 @@ Each finding lists every reason it was flagged:
   not_in_app_or_macos  process belongs neither to an app nor to macOS
   unsigned             app is not code signed
   ad_hoc               app is signed ad hoc
+  signature_not_checked  signature could not be read: nothing is known of it
   temporary_directory  app runs from /tmp, /var/folders or similar
   downloads_directory  app runs from a Downloads directory
   hidden_directory     app runs from a hidden directory (a dotfile directory)
@@ -34,10 +35,10 @@ Each finding lists every reason it was flagged:
 JSON (--json), schema_version 1:
   unknown[]  kind \"process\": token, pid, name, path, group, start_time,
                               memory_bytes, reasons[]
-             kind \"app\":     name, bundle, signature{kind,name,team},
+             kind \"app\":     name, bundle, signature{kind,name,team} or null when
+                              it was not read,
                               memory_bytes, reasons[], processes[]
-             signature.kind is apple|developer_id|app_store|ad_hoc|unsigned;
-             signature is null when macOS could ask for access to read it.
+             signature.kind is apple|developer_id|app_store|ad_hoc|unsigned.
 
 Use `inspect <process> --json` for details and `quit --dry-run <token> --json`
 before quitting anything.
@@ -66,9 +67,7 @@ pub fn run(args: &[String]) -> i32 {
     let mut monitor = Monitor::new();
     monitor.refresh(rules::NEEDS);
     let mut cache = SignatureCache::default();
-    let findings = rules::find(&monitor, |bundle, group| {
-        cleanup::read_signature(&monitor, &mut cache, bundle, group)
-    });
+    let findings = rules::find(&monitor, |bundle, _| cache.get(bundle).cloned());
 
     if json {
         let unknown = findings

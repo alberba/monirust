@@ -12,7 +12,9 @@ use monirust::disk;
 use monirust::group::Kind;
 use monirust::reopen::{self, LIMIT_SECONDS, Main, Step};
 use monirust::sys::{self, Identity};
-use monirust::terminate::{ask_app_to_quit, is_main_process, is_regular_app, open_copies};
+use monirust::terminate::ask_app_to_quit;
+#[cfg(not(test))]
+use monirust::terminate::{is_main_process, is_regular_app, open_copies};
 use monirust::texts;
 use objc2::{MainThreadOnly, Message, sel};
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSModalResponse};
@@ -22,6 +24,8 @@ use super::controller::Controller;
 use super::lang::ns;
 use super::rows::Row;
 use super::updater;
+#[cfg(test)]
+use stand_in::{is_main_process, is_regular_app, open_copies};
 
 /// Seconds between looks at the app that is quitting.
 const INTERVAL_SECONDS: f64 = 0.25;
@@ -88,7 +92,7 @@ fn target(controller: &Controller) -> Option<Target> {
         return None;
     }
     Some(Target {
-        name: group.name.to_string(),
+        name: group.shown_name.to_string(),
         bundle: bundle.to_owned(),
         pid: process.pid,
         identity: process.identity,
@@ -241,20 +245,70 @@ fn report(controller: &Controller, name: &str, reason: &str) {
     updater::present_alert(controller, NSAlertStyle::Warning, title, reason);
 }
 
+/// The app the sheet for the selected row would name if process `main` were the
+/// only copy of its app, without showing it. For `tests/window.rs`, which opens
+/// no app of macOS.
+#[cfg(test)]
+#[allow(dead_code)]
+pub fn preview(controller: &Controller, main: pid_t) -> Option<String> {
+    stand_in::MAIN.set(Some(main));
+    let target = target(controller);
+    stand_in::MAIN.set(None);
+    target.map(|target| target.name)
+}
+
+/// What macOS says of the apps that are open, but for [`preview`].
+#[cfg(test)]
+mod stand_in {
+    use std::cell::Cell;
+
+    use libc::pid_t;
+    use monirust::sys::{self, Identity};
+    use monirust::terminate;
+
+    thread_local! {
+        pub static MAIN: Cell<Option<pid_t>> = const { Cell::new(None) };
+    }
+
+    pub fn is_main_process(pid: pid_t, bundle: &str) -> bool {
+        MAIN.get().map_or_else(
+            || terminate::is_main_process(pid, bundle),
+            |main| main == pid,
+        )
+    }
+
+    pub fn is_regular_app(pid: pid_t, identity: Identity) -> bool {
+        MAIN.get().map_or_else(
+            || terminate::is_regular_app(pid, identity),
+            |main| main == pid,
+        )
+    }
+
+    pub fn open_copies(bundle: &str) -> Vec<u64> {
+        MAIN.get().map_or_else(
+            || terminate::open_copies(bundle),
+            |main| {
+                let identity = sys::identity(main);
+                identity.iter().map(|now| now.unique_id).collect()
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folder::TestFolder;
 
     #[test]
     fn an_app_replaced_by_a_link_is_not_followed_where_it_may_not() {
-        let folder = std::env::temp_dir().join(format!("monirust-reopen-{}", std::process::id()));
+        let folder = TestFolder::new();
         std::fs::create_dir_all(folder.join("There.app")).unwrap();
         // Not a folder, and not on the startup disk: saying that no app is
         // there would take following the link.
         std::os::unix::fs::symlink("/dev/null", folder.join("Away.app")).unwrap();
         let seen = ["There.app", "Away.app", "Gone.app"]
             .map(|app| may_exist(folder.join(app).to_str().unwrap()));
-        std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(seen, [true, true, false]);
     }
 }

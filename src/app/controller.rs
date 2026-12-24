@@ -599,7 +599,7 @@ impl State {
                 Row::Extensions => out.push_str(texts::EXTENSIONS.get()),
                 Row::Group(id) => {
                     if let Some(group) = self.monitor.group(id) {
-                        out.push_str(&group.name);
+                        out.push_str(&group.shown_name);
                     }
                 }
                 Row::Project(id) => {
@@ -2851,6 +2851,21 @@ mod tests {
 
     use super::{Col, Row, Shown, State, process_tooltip, shown_age};
 
+    #[test]
+    fn an_app_that_may_not_be_read_gets_the_icon_of_any_app() {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::ns_string;
+
+        #[expect(deprecated, reason = "as in `app_icon`")]
+        let any = NSWorkspace::sharedWorkspace().iconForFileType(ns_string!("app"));
+        let any = any.TIFFRepresentation().unwrap();
+        let drawn = |app| super::app_icon(app).TIFFRepresentation().unwrap();
+        // Safari, the second time by a path that is refused although it can be
+        // read: see `disk::may_read`.
+        assert!(drawn("/Applications/Safari.app") != any);
+        assert!(drawn("/System/Cryptexes/App/../App/System/Applications/Safari.app") == any);
+    }
+
     /// Only [`a_row_is_rewritten_when_its_process_stops_being_a_helper`] and
     /// the process it starts call this, one time each.
     #[expect(clippy::disallowed_methods, reason = "no other test here starts one")]
@@ -2885,7 +2900,7 @@ mod tests {
     /// An invented app that starts itself, whose first process then exits.
     #[test]
     fn a_row_is_rewritten_when_its_process_stops_being_a_helper() {
-        let folder = std::env::temp_dir().join(format!("monirust-row-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         let program = folder.join("Acme.app/Contents/MacOS/Acme");
         std::fs::create_dir_all(program.parent().unwrap()).unwrap();
         std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
@@ -2925,7 +2940,6 @@ mod tests {
         let _ = first.kill();
         let _ = first.wait();
         drop(input);
-        let _ = std::fs::remove_dir_all(&folder);
         let (helper, text, before) = helper.expect("the app started itself");
         assert_eq!(text, "Acme (Helper)");
         let (left, text, now) = alone.expect("it outlived the first");

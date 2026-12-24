@@ -242,9 +242,8 @@ fn swap_existing(first: &Path, second: &Path) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicU64, Ordering};
-
     use super::*;
+    use crate::test_folder::TestFolder;
 
     #[test]
     fn selects_a_newer_stable_release() {
@@ -305,9 +304,7 @@ mod tests {
 
     #[test]
     fn stale_staging_folders_are_removed_and_nothing_else() {
-        let root =
-            std::env::temp_dir().join(format!("monirust-staging-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let root = TestFolder::new();
         let bundle = root.join("monirust.app");
         let stale = root.join(".monirust.app.update-123-1");
         let other = root.join(".other.app.update-123-1");
@@ -316,7 +313,6 @@ mod tests {
         }
         remove_stale_staging(&bundle);
         let result = (bundle.is_dir(), stale.exists(), other.is_dir());
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(result, (true, false, true));
     }
 
@@ -377,7 +373,7 @@ mod tests {
 
     #[test]
     fn a_writable_bundle_can_be_replaced() {
-        let dir = test_dir("bundle");
+        let dir = TestFolder::new();
         let bundle = dir.join("Test.app");
         std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
         std::fs::write(bundle.join("Contents/MacOS/monirust"), b"exe").unwrap();
@@ -398,12 +394,11 @@ mod tests {
             "a binary outside an .app bundle cannot replace itself"
         );
         assert!(!can_replace_bundle(&dir.join("Missing.app")));
-        remove_dir(&dir);
     }
 
     #[test]
     fn swapping_replaces_the_bundle_and_keeps_the_old_one_aside() {
-        let dir = test_dir("swap");
+        let dir = TestFolder::new();
         let destination = dir.join("monirust.app");
         std::fs::create_dir_all(destination.join("Contents")).unwrap();
         std::fs::write(destination.join("Contents/version"), b"old").unwrap();
@@ -420,12 +415,11 @@ mod tests {
             std::fs::read(new_app.join("Contents/version")).unwrap(),
             b"old"
         );
-        remove_dir(&dir);
     }
 
     #[test]
     fn a_failed_swap_leaves_the_installed_bundle_working() {
-        let dir = test_dir("swap-fail");
+        let dir = TestFolder::new();
         let destination = dir.join("monirust.app");
         std::fs::create_dir_all(destination.join("Contents")).unwrap();
         std::fs::write(destination.join("Contents/version"), b"old").unwrap();
@@ -436,12 +430,11 @@ mod tests {
             std::fs::read(destination.join("Contents/version")).unwrap(),
             b"old"
         );
-        remove_dir(&dir);
     }
 
     #[test]
     fn swapping_into_a_missing_destination_moves_the_bundle() {
-        let dir = test_dir("swap-new");
+        let dir = TestFolder::new();
         let destination = dir.join("monirust.app");
         let new_app = dir.join("new.app");
         std::fs::create_dir_all(new_app.join("Contents")).unwrap();
@@ -453,34 +446,16 @@ mod tests {
             b"new"
         );
         assert!(!new_app.exists());
-        remove_dir(&dir);
     }
 
     #[test]
     fn recognizes_a_monirust_app_bundle() {
-        let dir = test_dir("is-bundle");
+        let dir = TestFolder::new();
         let app = dir.join("monirust.app");
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         assert!(!is_app_bundle(&app));
         std::fs::write(app.join("Contents/MacOS/monirust"), b"exe").unwrap();
         std::fs::write(app.join("Contents/Info.plist"), b"plist").unwrap();
         assert!(is_app_bundle(&app));
-        remove_dir(&dir);
-    }
-
-    fn test_dir(name: &str) -> PathBuf {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "monirust-update-test-{}-{name}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn remove_dir(path: &Path) {
-        let _ = std::fs::remove_dir_all(path);
     }
 }

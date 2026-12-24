@@ -11,6 +11,8 @@ next to the copy they use every day.
 - **Try the window in an isolated copy** with its own bundle identifier, so
   that it has its own preferences and never replaces the running monirust.
   `scripts/try-window.sh` makes, drives, measures and removes it: see `--help`.
+  Never start `monirust` from `target/`, nor a test binary in `target/debug/deps`
+  by hand: `monirust-*` there is also the real app. Run tests with `cargo test`.
   System settings stay as they are.
 - **Leave nothing behind.** Remove your copies, preferences, agents and scratch
   files, also when a trial fails, and report whatever could not be removed.

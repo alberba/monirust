@@ -92,11 +92,17 @@ fn may_read_named(folder: &str, names: &[String]) -> bool {
         .all(|entry| entry.path().to_str().is_some_and(may_read))
 }
 
-/// Whether `path` is where only Apple can put anything: the sealed part of
-/// macOS, some of whose frameworks are links to another of its volumes, or one
-/// of the volumes it keeps for its own apps.
-fn is_part_of_macos(path: &str) -> bool {
-    (path.starts_with("/System/Library/") || is_apple_cryptex(path))
+/// Whether `path` is where only Apple can put anything: a framework of macOS,
+/// as some are links to another of its volumes, or one of the volumes it keeps
+/// for its own apps. Not the rest of `/System/Library`: a few of its folders are
+/// on the data volume. Only the exact spelling counts, as in a launch item
+/// anyone can write the path.
+pub(crate) fn is_part_of_macos(path: &str) -> bool {
+    let frameworks = [
+        "/System/Library/Frameworks/",
+        "/System/Library/PrivateFrameworks/",
+    ];
+    (frameworks.iter().any(|folder| path.starts_with(folder)) || is_apple_cryptex(path))
         && !path.split('/').any(|name| name == "..")
 }
 
@@ -208,7 +214,7 @@ mod tests {
         assert!(may_read(
             "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app"
         ));
-        let root = Scratch::new("cryptex");
+        let root = Scratch::new();
         symlink(app, root.path("Browser.app")).unwrap();
         assert!(may_read(&root.path("Browser.app")));
         assert!(may_read(&root.path("Browser.app/Contents/Info.plist")));
@@ -220,7 +226,7 @@ mod tests {
     fn nothing_else_outside_the_startup_disk_can() {
         assert!(Path::new(REFUSED_APP).is_dir(), "what the tests rely on");
         assert!(!may_read(REFUSED_APP));
-        let root = Scratch::new("refused");
+        let root = Scratch::new();
         for (link, target) in [
             ("detour", REFUSED_APP),
             ("device", "/dev/null"),
@@ -239,7 +245,7 @@ mod tests {
 
     #[test]
     fn links_inside_an_app_count() {
-        let root = Scratch::new("inside");
+        let root = Scratch::new();
         let app = |name: &str| {
             let app = root.path(&format!("{name}.app"));
             fs::create_dir_all(format!("{app}/Contents/Resources")).unwrap();
@@ -309,6 +315,7 @@ mod tests {
             "/System/Library/Frameworks/Acme.framework"
         ));
         assert!(!is_part_of_macos("/System/Library/../Volumes/Data/App.app"));
+        assert!(!is_part_of_macos("/System/Library/Caches/App.app"));
         assert!(!is_part_of_macos("/System/Volumes/Data/App.app"));
     }
 

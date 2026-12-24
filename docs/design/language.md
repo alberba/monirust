@@ -25,7 +25,11 @@ The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives
 
 Buttons and menu commands use the infinitive (Cancelar, Copiar); sentences address the user as «tú». Quotes are “ ” in both languages, as in macOS.
 
-**Not translated:** `monirust-cli` and its JSON, logs, the names of processes, release notes, and anything stored or compared (view keys, column identifiers, defaults), which never depends on the language.
+**Not translated:** `monirust-cli` and its JSON, with the names of apps in them, logs, the names of processes, release notes, and anything stored or compared (view keys, column identifiers, defaults), which never depends on the language.
+
+## Names of Apple's apps
+
+They come from macOS, not from `src/texts.rs`: `NSFileManager.displayNameAtPath`, which gives what Finder shows. macOS answers in the language it chooses for monirust among those in `CFBundleLocalizations`, by the same preferences as our texts, so the names follow the Language menu and, like the texts, change on reopening; with neither language preferred they are English too. Outside an app bundle nothing declares Spanish and they stay in English: try them with a bundle, such as that of `scripts/try-window.sh start --lang es`. Only the window asks for them (`app_names::use_finder_names`). Which apps have one is in [Process table](table.md).
 
 ## Language menu
 
