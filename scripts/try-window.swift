@@ -143,54 +143,93 @@ if command == "permissions" {
     exit(0)
 }
 
-// measure SECONDS NAME=PID...: CPU and memory of each process, sampled together.
+// measure SECONDS open|closed NAME=PID=LOG...: instructions, CPU and memory of
+// each process, which adds a line to LOG on each refresh of its window.
 if command == "measure" {
-    // Three refreshes of the window, so that every sample holds the same number.
-    let step = 6.0
-    guard arguments.count > 2, let seconds = Double(arguments[1]) else { fail("measure needs SECONDS and processes") }
+    // One refresh of the window in each sample, so that the median is that of a
+    // usual refresh. Now and then one costs several times more, when processes
+    // start or end, which moves the mean of a minute more than most changes do.
+    let step = 2.0
+    let closed = arguments.count > 2 && arguments[2] == "closed"
+    guard arguments.count > 3, let seconds = Double(arguments[1]) else { fail("measure needs SECONDS and processes") }
     var timebase = mach_timebase_info_data_t()
     mach_timebase_info(&timebase)
-    func usage(_ pid: pid_t) -> (cpu: Double, memory: Double) {
+    typealias Usage = (time: Double, instructions: Double, cpu: Double, memory: Double, refreshes: Int)
+    func usage(_ pid: pid_t, _ log: String) -> Usage {
         var info = rusage_info_v4()
         let result = withUnsafeMutablePointer(to: &info) {
             $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(pid, RUSAGE_INFO_V4, $0) }
         }
         if result != 0 { fail("process \(pid) ended while it was measured") }
+        guard let lines = try? String(contentsOfFile: log, encoding: .utf8) else { fail("cannot read \(log)") }
         let ticks = Double(info.ri_user_time + info.ri_system_time)
-        return (ticks * Double(timebase.numer) / Double(timebase.denom) / 1e9, Double(info.ri_phys_footprint) / 1_048_576)
+        return (Date().timeIntervalSince1970, Double(info.ri_instructions) / 1e6,
+                ticks * Double(timebase.numer) / Double(timebase.denom) / 1e9, Double(info.ri_phys_footprint) / 1_048_576,
+                lines.split(separator: "\n").filter { $0.hasPrefix("sample ") }.count)
     }
     func summary(_ values: [Double], _ unit: String) -> String {
-        let mean = values.reduce(0, +) / Double(values.count)
-        let variance = values.map { ($0 - mean) * ($0 - mean) }.reduce(0, +) / Double(values.count - 1)
-        return String(format: "%.2f %@ ± %.2f (%.2f to %.2f)", mean, unit, variance.squareRoot(), values.min()!, values.max()!)
-    }
-    let copies = arguments[2...].map { text -> (name: String, pid: pid_t) in
-        let parts = text.split(separator: "=")
-        guard parts.count == 2, let pid = pid_t(parts[1]) else { fail("bad process \(text)") }
-        return (String(parts[0]), pid)
-    }
-    var cpu = copies.map { _ in [Double]() }, memory = cpu
-    var last = copies.map { usage($0.pid) }, time = ProcessInfo.processInfo.systemUptime
-    let count = Int(seconds / step)
-    for _ in 0..<count {
-        Thread.sleep(forTimeInterval: step)
-        let now = ProcessInfo.processInfo.systemUptime
-        for (index, copy) in copies.enumerated() {
-            let current = usage(copy.pid)
-            cpu[index].append((current.cpu - last[index].cpu) / (now - time) * 100)
-            memory[index].append(current.memory)
-            last[index] = current
+        let sorted = values.sorted()
+        // Between the two nearest values when it falls between them.
+        let at = { (part: Double) -> Double in
+            let place = part * Double(sorted.count - 1), below = Int(place)
+            let above = min(below + 1, sorted.count - 1)
+            return sorted[below] + (sorted[above] - sorted[below]) * (place - Double(below))
         }
-        time = now
+        return String(format: "%.2f %@ (%.2f to %.2f, mean %.2f)", at(0.5), unit, at(0.25), at(0.75),
+                      values.reduce(0, +) / Double(values.count))
     }
-    print("average ± standard deviation (lowest to highest) of \(count) samples of \(Int(step)) s; 100 % is one core")
+    let copies = arguments[3...].map { text -> (name: String, pid: pid_t, log: String) in
+        let parts = text.split(separator: "=", maxSplits: 2)
+        guard parts.count == 3, let pid = pid_t(parts[1]) else { fail("bad process \(text)") }
+        return (String(parts[0]), pid, String(parts[2]))
+    }
+    let count = Int(seconds / step)
+    let start = Date().timeIntervalSince1970 + step
+    // Each copy is read halfway between two of its refreshes, which it logs.
+    let first = copies.map { copy -> Double in
+        var file = stat()
+        guard stat(copy.log, &file) == 0 else { fail("no log of '\(copy.name)'") }
+        let refreshed = Double(file.st_mtimespec.tv_sec) + Double(file.st_mtimespec.tv_nsec) / 1e9
+        return start + step - (start - refreshed - step / 2).truncatingRemainder(dividingBy: step)
+    }
+    let readings = (0...count).flatMap { turn in copies.indices.map { (copy: $0, time: first[$0] + Double(turn) * step) } }
+    var last = [Usage?](repeating: nil, count: copies.count)
+    var instructions = copies.map { _ in [Double]() }, cpu = instructions, memory = instructions
+    var refreshes = copies.map { _ in [Int]() }
+    for reading in readings.sorted(by: { $0.time < $1.time }) {
+        Thread.sleep(forTimeInterval: max(0, reading.time - Date().timeIntervalSince1970))
+        let index = reading.copy, now = usage(copies[index].pid, copies[index].log)
+        if let before = last[index] {
+            instructions[index].append((now.instructions - before.instructions) / (now.time - before.time))
+            cpu[index].append((now.cpu - before.cpu) / (now.time - before.time) * 100)
+            memory[index].append(now.memory)
+            refreshes[index].append(now.refreshes - before.refreshes)
+        }
+        last[index] = now
+    }
+    print("median (middle half of the samples, mean) of \(count) samples of \(Int(step)) s; 100 % is one core")
+    let unit = "million instructions/s"
     for (index, copy) in copies.enumerated() {
-        print("\(copy.name): CPU \(summary(cpu[index], "%")), memory \(summary(memory[index], "MiB"))")
+        print("\(copy.name): \(summary(instructions[index], unit)), "
+            + "CPU \(summary(cpu[index], "%")), memory \(summary(memory[index], "MiB"))")
     }
     if copies.count == 2 {
         let difference = { (values: [[Double]]) in zip(values[0], values[1]).map { $0 - $1 } }
-        print("\(copies[0].name) minus \(copies[1].name): CPU \(summary(difference(cpu), "%")), "
-            + "memory \(summary(difference(memory), "MiB"))")
+        print("\(copies[0].name) minus \(copies[1].name): \(summary(difference(instructions), unit)), "
+            + "CPU \(summary(difference(cpu), "%")), memory \(summary(difference(memory), "MiB"))")
+    }
+    // A covered window is not refreshed, and a late refresh can put two in one
+    // sample, or move all of them to where the samples are cut.
+    let expected = closed ? 0 : 1
+    var valid = true
+    for (index, copy) in copies.enumerated() {
+        let right = refreshes[index].filter { $0 == expected }.count
+        print("\(copy.name): \(right) of \(count) samples held \(closed ? "no" : "one") refresh")
+        valid = valid && (closed ? right == count : right * 10 >= count * 9)
+    }
+    if !valid {
+        fail("NOT VALID: " + (closed ? "a window was refreshed as if it were open"
+            : "a window was covered, hidden or slow, or its refreshes came late; measure again"))
     }
     exit(0)
 }
