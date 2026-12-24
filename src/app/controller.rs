@@ -506,6 +506,8 @@ impl State {
             }),
             name: hash(&(
                 process.display_name(),
+                // Its tooltip.
+                &process.path,
                 self.monitor.shown_branch(process.pid, self.hidden),
             )),
             ..shown
@@ -2924,6 +2926,36 @@ mod tests {
         let unique = |shown: Shown| shown.identity.map(|identity| identity.unique_id);
         assert_eq!(unique(before), unique(now), "the same process");
         assert_ne!(before.name, now.name, "its row is not written again");
+    }
+
+    /// A misread process that is corrected keeps its identity, and its new
+    /// path is in the tooltip even when its name is the same.
+    #[test]
+    fn a_name_is_rewritten_when_only_its_path_is_another() {
+        let folder = std::env::temp_dir().join(format!("monirust-tip-{}", std::process::id()));
+        let mut children = ["one", "two"].map(|place| {
+            let program = folder.join(place).join("acme");
+            std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+            std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+            start(&program, "starts_itself")
+        });
+        let mut state = State::new();
+        state.monitor.refresh(Needs::NONE);
+        let seen = children.each_ref().map(|child| {
+            let pid = child.id() as libc::pid_t;
+            let process = state.monitor.process(pid)?;
+            let name = process.display_name().to_owned();
+            Some((name, state.shown(Row::Process(pid)).name))
+        });
+        for child in &mut children {
+            // Closing its input ends the one it started and then itself.
+            drop(child.stdin.take());
+            let _ = child.wait();
+        }
+        let _ = std::fs::remove_dir_all(&folder);
+        let [one, two] = seen.map(|seen| seen.expect("it was started"));
+        assert_eq!((&*one.0, &*two.0), ("acme", "acme"));
+        assert_ne!(one.1, two.1);
     }
 
     #[test]
