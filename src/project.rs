@@ -121,17 +121,17 @@ fn leads_to_allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
 fn allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
     let mut at = String::from("/");
     path.split('/').all(|name| {
-        let known = !leaves_data_volume(&at, name);
+        let known = !goes_up_in_data_volume(&at, name);
         at = resolve(&at, name);
         known && !is_private(&at, homes) && on_startup_disk(&at, mounts)
     })
 }
 
-/// Whether going to `name` from `folder` goes up out of a folder at the top of
-/// the data volume. The kernel goes to `/` from some, such as `Users`, and to
-/// the top of the data volume from others, so what comes next is unknown.
-fn leaves_data_volume(folder: &str, name: &str) -> bool {
-    name == ".." && below(folder, sys::DATA_VOLUME).is_some_and(|inside| !inside.contains('/'))
+/// Whether `name` goes up from a folder of the data volume. Some of them are
+/// joined to the system volume, at any depth: from `Users` the kernel goes up to
+/// `/`, and from `usr/local` to the system's `/usr`. What comes next is unknown.
+fn goes_up_in_data_volume(folder: &str, name: &str) -> bool {
+    name == ".." && below(folder, sys::DATA_VOLUME).is_some()
 }
 
 /// Finds repositories and remembers the answers by folder.
@@ -270,8 +270,9 @@ fn homes(home: &str, mounts: &[String]) -> Vec<String> {
 /// `fs::canonicalize` it never waits for a server or asks the user for access.
 ///
 /// `Err` when it stopped, also where it cannot tell what comes next: a link
-/// that cannot be read, or more of them than the kernel follows. It has the rest as written, with `..` removed as text, so it no longer shows what
-/// the path goes through: it is never a path to open.
+/// that cannot be read, more of them than the kernel follows, or `..` in the
+/// data volume. It has the rest as written, with `..` removed as text, so it no
+/// longer shows what the path goes through: it is never a path to open.
 fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<String, String> {
     let mut real = String::from("/");
     let mut rest = path.to_owned();
@@ -287,7 +288,7 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
         }
         let next = resolve(&real, name);
         let stopped = || Err(without_data_volume(&resolve(&next, after)).to_owned());
-        if leaves_data_volume(&real, name)
+        if goes_up_in_data_volume(&real, name)
             || !on_startup_disk(&next, mounts)
             || is_private(&next, homes)
         {
@@ -1235,20 +1236,23 @@ mod tests {
         for path in ["/Volumes/../x", "/x/../Volumes/Backup/../../y", "/nas/../x"] {
             assert!(!look(path), "{path}");
         }
-        // Out of a folder at the top of the data volume, `..` can lead to `/`
-        // or to the top of that volume.
+        // In the data volume, `..` can lead to the system volume.
         let up = format!("{}/Users/..", sys::DATA_VOLUME);
         for path in [
             format!("{up}{up}{up}/bob/Documents/x"),
             format!("{up}{}/Users/bob/Documents/x", sys::DATA_VOLUME),
             "/System/Volumes/Data/usr/../../Data/Users/bob/Documents/x".to_owned(),
+            "/System/Volumes/Data/usr/local/../x".to_owned(),
+            "/System/Volumes/Data/usr/libexec/cups/../../x".to_owned(),
+            "/System/Volumes/Data/Users/alice/../alice/code".to_owned(),
         ] {
             assert!(!look(&path), "{path}");
             // No link of these is read: the walk stops at the first `..`.
             assert!(without_links(&path, &homes, &mounts).is_err(), "{path}");
         }
         for path in [
-            "/System/Volumes/Data/Users/alice/../alice/code",
+            "/System/Volumes/Data/Users/alice/code",
+            "/usr/local/../bin/tool",
             "/System/Volumes/Data/opt/tool",
             "/opt/bin/../Cellar/tool/bin/tool",
             "/Users/alice/code/../bin/./tool",
@@ -1354,6 +1358,24 @@ mod tests {
     }
 
     #[test]
+    fn a_link_does_not_go_up_in_the_data_volume() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("data-volume");
+        root.folder("shop/src");
+        symlink("shop/src", root.path("down")).unwrap();
+        symlink("../shop/src", root.path("shop/up")).unwrap();
+        let through_data = |inside: &str| format!("{}{}", sys::DATA_VOLUME, root.path(inside));
+        for (link, cleared) in [("down", true), ("shop/up", false)] {
+            symlink(through_data(link), root.path(&format!("to-{cleared}"))).unwrap();
+            assert!(leads_to_allowed(&root.path(link), &[], &[]), "{link}");
+            for path in [through_data(link), root.path(&format!("to-{cleared}"))] {
+                assert!(fs::metadata(&path).is_ok(), "{path} leads somewhere");
+                assert_eq!(leads_to_allowed(&path, &[], &[]), cleared, "{path}");
+            }
+        }
+    }
+
+    #[test]
     fn a_link_that_cannot_be_read_is_not_taken_for_a_folder() {
         use std::os::unix::fs::symlink;
         let root = Folder::new("unread-link");
@@ -1384,7 +1406,6 @@ mod tests {
         assert!(fs::read_link(&closed).is_err());
         check(&closed, false);
 
-        // Short links to a folder whose own path is too long to be used.
         // Each folder has a short link to a long one inside it, so the way down
         // is short but the real path of the last one is too long to be used.
         let name = "n".repeat(200);
