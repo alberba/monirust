@@ -5578,25 +5578,17 @@ mod tests {
         assert_eq!(monitor.project(other).unwrap().area(), Some(Area::Other));
     }
 
-    #[test]
-    fn apples_services_are_explained_inside_an_app_without_an_area() {
-        const APP: &str = "/Applications/Lamps.app";
-        const DECODER: &str = "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTDecoderXPCService.xpc/Contents/MacOS/VTDecoderXPCService";
+    /// A monitor that has just found processes that run the files at `paths`,
+    /// the first of them responsible for all, with pids from 50.
+    fn just_found(paths: &[&str]) -> Monitor {
         let mut monitor = Monitor::default();
-        let paths = [
-            (50, format!("{APP}/Contents/MacOS/Lamps")),
-            (51, DECODER.to_owned()),
-            // The app's own copy of the name, and a service without a sentence.
-            (52, format!("{APP}/Contents/MacOS/VTDecoderXPCService")),
-            (53, "/usr/libexec/nobody-knows-this".to_owned()),
-        ];
-        for (pid, path) in paths {
+        for (pid, &path) in (50..).zip(paths) {
             monitor.fresh.push(Process {
                 pid,
                 ppid: 1,
                 uid: 501,
                 name: path.rsplit('/').next().unwrap().to_owned(),
-                path: Some(path),
+                path: Some(path.to_owned()),
                 responsible: Some(50),
                 bundle_id: None,
                 memory: None,
@@ -5630,16 +5622,62 @@ mod tests {
         }
         monitor.adopt_fresh();
         monitor.assign_projects();
-        let known = |pid| {
-            let process = monitor.process(pid).unwrap();
-            assert_eq!(monitor.groups[&process.group].key.bundle(), Some(APP));
-            assert_eq!(process.project, None, "{pid} has an area");
-            process.known.map(|known| known.name)
+        monitor
+    }
+
+    /// What `pid` does, checking that it is in the app and has no area.
+    fn explained_in(monitor: &Monitor, app: &str, pid: pid_t) -> Option<&'static str> {
+        let process = monitor.process(pid).unwrap();
+        assert_eq!(monitor.groups[&process.group].key.bundle(), Some(app));
+        assert_eq!(process.project, None, "{pid} has an area");
+        process.known.map(|known| known.name)
+    }
+
+    #[test]
+    fn apples_services_are_explained_inside_an_app_without_an_area() {
+        const APP: &str = "/Applications/Lamps.app";
+        let monitor = just_found(&[
+            "/Applications/Lamps.app/Contents/MacOS/Lamps",
+            "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/XPCServices/VTDecoderXPCService.xpc/Contents/MacOS/VTDecoderXPCService",
+            // The app's own copy of the name, and a service without a sentence.
+            "/Applications/Lamps.app/Contents/MacOS/VTDecoderXPCService",
+            "/usr/libexec/nobody-knows-this",
+        ]);
+        let explained = |pid| explained_in(&monitor, APP, pid);
+        assert_eq!(explained(50), None);
+        assert_eq!(explained(51), Some("VTDecoderXPCService"));
+        assert_eq!(explained(52), None);
+        assert_eq!(explained(53), None);
+    }
+
+    #[test]
+    fn a_widget_of_an_apple_app_is_explained_by_its_kind_without_an_area() {
+        const WIDGET: &str = "com.apple.widgetkit-extension";
+        let inside = |folder: &std::path::Path| {
+            let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+            entries.map(|entry| entry.path()).collect::<Vec<_>>()
         };
-        assert_eq!(known(50), None);
-        assert_eq!(known(51), Some("VTDecoderXPCService"));
-        assert_eq!(known(52), None);
-        assert_eq!(known(53), None);
+        // Any widget will do: which apps have one changes with macOS.
+        let (app, widget) = inside("/System/Applications".as_ref())
+            .into_iter()
+            .flat_map(|app| {
+                let extensions = inside(&app.join("Contents/PlugIns"));
+                extensions
+                    .into_iter()
+                    .map(move |found| (app.clone(), found))
+            })
+            .find(|(_, extension)| {
+                known::declared_point(&extension.join("Contents")).as_deref() == Some(WIDGET)
+            })
+            .expect("an Apple app with a widget");
+        let app = app.to_str().unwrap();
+        let program = inside(&widget.join("Contents/MacOS")).remove(0);
+        let monitor = just_found(&[
+            &format!("{app}/Contents/MacOS/Lamps"),
+            program.to_str().unwrap(),
+        ]);
+        assert_eq!(explained_in(&monitor, app, 50), None);
+        assert_eq!(explained_in(&monitor, app, 51), Some(WIDGET));
     }
 
     #[test]

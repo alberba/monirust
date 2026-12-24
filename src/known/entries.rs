@@ -356,8 +356,8 @@ known! {
             "AssetCacheTetheratorService(8)";
     }
     Security {
-        "com.apple.SafariPlatformSupport.Helper" => "Offers AutoFill, such as one-time codes, in the text fields of apps.",
-            "Ofrece el autorrelleno, como los códigos de un solo uso, en los campos de texto de las apps.",
+        "com.apple.SafariPlatformSupport.Helper" => "Offers to fill in one-time codes in the text fields of apps.",
+            "Ofrece rellenar los códigos de un solo uso en los campos de texto de las apps.",
             "https://github.com/your-moon/tern/issues/82, https://github.com/anthropics/claude-code/issues/106108, https://developer.apple.com/documentation/bundleresources/information-property-list/nsautofillrequirestextcontenttypeforonetimecodeonmac";
         "tccd" => "Controls which apps can use private data, the camera or the microphone.",
             "Controla qué apps pueden usar datos privados, la cámara o el micrófono.",
