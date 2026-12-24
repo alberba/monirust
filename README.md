@@ -925,8 +925,10 @@ Open work is tracked in the [issues](https://github.com/alberba/monirust/issues)
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-scripts/bundle.sh
 ```
+
+Every pull request also builds the app with `scripts/bundle.sh`. Run it yourself
+when you change `scripts/`, `assets/`, `examples/` or `Cargo.toml`.
 
 How the app looks and behaves, and why, is in [DESIGN.md](DESIGN.md), an index
 of the topic files in [`docs/design/`](docs/design).

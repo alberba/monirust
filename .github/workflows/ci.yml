@@ -17,4 +17,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked --release
+      # Builds the app that a release packages, in release mode.
+      - run: scripts/bundle.sh
