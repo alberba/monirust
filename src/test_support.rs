@@ -522,12 +522,14 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     }
 }
 
-/// Reads `fd` until the child test harness prints its test-started line.
-fn wait_for_test_started(fd: RawFd, helper: &str) {
+/// Reads `fd` until the child test harness prints its test-started line, which
+/// it only does before the end of the test with `--test-threads=1`. Whether it
+/// did: a pipe closed before then ends the child when it writes that line.
+pub fn wait_for_test_started(fd: RawFd, helper: &str) -> bool {
     let needle = format!("test {helper} ... ");
     let needle = needle.as_bytes();
     let mut seen: Vec<u8> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut buf = [0u8; 256];
     while Instant::now() < deadline {
         let mut pollfd = libc::pollfd {
@@ -553,11 +555,12 @@ fn wait_for_test_started(fd: RawFd, helper: &str) {
         }
         seen.extend_from_slice(&buf[..read as usize]);
         if seen.windows(needle.len()).any(|window| window == needle) {
-            return;
+            return true;
         }
         if seen.len() > 4096 {
             let keep = seen.len() - needle.len();
             seen.drain(..keep);
         }
     }
+    false
 }
