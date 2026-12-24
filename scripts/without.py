@@ -3,6 +3,7 @@
 The usage text below is the reference."""
 
 import fcntl
+import glob
 import os
 import re
 import shutil
@@ -21,6 +22,8 @@ included, runs the tests there and says in one line what they answered:
 
   RED           a test failed, and which: the safeguard has a test
   GREEN         every test passed: nothing notices that it is gone
+  NOT BUILT     every test passed, but they do not include a file of the change:
+                choose other tests
   NOT COMPILED  the change says nothing about the tests: write it otherwise
   NO END        no test had failed when the time limit ended the run
 
@@ -60,7 +63,7 @@ PREFIX = "monirust-without."
 TESTS_PREFIX = "monirust-tmp-"    # Of src/test_folder.rs, before the number of its process.
 BUILD_SECONDS = 600
 # They would test something else than the copy, or nothing.
-REFUSED = ("--manifest-path", "--target-dir", "--config", "--no-run", "-C")
+REFUSED = ("--manifest-path", "--target-dir", "--config", "--no-run", "-C", "--list", "--help", "-h")
 
 # Leads the session of a run, and is alive until `Run.end`, so that no other
 # process can get its number. If this script dies in any way the pipe closes,
@@ -270,8 +273,13 @@ class Run:
             self.output = file.read()
 
     def members(self):
-        """The processes of the session, also those in a group of their own."""
-        listed = subprocess.run(["ps", "-axo", "pid="], stdout=subprocess.PIPE).stdout.split()
+        """The processes of the session, also those in a group of their own.
+        None if they could not be read."""
+        # In a session of its own, where a Ctrl-C does not reach it.
+        listing = subprocess.run(["ps", "-axo", "pid="], stdout=subprocess.PIPE, start_new_session=True)
+        listed = listing.stdout.split()
+        if listing.returncode or not listed:
+            return None
         found = []
         for pid in map(int, listed):
             try:
@@ -285,9 +293,9 @@ class Run:
         ended = set()
         for _ in range(40):
             members = self.members()
-            if not members:
+            if members == []:
                 break
-            for pid in members:
+            for pid in members or ():
                 ended.add(pid)
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -295,7 +303,8 @@ class Run:
                     pass
             time.sleep(0.05)
         else:
-            print(f"without: could not end the processes {members}", file=sys.stderr)
+            print("without: could not read whether a process of the tests was left" if members is None
+                  else f"without: could not end the processes {members}", file=sys.stderr)
         self.leader.kill()
         self.leader.stdin.close()
         self.leader.wait()
@@ -318,7 +327,19 @@ class Run:
         return found + names    # Those of a target that did not end.
 
 
-def test(folder, tests, seconds, show):
+def not_built(folder, paths):
+    """Those of `paths` that no build in this copy has included."""
+    # Cargo lists there the sources of each target. That a change compiled
+    # nothing would not do: putting back the change before it also compiles.
+    built = {"Cargo.toml", "Cargo.lock"}
+    for listing in glob.glob(os.path.join(folder, "target/*/deps/*.d")):
+        for line in read(listing).splitlines():
+            if line.endswith(":"):
+                built.add(os.path.normpath(line[:-1]))
+    return [path for path in paths if path not in built]
+
+
+def test(folder, tests, seconds, show, changed=()):
     """Builds and runs the tests. Returns the answer and its detail."""
     build = Run(folder, ["--no-run", *tests], BUILD_SECONDS)
     if show:
@@ -343,7 +364,10 @@ def test(folder, tests, seconds, show):
     if passed and not sum(passed):
         raise Failure("no test has that name")
     counted = f"{sum(passed)} tests" if passed else "the tests"
-    return "GREEN", f"{counted} passed in {time.monotonic() - start:.0f} s"
+    detail = f"{counted} passed in {time.monotonic() - start:.0f} s"
+    if missing := not_built(folder, changed):
+        return "NOT BUILT", f"{detail}, without {', '.join(missing)}"
+    return "GREEN", detail
 
 
 def main(arguments):
@@ -403,7 +427,7 @@ def main(arguments):
         for name, changed in planned:
             for path, text in changed.items():
                 write(files[path], text)
-            answer, detail = test(folder, tests, seconds, show)
+            answer, detail = test(folder, tests, seconds, show, changed)
             print(f"{answer:<12}  {name}: {detail}", flush=True)
             all_red = all_red and answer == "RED"
             for path in changed:
