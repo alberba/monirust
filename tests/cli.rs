@@ -107,7 +107,7 @@ impl Drop for SleepGuard {
     }
 }
 
-/// A copy of `/bin/sleep` with a unique executable name, so its process group
+/// A copy of a program with a unique executable name, so its process group
 /// cannot collide with other processes on the machine.
 struct Fixture {
     dir: PathBuf,
@@ -117,25 +117,40 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        let fixture = Self::copy_of(Path::new("/bin/sleep"));
+        // A moved platform binary is killed unless signed ad hoc again.
+        let signed = output(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&fixture.path),
+        );
+        assert!(
+            signed.status.success(),
+            "codesign fixture failed: {:?}: {}",
+            signed.status,
+            stderr(&signed)
+        );
+        fixture
+    }
+
+    /// A copy that keeps the signature of `program`: enough for what this
+    /// project builds, not for a program of macOS.
+    fn copy_of(program: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("monirust-cli-fixture-{}-{id}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
-        fs::create_dir_all(&dir).expect("create fixture dir");
         let path = dir.join(&name);
-        fs::copy("/bin/sleep", &path).expect("copy sleep fixture");
-        let mut permissions = fs::metadata(&path).expect("fixture metadata").permissions();
+        // First of all, so that a failure below removes the folder too.
+        let fixture = Fixture { dir, name, path };
+        fs::create_dir_all(&fixture.dir).expect("create fixture dir");
+        fs::copy(program, &fixture.path).expect("copy fixture program");
+        let mut permissions = fs::metadata(&fixture.path)
+            .expect("fixture metadata")
+            .permissions();
         permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("make fixture executable");
-        // A moved platform binary is killed unless signed ad hoc again.
-        let status = output(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&path),
-        )
-        .status;
-        assert!(status.success(), "codesign fixture failed: {status:?}");
-        Fixture { dir, name, path }
+        fs::set_permissions(&fixture.path, permissions).expect("make fixture executable");
+        fixture
     }
 }
 
@@ -683,6 +698,180 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
     for output in [table, json, whole] {
         assert!(!output.contains("hunter2"));
     }
+}
+
+/// The invented app of the test below: starts its helpers, which stand beside
+/// it, and stays until its input closes.
+#[test]
+#[ignore = "helper process for the roles test"]
+fn acme_app() {
+    let programs = std::env::current_exe().expect("own path");
+    let mut helpers: Vec<Child> = [
+        (
+            "Acme Helper",
+            &["--type=gpu-process", "--token=hunter2"][..],
+        ),
+        (
+            "Acme Helper",
+            &[
+                "--type=utility",
+                "--utility-sub-type=network.mojom.NetworkService",
+            ],
+        ),
+        ("Acme Helper", &["--type=hunter2"]),
+        ("Acme Helper (Beta)", &["--type=gpu-process"]),
+    ]
+    .into_iter()
+    .map(|(name, args)| {
+        spawn(
+            Command::new(programs.with_file_name(name))
+                .args(["--exact", "acme_helper", "--ignored", "--"])
+                .args(args),
+        )
+    })
+    .collect();
+    for helper in &mut helpers {
+        let _ = helper.wait();
+    }
+}
+
+/// A helper of [`acme_app`]: stays until its input, which is the app's, closes.
+#[test]
+#[ignore = "helper process for the roles test"]
+fn acme_helper() {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+}
+
+/// Starts [`acme_app`] for real, so that the helpers are its own children. All
+/// are copies of this test program, which needs no signing to run elsewhere.
+#[test]
+fn list_names_each_helper_of_an_app_after_its_role() {
+    let program = Fixture::copy_of(&std::env::current_exe().expect("own path"));
+    let app = &program.name;
+    let programs = program.dir.join(format!("{app}.app/Contents/MacOS"));
+    fs::create_dir_all(&programs).expect("create fixture app");
+    for name in [app, "Acme Helper", "Acme Helper (Beta)"] {
+        fs::copy(&program.path, programs.join(name)).expect("copy fixture program");
+    }
+    let mut child = spawn(
+        Command::new(programs.join(app))
+            .args(["--exact", "acme_app", "--ignored"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    // Helpers run as the app until `exec`: wait until all have their name.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (json, table) = loop {
+        let json = stdout(&run_cli(&["list", "--json", "--filter", app]));
+        let started = json.matches("\"name\":\"Acme Helper").count() == 4;
+        if started || Instant::now() > deadline {
+            let table = run_cli(&["list", "--expand", "--filter", app]);
+            break (json, stdout(&table));
+        }
+    };
+    drop(child.stdin.take());
+    let _ = child.wait();
+
+    for name in [
+        "Acme Helper (GPU)",
+        "Acme Helper (Network)",
+        "Acme Helper",
+        "Acme Helper (Beta, GPU)",
+    ] {
+        let field = format!("\"display_name\":\"{name}\"");
+        assert_eq!(json.matches(&field).count(), 1, "{name}: {json}");
+        assert!(table.contains(&format!(" {name} ")), "{name}: {table}");
+    }
+    assert!(!json.contains("hunter2") && !table.contains("hunter2"));
+}
+
+/// The invented app of the test below: starts itself again, an extension of
+/// its own and, as a browser would, a tool beside the app.
+#[test]
+#[ignore = "helper process for the plain names test"]
+fn acme_stable_app() {
+    let own = std::env::current_exe().expect("own path");
+    let contents = own.ancestors().nth(2).expect("bundle contents");
+    let bridge = own.ancestors().nth(3).expect("bundle");
+    let stay = ["--exact", "acme_helper", "--ignored"];
+    let mut others: Vec<Child> = [
+        (own.clone(), None),
+        (
+            contents.join("PlugIns/Alerts.appex/Contents/MacOS/ServiceExtension"),
+            None,
+        ),
+        // One more filter that matches no test.
+        (
+            bridge.with_extension("bridge"),
+            Some("chrome-extension://hunter2/"),
+        ),
+    ]
+    .into_iter()
+    .map(|(program, first)| spawn(Command::new(program).args(first).args(stay)))
+    .collect();
+    for other in &mut others {
+        let _ = other.wait();
+    }
+}
+
+#[test]
+fn list_names_the_processes_whose_executable_says_little() {
+    let program = Fixture::copy_of(&std::env::current_exe().expect("own path"));
+    let app = &program.name;
+    let contents = program.dir.join(format!("{app}.app/Contents"));
+    let extension = contents.join("PlugIns/Alerts.appex/Contents");
+    // It can belong to the app these tests run from, so its own name has what
+    // the lists below are filtered by.
+    let bridge = format!("{app}.bridge");
+    for path in [
+        contents.join("MacOS/stable"),
+        extension.join("MacOS/ServiceExtension"),
+        program.dir.join(&bridge),
+    ] {
+        fs::create_dir_all(path.parent().unwrap()).expect("create fixture folder");
+        fs::copy(&program.path, path).expect("copy fixture program");
+    }
+    fs::write(
+        extension.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key>
+        <string>com.apple.usernotifications.service</string></dict></dict></plist>"#,
+    )
+    .expect("write what the extension declares");
+    let mut child = spawn(
+        Command::new(contents.join("MacOS/stable"))
+            .args(["--exact", "acme_stable_app", "--ignored"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    // Each runs as the app until `exec`: wait until all have their name.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let (json, table) = loop {
+        let json = stdout(&run_cli(&["list", "--json", "--filter", app]));
+        let count = |name: &str| json.matches(&format!("\"name\":\"{name}\"")).count();
+        let started = (count("stable"), count("ServiceExtension"), count(&bridge)) == (2, 1, 1);
+        if started || Instant::now() > deadline {
+            let table = run_cli(&["list", "--expand", "--filter", app]);
+            break (json, stdout(&table));
+        }
+    };
+    drop(child.stdin.take());
+    let _ = child.wait();
+
+    for name in [
+        app,
+        &format!("{app} (Helper)"),
+        "ServiceExtension (Notifications)",
+        &format!("{bridge} (Browser Extension)"),
+    ] {
+        let field = format!("\"display_name\":\"{name}\"");
+        assert_eq!(json.matches(&field).count(), 1, "{name}: {json}");
+    }
+    // The human table cuts long names.
+    assert!(table.contains(" ServiceExtension (Not"), "{table}");
+    assert!(!json.contains("hunter2") && !table.contains("hunter2"));
 }
 
 #[test]

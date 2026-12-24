@@ -44,7 +44,8 @@ Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look
 | [menu-bar-item](docs/design/menu-bar-item.md) | The menu bar item, and the app without its window | `src/app/menu_bar.rs`, `src/busiest.rs`, `src/app/controller.rs` |
 | [views](docs/design/views.md) | Views, columns, number formats | `src/views.rs`, `src/app/controller.rs`, `src/app/cells.rs`, `src/app/prefs.rs`, `src/format.rs` |
 | [figures](docs/design/figures.md) | Where each figure is read | `src/monitor.rs`, `src/sys.rs`, `src/nstat.rs`, `src/gpu.rs` |
-| [table](docs/design/table.md) | Rows, names, search, filters | `src/monitor.rs`, `src/app/controller.rs`, `src/app/outline.rs`, `src/app/rows.rs`, `src/diff.rs`, `src/group.rs`, `src/extensions.rs`, `src/bundle.rs`, `src/naming.rs`, `src/app_names.rs`, `src/signature.rs` |
+| [table](docs/design/table.md) | Rows, search, filters | `src/monitor.rs`, `src/app/controller.rs`, `src/app/outline.rs`, `src/app/rows.rs`, `src/diff.rs`, `src/group.rs`, `src/extensions.rs`, `src/bundle.rs`, `src/app_names.rs`, `src/signature.rs` |
+| [names](docs/design/names.md) | What each process is called | `src/naming.rs`, `src/monitor.rs` |
 | [projects](docs/design/projects.md) | Repositories, branches, guarded folders | `src/project.rs`, `src/monitor.rs` |
 | [macos-areas](docs/design/macos-areas.md) | Areas, explanations, system manual | `src/known.rs`, `src/known/`, `src/manual.rs` |
 | [containers](docs/design/containers.md) | OrbStack's containers | `src/containers.rs`, `src/containers/`, `src/app/containers.rs` |

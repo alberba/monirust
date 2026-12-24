@@ -619,13 +619,14 @@ pub fn working_folder(pid: pid_t) -> Option<String> {
 }
 
 /// `folder` spelled as the kernel spells it in [`working_folder`], which can
-/// differ in case or Unicode form. The folder is not read.
+/// differ in case or Unicode form. The folder is not read, and a pipe there
+/// does not block.
 pub fn path_on_disk(folder: &str) -> Option<String> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
     let folder = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW)
+        .custom_flags(libc::O_EVTONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(folder)
         .ok()?;
     let mut path = [0u8; libc::PATH_MAX as usize];

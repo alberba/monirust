@@ -10,10 +10,16 @@ mod entries;
 mod extensions;
 
 use std::collections::HashMap;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::lang::Text;
-use crate::plist;
+use crate::{plist, project};
+
+/// Longest declaration of a bundle read, in bytes. Real ones take a few
+/// thousand.
+const MAX_DECLARATION: u64 = 1 << 20;
 
 /// What a macOS process works on. Each area is a row in the macOS group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -104,9 +110,10 @@ pub fn find(pid: libc::pid_t, name: &str, path: Option<&str>) -> Option<&'static
 /// declare, so each file is read once, however many processes run it.
 #[derive(Default)]
 pub struct Finder {
-    /// By path, kept until monirust quits, also for a bundle that could not be
-    /// read. Only files macOS protects get here, so there are few.
-    extensions: HashMap<String, Option<&'static Known>>,
+    /// The extension point by path, kept until monirust quits, also for a
+    /// bundle that could not be read. Only extensions of macOS and those with
+    /// a generic name get here, so there are few.
+    points: HashMap<String, Option<String>>,
 }
 
 impl Finder {
@@ -121,6 +128,29 @@ impl Finder {
         self.find_with(pid, name, path, declared_point)
     }
 
+    /// The extension point of the extension whose executable is at `path`.
+    pub fn point(&mut self, path: &str) -> Option<&str> {
+        self.point_with(path, |contents| {
+            // Another program's can lead anywhere, also through a link.
+            let info = contents.join("Info.plist");
+            (is_protected(path) || project::can_read(info.to_str()?))
+                .then(|| declared_point(contents))
+                .flatten()
+        })
+    }
+
+    fn point_with(
+        &mut self,
+        path: &str,
+        declared: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<&str> {
+        let contents = extension_contents(path)?;
+        if !self.points.contains_key(path) {
+            self.points.insert(path.to_owned(), declared(contents));
+        }
+        self.points.get(path)?.as_deref()
+    }
+
     fn find_with(
         &mut self,
         pid: libc::pid_t,
@@ -132,17 +162,8 @@ impl Finder {
             return Some(known);
         }
         let path = path.filter(|path| is_apples(pid, name, Some(path)))?;
-        let contents = extension_contents(path)?;
-        if let Some(&known) = self.extensions.get(path) {
-            return known;
-        }
-        let known = declared(contents).and_then(|point| {
-            extensions::KNOWN
-                .iter()
-                .find(|known| known.name == point.as_str())
-        });
-        self.extensions.insert(path.to_owned(), known);
-        known
+        let point = self.point_with(path, declared)?;
+        extensions::KNOWN.iter().find(|known| known.name == point)
     }
 }
 
@@ -156,7 +177,21 @@ fn extension_contents(path: &str) -> Option<&Path> {
 
 /// The extension point that the bundle with these `contents` says it extends.
 pub(crate) fn declared_point(contents: &Path) -> Option<String> {
-    let info = plist::parse(&std::fs::read(contents.join("Info.plist")).ok()?)?;
+    // Anyone can put anything there: a pipe would wait for a writer, and a huge
+    // file would fill the memory.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(contents.join("Info.plist"))
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DECLARATION {
+        return None;
+    }
+    let mut data = Vec::new();
+    // It can grow after its length was read.
+    file.take(MAX_DECLARATION).read_to_end(&mut data).ok()?;
+    let info = plist::parse(&data)?;
     [
         ("NSExtension", "NSExtensionPointIdentifier"),
         ("EXAppExtensionAttributes", "EXExtensionPointIdentifier"),
@@ -169,12 +204,14 @@ pub(crate) fn declared_point(contents: &Path) -> Option<String> {
 /// Apple's. A process whose path is not known could be anyone's.
 pub fn is_apples(pid: libc::pid_t, name: &str, path: Option<&str>) -> bool {
     match path {
-        // The rest of the disk is also reachable from under `/System/`.
-        Some(path) => {
-            crate::group::is_system_path(path) && !path.starts_with("/System/Volumes/Data/")
-        }
+        Some(path) => is_protected(path),
         None => (pid, name) == KERNEL,
     }
+}
+
+fn is_protected(path: &str) -> bool {
+    // The rest of the disk is also reachable from under `/System/`.
+    crate::group::is_system_path(path) && !path.starts_with("/System/Volumes/Data/")
 }
 
 #[cfg(test)]
@@ -285,6 +322,103 @@ mod tests {
             }
             assert_eq!(reads, 1, "{point:?}");
         }
+    }
+
+    #[test]
+    fn a_name_and_an_explanation_share_one_read() {
+        let mut finder = Finder::default();
+        let declared = |_: &Path| Some("com.apple.wallpaper".to_owned());
+        assert_eq!(
+            finder.point_with(PANEL, declared),
+            Some("com.apple.wallpaper")
+        );
+        let known = finder.find_with(50, "Lamps", Some(PANEL), |_| panic!("read twice"));
+        assert_eq!(known.map(|known| known.area), Some(Area::Desktop));
+    }
+
+    const SHARE: &str = r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+        <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key>
+        <string>com.apple.share-services</string></dict></dict></plist>"#;
+
+    /// An invented extension of another program, removed when dropped.
+    struct Bundle(std::path::PathBuf);
+
+    impl Bundle {
+        fn new(name: &str) -> Self {
+            let folder = format!("monirust-{name}-{}", std::process::id());
+            let bundle = Self(std::env::temp_dir().join(folder));
+            std::fs::create_dir_all(bundle.contents()).unwrap();
+            bundle
+        }
+
+        fn contents(&self) -> std::path::PathBuf {
+            self.0.join("A.appex/Contents")
+        }
+
+        fn declaration(&self) -> std::path::PathBuf {
+            self.contents().join("Info.plist")
+        }
+
+        fn point(&self) -> Option<String> {
+            let path = self.contents().join("MacOS/Extension");
+            let mut finder = Finder::default();
+            finder.point(path.to_str().unwrap()).map(str::to_owned)
+        }
+    }
+
+    impl Drop for Bundle {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// What the bundle declares is a link out of the startup disk, to a file
+    /// that can be read there without asking anyone: this program's own.
+    #[test]
+    fn an_extension_that_leads_out_of_the_startup_disk_is_not_read() {
+        use std::os::fd::AsRawFd;
+        let bundle = Bundle::new("link");
+        std::fs::write(bundle.declaration(), SHARE).unwrap();
+        assert_eq!(bundle.point().as_deref(), Some("com.apple.share-services"));
+        let open = std::fs::File::open(bundle.declaration()).unwrap();
+        std::fs::remove_file(bundle.declaration()).unwrap();
+        let elsewhere = format!("/dev/fd/{}", open.as_raw_fd());
+        std::os::unix::fs::symlink(elsewhere, bundle.declaration()).unwrap();
+        assert_eq!(bundle.point(), None);
+    }
+
+    #[test]
+    fn a_pipe_in_place_of_a_declaration_does_not_block() {
+        let bundle = Bundle::new("pipe");
+        let path = bundle.declaration();
+        let name = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+        // SAFETY: `name` is a C string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| send.send(bundle.point()));
+            let answer = answer.recv_timeout(std::time::Duration::from_secs(10));
+            // A blocked reader goes on once someone opens the other end.
+            let _ = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&path);
+            assert_eq!(answer, Ok(None));
+        });
+    }
+
+    #[test]
+    fn a_huge_declaration_is_not_read() {
+        let bundle = Bundle::new("huge");
+        let room = MAX_DECLARATION as usize - SHARE.len();
+        std::fs::write(bundle.declaration(), SHARE.to_owned() + &" ".repeat(room)).unwrap();
+        assert!(bundle.point().is_some());
+        std::fs::write(
+            bundle.declaration(),
+            SHARE.to_owned() + &" ".repeat(room + 1),
+        )
+        .unwrap();
+        assert_eq!(bundle.point(), None);
     }
 
     #[test]

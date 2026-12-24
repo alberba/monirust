@@ -50,6 +50,27 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// An app that starts its own executable again and stays until that one ends.
+#[test]
+#[ignore = "helper process for the helper test"]
+fn starts_itself() {
+    let mut second = spawn(
+        Command::new(std::env::current_exe().expect("own path")).args([
+            "--exact",
+            "test_support::waits_for_input_to_close",
+            "--ignored",
+        ]),
+    );
+    let _ = second.wait();
+}
+
+/// Stays until its input, inherited from the test, closes.
+#[test]
+#[ignore = "helper process for the helper test"]
+fn waits_for_input_to_close() {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+}
+
 /// The process [`spawn_orphan`] starts in the background. Ignored so a
 /// normal test run never reaches it; it only exists to be spawned as a
 /// non-system executable (the kernel hides the environment of system
@@ -522,12 +543,14 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     }
 }
 
-/// Reads `fd` until the child test harness prints its test-started line.
-fn wait_for_test_started(fd: RawFd, helper: &str) {
+/// Reads `fd` until the child test harness prints its test-started line, which
+/// it only does before the end of the test with `--test-threads=1`. Whether it
+/// did: a pipe closed before then ends the child when it writes that line.
+pub fn wait_for_test_started(fd: RawFd, helper: &str) -> bool {
     let needle = format!("test {helper} ... ");
     let needle = needle.as_bytes();
     let mut seen: Vec<u8> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     let mut buf = [0u8; 256];
     while Instant::now() < deadline {
         let mut pollfd = libc::pollfd {
@@ -553,11 +576,12 @@ fn wait_for_test_started(fd: RawFd, helper: &str) {
         }
         seen.extend_from_slice(&buf[..read as usize]);
         if seen.windows(needle.len()).any(|window| window == needle) {
-            return;
+            return true;
         }
         if seen.len() > 4096 {
             let keep = seen.len() - needle.len();
             seen.drain(..keep);
         }
     }
+    false
 }
