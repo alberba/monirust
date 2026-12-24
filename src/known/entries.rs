@@ -50,6 +50,12 @@ known! {
         "mdbulkimport" => "Runs the extensions that let Spotlight search more kinds of files.",
             "Ejecuta las extensiones con las que Spotlight busca en más tipos de archivo.",
             "https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/";
+        "mdwrite" => "Helps maintain the Spotlight index.",
+            "Ayuda a mantener el índice de Spotlight.",
+            "https://eclecticlight.co/2024/11/17/last-week-on-my-mac-health-efficiency/";
+        "spotlightknowledged.updater" => "Updates the knowledge that Spotlight uses to improve searches.",
+            "Actualiza los conocimientos que usa Spotlight para mejorar las búsquedas.",
+            "https://plumby.app/processes/spotlightknowledged";
     }
     Siri {
         "assistantd" => "Makes the features of Siri work.",
@@ -133,6 +139,18 @@ known! {
         "ShortcutsViewService" => "Belongs to Shortcuts, which automates tasks in your apps.",
             "Forma parte de Atajos, que automatiza tareas en tus apps.",
             "https://support.apple.com/guide/shortcuts-mac/apdf22b0444c/mac";
+        "corespeechd" => "Helps recognize your voice when you call Siri.",
+            "Ayuda a reconocer tu voz cuando llamas a Siri.",
+            "https://bytetally.app/en/process/corespeechd/";
+        "corespeechd_system" => "Helps recognize your voice when you call Siri.",
+            "Ayuda a reconocer tu voz cuando llamas a Siri.",
+            "https://bytetally.app/en/process/corespeechd/";
+        "siriknowledged" => "Keeps what Siri knows and the context of what you ask it.",
+            "Guarda lo que Siri sabe y el contexto de lo que le pides.",
+            "https://bytetally.app/en/process/siriknowledged/";
+        "naturallanguaged" => "Checks the text you write when an app asks for it.",
+            "Revisa el texto que escribes cuando una app lo pide.",
+            "naturallanguaged(8)";
     }
     Photos {
         "photoanalysisd" => "Analyzes your photos to recognize people and objects and to create Memories.",
@@ -204,6 +222,30 @@ known! {
         "localspeechrecognition" => "Recognizes the words spoken in audio.",
             "Reconoce las palabras que se dicen en un audio.",
             "https://developer.apple.com/documentation/speech";
+        "VDCAssistant" => "Lets several apps use the same camera at once.",
+            "Permite que varias apps usen la misma cámara a la vez.",
+            "VDCAssistant(8)";
+        "UVCAssistant" => "Makes USB cameras work.",
+            "Hace funcionar las cámaras USB.",
+            "https://github.com/showmewebcam/showmewebcam/issues/164, https://developer.apple.com/videos/play/wwdc2022/10022/";
+        "AudioComponentRegistrar" => "Manages the audio plug-ins that music and sound apps use.",
+            "Gestiona los módulos de audio que usan las apps de música y sonido.",
+            "https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/, https://ramkeeper.com/processes";
+        "mediaremoted" => "Runs the controls for what is playing on this Mac.",
+            "Hace funcionar los controles de lo que se está reproduciendo en este Mac.",
+            "https://ramkeeper.com/processes, https://docs.rs/crate/media-remote/0.3.7/source/README.md";
+        "AirPlayXPCHelper" => "Helps send sound and video to other devices with AirPlay.",
+            "Ayuda a enviar sonido y vídeo a otros dispositivos con AirPlay.",
+            "https://bytetally.app/en/process/airplayxpchelper/";
+        "fairplayd" => "Decrypts apps and content protected with FairPlay, the copy protection of Apple.",
+            "Descifra apps y contenidos protegidos con FairPlay, el sistema anticopia de Apple.",
+            "https://nicolo.dev/en/blog/fairplay-apple-obfuscation/";
+        "amsengagementd" => "Handles notifications and subscriptions of apps such as Music, TV and the App Store.",
+            "Gestiona avisos y suscripciones de apps como Música, TV y App Store.",
+            "https://bytetally.app/en/process/amsengagementd/";
+        "amsondevicestoraged" => "Stores data on this Mac for Apple media services.",
+            "Guarda en este Mac datos de los servicios multimedia de Apple.",
+            "https://bytetally.app/en/process/amsondevicestoraged/";
     }
     ICloud {
         "cloudd" => "Syncs the data that macOS and apps keep in iCloud.",
@@ -242,6 +284,15 @@ known! {
         "FeatureAccessAgent" => "Keeps track of your iCloud subscription.",
             "Lleva el control de tu suscripción a iCloud.",
             "FeatureAccessAgent(8)";
+        "akd" => "Checks your identity when you sign in with your Apple Account.",
+            "Comprueba tu identidad cuando inicias sesión con tu cuenta de Apple.",
+            "https://osxdaily.com/?p=127363, https://bytetally.app/en/process/akd/";
+        "amsaccountsd" => "Manages the account you use in the App Store, Music and TV.",
+            "Gestiona la cuenta que usas en App Store, Música y TV.",
+            "https://bytetally.app/en/process/amsaccountsd/";
+        "familycircled" => "Keeps the details of your Family Sharing group up to date.",
+            "Mantiene al día los datos de tu grupo de En Familia.",
+            "https://bytetally.app/en/process/familycircled/";
     }
     People {
         "contactsd" => "Manages your contacts and gives apps access to them.",
@@ -286,6 +337,21 @@ known! {
         "stickersd" => "Manages the stickers you create and use.",
             "Gestiona los stickers que creas y usas.",
             "stickersd(8)";
+        "imagent" => "Receives iMessage messages and FaceTime calls, even when those apps are closed.",
+            "Recibe los mensajes de iMessage y las llamadas de FaceTime, aunque sus apps estén cerradas.",
+            "https://mackeeper.com/blog/what-is-imagent-on-mac, https://iboysoft.com/wiki/imagent-process-mac.html";
+        "identityservicesd" => "Registers this Mac with iMessage and FaceTime so that others can reach you.",
+            "Registra este Mac en iMessage y FaceTime para que puedan contactar contigo.",
+            "https://bytetally.app/en/process/identityservicesd/, https://macsecurity.net/view/662-identityservicesd-high-cpu-mac";
+        "avconferenced" => "Handles the sound and video of FaceTime calls.",
+            "Se ocupa del sonido y el vídeo de las llamadas de FaceTime.",
+            "https://eclecticlight.co/2021/11/22/more-memory-leaks-in-monterey-12-0-1-how-to-avoid-them/, https://cleanmymac.com/blog/avconferenced-mac-high-cpu";
+        "remindd" => "Syncs your reminders and alerts you when they are due.",
+            "Sincroniza tus recordatorios y te avisa cuando llega el momento.",
+            "https://bytetally.app/en/process/remindd/";
+        "maild" => "Manages the extensions you add to Mail.",
+            "Gestiona las extensiones que añades a Mail.",
+            "https://eclecticlight.co/2025/04/23/an-overview-of-app-extensions-and-plugins-in-macos-sequoia/";
     }
     Network {
         "airportd" => "Manages the Wi-Fi connection.",
@@ -354,6 +420,12 @@ known! {
         "AssetCacheTetheratorService" => "Helps share the internet connection of this Mac with USB devices.",
             "Ayuda a compartir la conexión a internet de este Mac con dispositivos USB.",
             "AssetCacheTetheratorService(8)";
+        "symptomsd" => "Analyzes the quality of the network and how much apps use it.",
+            "Analiza la calidad de la red y cuánto la usan las apps.",
+            "https://bytetally.app/en/process/symptomsd/, netusage(1)";
+        "wifivelocityd" => "Carries out diagnostics of the Wi-Fi connection.",
+            "Realiza diagnósticos de la conexión Wi-Fi.",
+            "wifivelocityd(8), https://bytetally.app/en/process/wifivelocityd/";
     }
     Security {
         "tccd" => "Controls which apps can use private data, the camera or the microphone.",
@@ -467,6 +539,33 @@ known! {
         "ManagedClient" => "Applies the settings an organization sets on the Macs it manages.",
             "Aplica los ajustes que una organización establece en los Mac que gestiona.",
             "ManagedClient(8)";
+        "coreautha" => "Shows the windows that ask you to confirm that it is you.",
+            "Muestra las ventanas que te piden confirmar que eres tú.",
+            "coreautha(8), https://developer.apple.com/documentation/localauthentication";
+        "authd" => "Decides whether a program can carry out an action that needs authorization.",
+            "Decide si un programa puede realizar una acción que requiere autorización.",
+            "https://book.hacktricks.xyz/macos-hardening/macos-security-and-privilege-escalation/macos-security-protections/macos-authorizations-db-and-authd";
+        "CoreServicesUIAgent" => "Shows security warnings, such as those about apps you open for the first time.",
+            "Muestra avisos de seguridad, como los de las apps que abres por primera vez.",
+            "https://macpaw.com/how-to/get-rid-of-core-services-ui-agent, https://www.huntress.com/blog/macos-notifications";
+        "com.apple.CodeSigningHelper" => "Reads the information file of an app for programs that cannot open it themselves.",
+            "Lee el archivo de información de una app para los programas que no pueden abrirlo.",
+            "https://raw.githubusercontent.com/apple-oss-distributions/Security/main/OSX/libsecurity_codesigning/CodeSigningHelper/main.c";
+        "mobileactivationd" => "Manages the activation of this Mac and its Activation Lock.",
+            "Gestiona la activación de este Mac y su bloqueo de activación.",
+            "https://bytetally.app/en/process/mobileactivationd/";
+        "ciphermld" => "Supports looking up data on servers without revealing what is being looked up.",
+            "Permite consultar datos en servidores sin revelar qué se busca.",
+            "ciphermld(8), https://machinelearning.apple.com/research/homomorphic-encryption";
+        "ManagedSettingsAgent" => "Keeps the restrictions set on this Mac and tells other processes when they change.",
+            "Guarda las restricciones fijadas en este Mac y avisa a otros procesos cuando cambian.",
+            "ManagedSettingsAgent(8), https://developer.apple.com/documentation/managedsettings";
+        "managedappdistributiond" => "Helps install the apps that an organization assigns to the Macs it manages.",
+            "Ayuda a instalar las apps que una organización asigna a los Macs que gestiona.",
+            "managedappdistributiond(8), https://bytetally.app/en/process/managedappdistributiond/";
+        "managedappdistributionagent" => "Helps install the apps that an organization assigns to the Macs it manages.",
+            "Ayuda a instalar las apps que una organización asigna a los Macs que gestiona.",
+            "managedappdistributionagent(8), https://bytetally.app/en/process/managedappdistributionagent/";
     }
     Desktop {
         "WindowServer" => "Draws the windows of all apps on the screen and passes them what you type and click.",
@@ -547,6 +646,30 @@ known! {
         "AccessibilityUIServer" => "Supports the accessibility features.",
             "Da servicio a las funciones de accesibilidad.",
             "https://developer.apple.com/documentation/accessibility";
+        "WindowManager" => "Runs Stage Manager and shows the desktop when you click the wallpaper.",
+            "Hace funcionar el organizador visual y muestra el escritorio al hacer clic en el fondo.",
+            "https://redzumi.dev/macos-windowmanager-focus-flicker/, https://ramkeeper.com/processes";
+        "WallpaperAgent" => "Applies the wallpaper and the screen saver you choose.",
+            "Aplica el fondo de pantalla y el salvapantallas que eliges.",
+            "https://bytetally.app/en/process/wallpaperagent/";
+        "AppleSpell" => "Checks the spelling of what you write in apps.",
+            "Revisa la ortografía de lo que escribes en las apps.",
+            "https://www.howtogeek.com/358145/what-is-applespell-and-why-is-it-running-on-my-mac/";
+        "TextInputMenuAgent" => "Shows the Input menu, used to change the keyboard language, in the menu bar.",
+            "Muestra en la barra de menús el menú Teclado, que sirve para cambiar de idioma al escribir.",
+            "https://forum.keyboardmaestro.com/t/show-keyboard-viewer/32242, https://support.apple.com/en-asia/guide/mac-help/aside/glos52ed78a0/12.0/mac";
+        "UserNotificationCenter" => "Shows alert windows on behalf of other processes.",
+            "Muestra ventanas de alerta en nombre de otros procesos.",
+            "https://github.com/standardapplied/sail/pull/669";
+        "UIKitSystem" => "Lets apps made for iPhone and iPad work on the Mac.",
+            "Permite que las apps creadas para el iPhone y el iPad funcionen en el Mac.",
+            "https://eclecticlight.co/2021/04/21/how-macos-manages-ios-apps-runningboard-comes-of-age/";
+        "com.apple.quicklook.ThumbnailsAgent" => "Creates the thumbnails that show what files contain.",
+            "Crea las miniaturas que muestran el contenido de los archivos.",
+            "https://eclecticlight.co/2025/04/16/how-pluginkit-enables-app-extensions/";
+        "MTLAssetUpgraderD" => "Prepares the graphics code of apps for the GPU and the macOS version of this Mac.",
+            "Prepara el código gráfico de las apps para la GPU y la versión de macOS de este Mac.",
+            "MTLAssetUpgraderD(8), https://developer.apple.com/documentation/metal/mtlbinaryarchive";
     }
     Files {
         "apfsd" => "Looks after the disks in Apple's format, including their encryption.",
@@ -662,6 +785,21 @@ known! {
         "gamecontrollerd" => "Decides which app uses each connected game controller.",
             "Decide qué app usa cada mando de juego conectado.",
             "gamecontrollerd(8)";
+        "hidd" => "Handles what you do with the keyboard, the mouse and other input devices.",
+            "Gestiona lo que haces con el teclado, el ratón y otros dispositivos de entrada.",
+            "https://www.howtogeek.com/310378/what-is-hidd-and-why-is-it-running-on-my-mac/";
+        "audioaccessoryd" => "Manages AirPods and other audio accessories, and when they switch devices.",
+            "Gestiona los AirPods y otros accesorios de audio, y cuándo cambian de dispositivo.",
+            "https://github.com/LorcanChinnock/warble/issues/285, https://github.com/cyanicr/podsmute";
+        "ContinuityCaptureAgent" => "Lets you use an iPhone as the camera or microphone of the Mac.",
+            "Permite usar un iPhone como cámara o micrófono del Mac.",
+            "https://bytetally.app/en/process/continuitycaptureagent/";
+        "SidecarRelay" => "Coordinates the apps that use Sidecar, which turns an iPad into a second display.",
+            "Coordina las apps que usan Sidecar, que convierte un iPad en una segunda pantalla.",
+            "SidecarRelay(8), https://support.apple.com/102597";
+        "useractivityd" => "Takes part in Handoff and Universal Clipboard.",
+            "Interviene en Handoff y en el portapapeles universal.",
+            "UASharedPasteboardProgressUI(8), https://www.usenix.org/system/files/sec21-stute.pdf";
     }
     Location {
         "locationd" => "Works out where the Mac is and controls which apps can know it.",
@@ -691,6 +829,15 @@ known! {
         "findmybeaconingd" => "Manages the signals this Mac sends for Find My.",
             "Gestiona las señales que emite este Mac para Buscar.",
             "findmybeaconingd(8)";
+        "searchpartyd" => "Lets Find My locate devices that are offline.",
+            "Permite que Buscar localice dispositivos sin conexión.",
+            "https://arxiv.org/pdf/2103.02282";
+        "searchpartyuseragent" => "Communicates with Apple servers so that Find My can locate offline devices.",
+            "Se comunica con los servidores de Apple para que Buscar localice dispositivos sin conexión.",
+            "https://arxiv.org/pdf/2103.02282";
+        "milod" => "Provides microlocation services.",
+            "Proporciona servicios de microlocalización.",
+            "milod(8)";
     }
     Diagnostics {
         "analyticsd" => "Collects diagnostics and usage data if you have agreed to it.",
@@ -756,6 +903,15 @@ known! {
         "cloudtelemetryd" => "Handles the usage events that macOS records.",
             "Gestiona los eventos de uso que registra macOS.",
             "cloudtelemetryd(8)";
+        "sysmond" => "Gathers the figures about processes that Activity Monitor shows.",
+            "Reúne los datos de los procesos que muestra Monitor de Actividad.",
+            "https://mackeeper.com/blog/sysmond-mac-high-cpu/, https://macsecurity.net/view/521-sysmond-high-cpu-problem-mac";
+        "spindump_agent" => "Helps spindump write its reports.",
+            "Ayuda a spindump a escribir sus informes.",
+            "spindump_agent(8), spindump(8)";
+        "ReportMemoryException" => "Writes a report when a process goes over its memory limit.",
+            "Escribe un informe cuando un proceso supera su límite de memoria.",
+            "ReportMemoryException(8)";
     }
     System {
         "kernel_task" => "Is the core of macOS, and also helps keep the processor from getting too hot.",
@@ -851,5 +1007,41 @@ known! {
         "gamepolicyd" => "Adjusts the resources of the Mac while you play a game.",
             "Ajusta los recursos del Mac mientras juegas.",
             "gamepolicyd(8)";
+        "dasd" => "Decides when background tasks run.",
+            "Decide cuándo se ejecutan las tareas en segundo plano.",
+            "https://www.howtogeek.com/357437/what-is-dasd-and-why-is-it-running-on-my-mac/, https://bytetally.app/en/process/dasd/";
+        "coreduetd" => "Keeps track of how the Mac is used and of its energy use.",
+            "Lleva la cuenta de cómo se usa el Mac y de su consumo de energía.",
+            "https://eclecticlight.co/2017/11/04/this-is-what-happens-when-sierras-backups-become-irregular/, https://en.soydemac.com/What-is-CoreDue-TD-on-Mac-and-how-to-fix-its-high-CPU-usage/";
+        "knowledge-agent" => "Records how you use the Mac so that macOS can make suggestions.",
+            "Registra cómo usas el Mac para que macOS pueda hacer sugerencias.",
+            "https://en.soydemac.com/What-is-CoreDue-TD-on-Mac-and-how-to-fix-its-high-CPU-usage/";
+        "biomed" => "Passes on events as they happen to the processes that ask for them.",
+            "Transmite lo que va ocurriendo a los procesos que lo piden.",
+            "biomed(8)";
+        "BiomeAgent" => "Passes on events as they happen to the processes that ask for them.",
+            "Transmite lo que va ocurriendo a los procesos que lo piden.",
+            "BiomeAgent(8)";
+        "ospredictiond" => "Predicts the conditions in which macOS will be working.",
+            "Prevé las condiciones en las que funcionará macOS.",
+            "ospredictiond(1)";
+        "lsd" => "Keeps the list of installed apps and helps open them.",
+            "Mantiene la lista de las apps instaladas y ayuda a abrirlas.",
+            "https://eclecticlight.co/2023/03/11/whos-managing-my-apps/";
+        "triald" => "Downloads the settings with which Apple tests and introduces features.",
+            "Descarga los ajustes con los que Apple prueba e introduce funciones.",
+            "https://bytetally.app/en/process/triald/";
+        "triald_system" => "Downloads the settings with which Apple tests and introduces features.",
+            "Descarga los ajustes con los que Apple prueba e introduce funciones.",
+            "https://bytetally.app/en/process/triald/";
+        "appstored" => "Finds, downloads and installs the apps of the App Store and their updates.",
+            "Busca, descarga e instala las apps del App Store y sus actualizaciones.",
+            "appstored(8), https://eclecticlight.co/2021/04/30/how-to-get-the-best-out-of-the-app-store/";
+        "promotedcontentd" => "Gets the ads that Apple shows in the App Store, News and Stocks.",
+            "Obtiene los anuncios que Apple muestra en App Store, News y Bolsa.",
+            "https://bytetally.app/en/process/promotedcontentd/";
+        "PowerChime" => "Plays a sound when you connect the Mac to power.",
+            "Emite un sonido cuando conectas el Mac a la corriente.",
+            "https://osxdaily.com/2015/04/15/play-chime-sound-effect-when-macbook-power-connects/";
     }
 }
