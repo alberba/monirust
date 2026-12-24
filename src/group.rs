@@ -250,11 +250,15 @@ pub fn bundle_path(path: &str) -> Option<&str> {
 }
 
 /// Like [`bundle_path`], but skips the agents macOS ships as bundles under
-/// `/System/Library/` (Dock, ControlCenter, widget hosts…). They are dozens
-/// of small rows nobody launched, so they belong in the "macOS" group.
+/// `/System/Library/` (Dock, ControlCenter, widget hosts…) and those it
+/// updates on its own under `/Library/Apple/`. They are dozens of small rows
+/// nobody launched, so they belong in the "macOS" group.
 pub(crate) fn user_facing_bundle(path: &str) -> Option<&str> {
     const FINDER: &str = "/System/Library/CoreServices/Finder.app";
-    bundle_path(path).filter(|&bundle| bundle == FINDER || !bundle.starts_with("/System/Library/"))
+    const AGENTS: [&str; 2] = ["/System/Library/", "/Library/Apple/"];
+    bundle_path(path).filter(|&bundle| {
+        bundle == FINDER || !AGENTS.iter().any(|folder| bundle.starts_with(folder))
+    })
 }
 
 pub(crate) fn is_system_path(path: &str) -> bool {
@@ -401,6 +405,26 @@ mod tests {
         assert_eq!(find(&groups, "Finder").kind, Kind::App);
         // A system agent working for an app still counts towards that app.
         assert_eq!(find(&groups, "Notes").members, [2, 3]);
+    }
+
+    #[test]
+    fn bundles_macos_updates_on_its_own_fold_into_macos() {
+        let inside = "/Library/Apple/System/Library/CoreServices/Lamps.app/Contents/MacOS/Lamps";
+        let mut working = process(73, 1, inside);
+        working.responsible = Some(72);
+        let processes = [
+            process(70, 1, inside),
+            // Only that folder, and only from the root.
+            process(71, 1, "/Library/Apple Lamps/Bulb.app/Contents/MacOS/Bulb"),
+            process(72, 1, "/Applications/Acme.app/Contents/MacOS/Acme"),
+            working,
+            process(74, 1, "/opt/Library/Apple/Tube.app/Contents/MacOS/Tube"),
+        ];
+        let groups = group(&processes, ME);
+        assert_eq!(find(&groups, "macOS").members, [0]);
+        assert_eq!(find(&groups, "Bulb").kind, Kind::App);
+        assert_eq!(find(&groups, "Tube").kind, Kind::App);
+        assert_eq!(find(&groups, "Acme").members, [2, 3]);
     }
 
     #[test]

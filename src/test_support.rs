@@ -50,6 +50,27 @@ unsafe extern "C" {
     ) -> c_int;
 }
 
+/// An app that starts its own executable again and stays until that one ends.
+#[test]
+#[ignore = "helper process for the helper test"]
+fn starts_itself() {
+    let mut second = spawn(
+        Command::new(std::env::current_exe().expect("own path")).args([
+            "--exact",
+            "test_support::waits_for_input_to_close",
+            "--ignored",
+        ]),
+    );
+    let _ = second.wait();
+}
+
+/// Stays until its input, inherited from the test, closes.
+#[test]
+#[ignore = "helper process for the helper test"]
+fn waits_for_input_to_close() {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+}
+
 /// The process [`spawn_orphan`] starts in the background. Ignored so a
 /// normal test run never reaches it; it only exists to be spawned as a
 /// non-system executable (the kernel hides the environment of system

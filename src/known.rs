@@ -147,7 +147,7 @@ impl Finder {
 }
 
 /// `X.appex/Contents`, if the executable at `path` is that of an extension.
-fn extension_contents(path: &str) -> Option<&Path> {
+pub(crate) fn extension_contents(path: &str) -> Option<&Path> {
     let folder = Path::new(path).parent()?;
     let contents = folder.parent()?;
     (folder.ends_with("Contents/MacOS") && contents.parent()?.extension()? == "appex")

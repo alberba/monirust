@@ -1,20 +1,32 @@
 //! Names a process after what it runs, when its executable says little.
 //!
-//! Three kinds of executable get a better name: one whose file name is only a
-//! version (the program's own `argv[0]` names it), an interpreter (its script
-//! names it) and a Chromium-style child (`--type=` tells its role).
+//! From its arguments, three kinds of executable get a better name: one whose
+//! file name is only a version (the program's own `argv[0]` names it), an
+//! interpreter (its script names it) and one started in a known way: a
+//! Chromium-style child (`--type=` tells its role) or a tool that a browser
+//! runs for an extension.
+//!
+//! Without them, three more: an app's executable named after a release channel
+//! ([`channel_app`]), an app extension with a generic name ([`Extensions`]) and
+//! an app's second process of the same executable ([`helper_name`]).
 //!
 //! Arguments can hold passwords and tokens, so nothing here copies one as it
 //! is. A name is built only from:
 //! - the file name of `argv[0]`, for a version-named executable;
 //! - the file name of a script that is the very first argument;
 //! - a tool and one of its subcommands, both in the list below;
-//! - our own words for known `--type=` and `--utility-sub-type=` values.
+//! - our own words for known `--type=` and `--utility-sub-type=` values, and
+//!   for the first argument a browser gives to a native messaging host.
 //!
 //! Options are never interpreted. After one, telling the script from the
 //! option's value or from inline code takes the exact grammar of each version
 //! of each interpreter, and one mistake there shows an argument. So
 //! `python -u app.py` stays `python`, like anything else in doubt.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::{group, known, project};
 
 /// Longest script name shown; anything longer is unlikely to be a name.
 const MAX_LENGTH: usize = 64;
@@ -96,7 +108,7 @@ pub fn display_name(executable: &str, argv0: &str, args: &[String]) -> Option<St
     let name = if is_interpreter(program) {
         script_name(program, args).filter(|_| names_interpreter(argv0))
     } else {
-        with_roles(program, &chromium_roles(args))
+        with_roles(program, &roles(args))
     };
     name.or_else(|| own.map(str::to_owned))
         .filter(|name| name != executable)
@@ -252,6 +264,22 @@ const CLEAR_ROLES: [&str; 11] = [
     "Extension",
 ];
 
+/// Our words for what `args` say the process does.
+fn roles(args: &[String]) -> Vec<&'static str> {
+    if is_native_host(args) {
+        return vec!["Browser Extension"];
+    }
+    chromium_roles(args)
+}
+
+/// Whether a browser started the process to talk to one of its extensions. It
+/// gives the address of the extension first; some tools put an option there.
+fn is_native_host(args: &[String]) -> bool {
+    args.first().is_some_and(|first| {
+        first == "--chrome-native-host" || first.starts_with("chrome-extension://")
+    })
+}
+
 /// Our words for what the Chromium-style options of a child say it does.
 fn chromium_roles(args: &[String]) -> Vec<&'static str> {
     let value = |option: &str| args.iter().find_map(|arg| arg.strip_prefix(option));
@@ -282,10 +310,7 @@ fn chromium_roles(args: &[String]) -> Vec<&'static str> {
 /// in or in new ones; `None` when there is nothing to add.
 fn with_roles(program: &str, roles: &[&str]) -> Option<String> {
     let open = program.strip_suffix(')');
-    let inside = open
-        .and_then(|open| open.rsplit_once('('))
-        .map(|(_, inside)| inside)
-        .filter(|inside| !inside.trim().is_empty());
+    let inside = in_parentheses(program).map(|(_, inside)| inside);
     let missing: Vec<&str> = roles
         .iter()
         .copied()
@@ -306,6 +331,118 @@ fn with_roles(program: &str, roles: &[&str]) -> Option<String> {
         Some(open) => format!("{open}, {missing})"),
         None => format!("{program} ({missing})"),
     })
+}
+
+/// A name that ends in parentheses, as what comes before and inside them.
+fn in_parentheses(name: &str) -> Option<(&str, &str)> {
+    name.strip_suffix(')')?
+        .rsplit_once('(')
+        .filter(|(_, inside)| !inside.trim().is_empty())
+}
+
+/// The app whose main executable at `path` is named only after a release
+/// channel, as in `Acme.app/Contents/MacOS/stable`.
+pub fn channel_app(path: &str) -> Option<&str> {
+    let bundle = group::user_facing_bundle(path)?;
+    let executable = path
+        .strip_prefix(bundle)?
+        .strip_prefix("/Contents/MacOS/")?;
+    matches!(
+        executable,
+        "stable" | "beta" | "preview" | "nightly" | "canary" | "dev" | "release" | "insiders"
+    )
+    .then(|| group::bundle_name(bundle))
+}
+
+/// The name of a process of an app that another one of the same `executable`
+/// started, shown as `shown` otherwise. `None` when that already says what it
+/// is, or for a program that runs whatever it is given.
+pub fn helper_name(executable: &str, shown: &str) -> Option<String> {
+    if is_interpreter(executable) || is_shell(executable) {
+        return None;
+    }
+    let (name, inside) = in_parentheses(shown).unwrap_or((shown, ""));
+    let says = name.trim_end().to_lowercase().ends_with("helper")
+        || ["Helper", "Utility"]
+            .iter()
+            .chain(&CLEAR_ROLES)
+            .any(|role| has_words(inside, role));
+    if says {
+        return None;
+    }
+    with_roles(shown, &["Helper"])
+}
+
+/// Our words for the extension points a generic name says nothing about.
+const EXTENSION_KINDS: [(&str, &str); 8] = [
+    ("com.apple.usernotifications.service", "Notifications"),
+    (
+        "com.apple.usernotifications.content-extension",
+        "Notifications",
+    ),
+    ("com.apple.intents-service", "Siri"),
+    ("com.apple.intents-ui-service", "Siri"),
+    ("com.apple.appintents-extension", "Siri"),
+    ("com.apple.widgetkit-extension", "Widget"),
+    ("com.apple.widget-extension", "Widget"),
+    ("com.apple.share-services", "Share"),
+];
+
+/// Names app extensions with a generic name after the kind their bundle
+/// declares, reading each bundle once.
+#[derive(Default)]
+pub struct Extensions {
+    /// Our word by path, also when there is none to say. Few get here.
+    kinds: HashMap<String, Option<&'static str>>,
+}
+
+impl Extensions {
+    /// The name of the extension `executable` that runs the file at `path`,
+    /// if there is more to say.
+    pub fn name(&mut self, executable: &str, path: &str) -> Option<String> {
+        self.name_with(executable, path, |contents| {
+            // The file can be a link to a guarded folder, so its path alone is
+            // not enough. That is still checked first.
+            project::can_read(contents.join("Info.plist").to_str()?)
+                .then(|| known::declared_point(contents))
+                .flatten()
+        })
+    }
+
+    fn name_with(
+        &mut self,
+        executable: &str,
+        path: &str,
+        declared: impl FnOnce(&Path) -> Option<String>,
+    ) -> Option<String> {
+        if !matches!(
+            executable,
+            "ServiceExtension"
+                | "NotificationService"
+                | "Extension"
+                | "Intents"
+                | "Widget"
+                | "ShareExtension"
+        ) {
+            return None;
+        }
+        let contents = known::extension_contents(path)?;
+        let kind = match self.kinds.get(path) {
+            Some(&kind) => kind,
+            None => {
+                let point = declared(contents);
+                let kind = EXTENSION_KINDS
+                    .iter()
+                    .find(|(known, _)| Some(*known) == point.as_deref())
+                    .map(|&(_, kind)| kind);
+                self.kinds.insert(path.to_owned(), kind);
+                kind
+            }
+        }?;
+        // `NotificationService` says Notifications.
+        let says = executable.contains(kind.trim_end_matches('s'));
+        (!says).then(|| format!("{executable} ({kind})"))
+    }
 }
 
 /// The words of `text`, in lower case.
@@ -372,6 +509,189 @@ mod tests {
         // `argv[0]` names nothing else.
         assert_eq!(with_argv0("ssh", "hunter2", &[]), None);
         assert_eq!(with_argv0("python3.12", "hunter2", &[]), None);
+    }
+
+    #[test]
+    fn a_tool_started_by_a_browser_says_so_without_the_address() {
+        let address = "chrome-extension://hunter2/";
+        check("acme", &[address], "acme (Browser Extension)");
+        check(
+            "acme",
+            &["--chrome-native-host"],
+            "acme (Browser Extension)",
+        );
+        assert_eq!(
+            with_argv0("2.1.358", "claude", &["--chrome-native-host"]).as_deref(),
+            Some("claude (Browser Extension)")
+        );
+        // Only the first argument, whole or as an address.
+        for args in [
+            &["open", address][..],
+            &["--verbose", "--chrome-native-host"],
+            &["--chrome-native-host=hunter2"],
+            &["--chrome-native-hosts"],
+            &["chrome-extension:hunter2"],
+            &["https://hunter2/chrome-extension://"],
+            &[],
+        ] {
+            assert_eq!(name("acme", args), None, "{args:?}");
+        }
+        // Interpreters run a script, and never show an address.
+        for executable in ["node", "python3.12", "bash"] {
+            assert_eq!(name(executable, &[address]), None);
+            assert_eq!(name(executable, &["--chrome-native-host"]), None);
+        }
+        assert_eq!(name("acme-browser-extension", &[address]), None);
+    }
+
+    #[test]
+    fn a_release_channel_gives_way_to_its_app() {
+        for channel in [
+            "stable", "beta", "preview", "nightly", "canary", "dev", "release", "insiders",
+        ] {
+            let path = format!("/Applications/Acme.app/Contents/MacOS/{channel}");
+            assert_eq!(channel_app(&path), Some("Acme"), "{channel}");
+        }
+        for path in [
+            "/Applications/Acme.app/Contents/MacOS/Stable",
+            "/Applications/Acme.app/Contents/MacOS/stable2",
+            "/Applications/Acme.app/Contents/MacOS/bin/stable",
+            "/Applications/Acme.app/Contents/Resources/stable",
+            // A bundle inside the app has a name of its own.
+            "/Applications/Acme.app/Contents/Frameworks/Lamp.app/Contents/MacOS/stable",
+            "/opt/acme/Contents/MacOS/stable",
+            "/opt/bin/stable",
+            "stable",
+        ] {
+            assert_eq!(channel_app(path), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_helper_says_so_unless_its_name_already_tells() {
+        let named = |shown| helper_name("Acme", shown);
+        assert_eq!(named("Acme").as_deref(), Some("Acme (Helper)"));
+        assert_eq!(named("Acme (Beta)").as_deref(), Some("Acme (Beta, Helper)"));
+        // Named after its app, not after a role.
+        assert_eq!(named("Acme Audio").as_deref(), Some("Acme Audio (Helper)"));
+        for shown in [
+            "Acme Helper",
+            "AcmeHelper",
+            "Acme Helper (Beta)",
+            "Acme (Helper)",
+            "Acme (GPU)",
+            "Acme (Beta, Utility)",
+            "acme (Browser Extension)",
+        ] {
+            assert_eq!(named(shown), None, "{shown}");
+        }
+        for executable in ["python3.12", "Python", "zsh", "fish"] {
+            assert_eq!(helper_name(executable, executable), None, "{executable}");
+        }
+    }
+
+    fn extension(executable: &str, point: Option<&str>) -> Option<String> {
+        let path =
+            format!("/Applications/Acme.app/Contents/PlugIns/A.appex/Contents/MacOS/{executable}");
+        Extensions::default().name_with(executable, &path, |contents| {
+            assert!(contents.ends_with("A.appex/Contents"));
+            point.map(str::to_owned)
+        })
+    }
+
+    #[test]
+    fn a_generic_extension_says_its_kind() {
+        for (executable, point, wanted) in [
+            (
+                "ServiceExtension",
+                "com.apple.usernotifications.service",
+                "ServiceExtension (Notifications)",
+            ),
+            ("Intents", "com.apple.intents-service", "Intents (Siri)"),
+            (
+                "Extension",
+                "com.apple.widgetkit-extension",
+                "Extension (Widget)",
+            ),
+            ("Extension", "com.apple.share-services", "Extension (Share)"),
+            // The bundle decides, not the name.
+            (
+                "NotificationService",
+                "com.apple.intents-service",
+                "NotificationService (Siri)",
+            ),
+        ] {
+            assert_eq!(extension(executable, Some(point)).as_deref(), Some(wanted));
+        }
+        for (executable, point) in [
+            // It already says so.
+            ("NotificationService", "com.apple.usernotifications.service"),
+            ("Widget", "com.apple.widgetkit-extension"),
+            ("ShareExtension", "com.apple.share-services"),
+            // Not a point we know, whole.
+            ("Extension", "com.apple.share-services.hunter2"),
+            ("Extension", "hunter2"),
+        ] {
+            assert_eq!(extension(executable, Some(point)), None, "{executable}");
+        }
+        assert_eq!(extension("Extension", None), None);
+    }
+
+    #[test]
+    fn only_generic_extensions_are_read_and_only_once() {
+        for (executable, path) in [
+            ("Lamps", "/opt/A.appex/Contents/MacOS/Lamps"),
+            ("Extension2", "/opt/A.appex/Contents/MacOS/Extension2"),
+            ("Extension", "/opt/A.app/Contents/MacOS/Extension"),
+            ("Extension", "/opt/A.appex/Contents/Resources/Extension"),
+            ("Extension", "/opt/bin/Extension"),
+        ] {
+            let read = |_: &Path| panic!("{path} was read");
+            assert_eq!(
+                Extensions::default().name_with(executable, path, read),
+                None
+            );
+        }
+        for point in [Some("com.apple.share-services"), Some("hunter2"), None] {
+            let mut extensions = Extensions::default();
+            let mut reads = 0;
+            for _ in 0..3 {
+                extensions.name_with("Extension", "/opt/A.appex/Contents/MacOS/Extension", |_| {
+                    reads += 1;
+                    point.map(str::to_owned)
+                });
+            }
+            assert_eq!(reads, 1, "{point:?}");
+        }
+    }
+
+    /// What the bundle declares is a link out of the startup disk, to a file
+    /// that can be read there without asking anyone: this program's own.
+    #[test]
+    fn an_extension_that_leads_out_of_the_startup_disk_is_not_read() {
+        use std::os::fd::AsRawFd;
+        let folder = std::env::temp_dir().join(format!("monirust-kind-{}", std::process::id()));
+        let contents = folder.join("A.appex/Contents");
+        std::fs::create_dir_all(&contents).unwrap();
+        let declaration = contents.join("Info.plist");
+        std::fs::write(
+            &declaration,
+            r#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+            <key>NSExtension</key><dict><key>NSExtensionPointIdentifier</key>
+            <string>com.apple.share-services</string></dict></dict></plist>"#,
+        )
+        .unwrap();
+        let path = contents.join("MacOS/Extension");
+        let named = || Extensions::default().name("Extension", path.to_str().unwrap());
+        let here = named();
+        let open = std::fs::File::open(&declaration).unwrap();
+        std::fs::remove_file(&declaration).unwrap();
+        let elsewhere = format!("/dev/fd/{}", open.as_raw_fd());
+        std::os::unix::fs::symlink(elsewhere, &declaration).unwrap();
+        let away = named();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(here.as_deref(), Some("Extension (Share)"));
+        assert_eq!(away, None);
     }
 
     #[test]
