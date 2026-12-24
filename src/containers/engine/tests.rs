@@ -27,6 +27,13 @@ impl Fake {
         let home = TestFolder::new();
         let path = home.join(SOCKET.join("/"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let length = path.as_os_str().len();
+        // The usual temporary directory of a user leaves about 6 to spare.
+        assert!(
+            length <= 103,
+            "TMPDIR is too long: {} has {length} bytes and a socket takes 103",
+            path.display()
+        );
         let listener = UnixListener::bind(&path).unwrap();
         let asked = Arc::new(Mutex::new(Vec::new()));
         let connections = Arc::new(AtomicUsize::new(0));
