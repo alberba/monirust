@@ -1287,7 +1287,9 @@ impl Monitor {
         let newest = last.as_ref().map(|(_, last)| last.newest());
         let elapsed = last.as_ref().map(|&(at, _)| now.saturating_sub(at));
         for process in self.processes.values_mut() {
-            let spent = process.gpu_ledger.update(&clients, process.pid, newest);
+            let spent = process
+                .gpu_ledger
+                .update(&clients, process.pid, newest, now);
             let measured =
                 elapsed.and_then(|elapsed| gpu::percent(spent.since_last?, elapsed, clients.gpus));
             process.gpu = if keep_rates {

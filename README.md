@@ -170,8 +170,9 @@ Mac shows no battery lines.
 0 means that it does not use it; other users' processes and those of macOS have
 figures too. Both come from the I/O Registry, where the graphics driver lists
 the clients of the GPU and the time of each; an app's are the sums of its
-processes. When a client closes, its time stays in the process's total if
-monirust had seen it, and is not known otherwise. So GPU Time starts from what
+processes. When a client closes, or releases one of its command queues, that
+time stays in the process's total if monirust had seen it, and is not known
+otherwise. So GPU Time starts from what
 the clients open at the time have used, not always from the start of the process. The first
 reading after launch, after the window was hidden or after another view gives
 GPU Time and "—" for % GPU.
@@ -834,8 +835,18 @@ could be private; the menu says which name it will search for.
   which could not be tried either, adds up the time of all of them, and 100 % is
   all of them together: with two, one that is fully busy reads 50 %.
 - **Short GPU work can be missed.** What a client does between the last reading
-  and closing is not counted. A single piece of work counts when it ends: one that takes
+  and closing is not counted, nor is what a command queue does between the last
+  reading and its release. One made and released between two readings is never
+  seen: an app that makes a new queue for each piece of work can read close to 0.
+  And when a new queue takes the place of another and has already worked for
+  longer than it, both look like the same one, so the older one's time is missing.
+  A single piece of work counts when it ends: one that takes
   longer than two seconds shows nothing until then, and at most 100 % after.
+- **Long GPU work reads too low while something else uses the GPU**, drawing the
+  screen included. On the M1 Pro, one long piece of work that took 16–19 % by
+  Metal's own time read 10–13 % beside only the desktop and 1.4–2.0 % beside
+  another load, while the same work in 16 short pieces read almost right. The
+  driver gives the missing time to no process, so GPU Use is low too.
 - **Preventing Sleep names the process that holds the assertion**, as `pmset`
   does. Some system services hold one on behalf of an app: while an app plays
   audio, `coreaudiod` in the **macOS** group is the one that says Yes.
