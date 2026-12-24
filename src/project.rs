@@ -613,20 +613,22 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
+    use crate::test_folder::TestFolder;
+
     fn alice() -> Vec<String> {
         vec!["/Users/alice".to_owned()]
     }
 
-    /// A folder under the temporary directory, removed at the end.
-    struct Folder(PathBuf);
+    /// A folder of the test's own, by its real path.
+    struct Folder(
+        PathBuf,
+        #[expect(dead_code, reason = "removed with it")] TestFolder,
+    );
 
     impl Folder {
-        fn new(name: &str) -> Self {
-            let folder =
-                std::env::temp_dir().join(format!("monirust-{name}-{}", std::process::id()));
-            let _ = fs::remove_dir_all(&folder);
-            fs::create_dir_all(&folder).unwrap();
-            Folder(folder.canonicalize().unwrap())
+        fn new() -> Self {
+            let folder = TestFolder::new();
+            Folder(folder.canonicalize().unwrap(), folder)
         }
 
         fn path(&self, inside: &str) -> String {
@@ -646,12 +648,6 @@ mod tests {
 
         fn repository(&self, inside: &str) {
             self.file(&format!("{inside}/.git/HEAD"), "ref: refs/heads/main\n");
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
         }
     }
 
@@ -687,7 +683,7 @@ mod tests {
 
     #[test]
     fn a_folder_belongs_to_the_nearest_repository_above() {
-        let root = Folder::new("nearest");
+        let root = Folder::new();
         root.repository("shop");
         root.repository("shop/vendor/lib");
         let shop = repository(&root.folder("shop/src/deep"));
@@ -700,7 +696,7 @@ mod tests {
 
     #[test]
     fn a_linked_worktree_is_its_main_repository() {
-        let root = Folder::new("worktree");
+        let root = Folder::new();
         root.repository("shop");
         let main = repository(&root.path("shop"));
         root.file(
@@ -714,7 +710,7 @@ mod tests {
 
     #[test]
     fn a_written_folder_is_followed_only_where_we_may_look() {
-        let root = Folder::new("written");
+        let root = Folder::new();
         root.repository("shop");
         root.repository("home/Documents/secret");
         root.folder("shop/deploy");
@@ -741,7 +737,7 @@ mod tests {
 
     #[test]
     fn a_worktree_without_a_branch_goes_by_its_folder() {
-        let root = Folder::new("detached");
+        let root = Folder::new();
         root.repository("shop");
         root.file("old/.git/HEAD", &format!("{}\n", "a".repeat(40)));
         root.file("odd/.git/HEAD", "what\n");
@@ -758,7 +754,7 @@ mod tests {
 
     #[test]
     fn a_worktree_of_a_guarded_repository_is_settled_by_its_path() {
-        let root = Folder::new("guarded");
+        let root = Folder::new();
         root.file(
             "fix/.git",
             "gitdir: /Users/alice/Documents/shop/.git/worktrees/fix\n",
@@ -780,7 +776,7 @@ mod tests {
             assert_eq!((&*found.folder, &*found.name), (folder, name));
         }
         // A bare repository for dotfiles is not the home folder.
-        let root = Folder::new("dotfiles");
+        let root = Folder::new();
         root.file(
             "tree/.git",
             "gitdir: /Users/alice/.dotfiles/worktrees/tree\n",
@@ -792,7 +788,7 @@ mod tests {
 
     #[test]
     fn a_submodule_is_a_repository_of_its_own() {
-        let root = Folder::new("submodule");
+        let root = Folder::new();
         root.repository("shop");
         root.file("shop/libs/ui/.git", "gitdir: ../../.git/modules/libs/ui\n");
         let ui = repository(&root.path("shop/libs/ui"));
@@ -815,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_missing_or_broken_git_entry_is_no_repository() {
-        let root = Folder::new("broken");
+        let root = Folder::new();
         root.repository("shop");
         root.folder("shop/empty/.git");
         root.file("shop/text/.git", "not a repository\n");
@@ -829,7 +825,7 @@ mod tests {
     #[test]
     fn an_unreadable_git_file_still_marks_its_folder() {
         use std::os::unix::fs::PermissionsExt;
-        let root = Folder::new("unreadable");
+        let root = Folder::new();
         root.file("shop/.git", "gitdir: /work/other/.git/worktrees/a\n");
         let git = Path::new(&root.path("shop/.git")).to_owned();
         fs::set_permissions(&git, fs::Permissions::from_mode(0o000)).unwrap();
@@ -838,7 +834,7 @@ mod tests {
 
     #[test]
     fn a_git_link_is_not_followed() {
-        let root = Folder::new("link");
+        let root = Folder::new();
         root.repository("real");
         root.folder("shop");
         std::os::unix::fs::symlink(root.path("real/.git"), root.path("shop/.git")).unwrap();
@@ -847,7 +843,7 @@ mod tests {
 
     #[test]
     fn a_repository_at_home_does_not_take_everything() {
-        let root = Folder::new("home");
+        let root = Folder::new();
         root.repository(".");
         root.repository("code/shop");
         let home = root.0.to_str().unwrap();
@@ -869,7 +865,7 @@ mod tests {
 
     #[test]
     fn a_deleted_folder_is_gone() {
-        let root = Folder::new("deleted");
+        let root = Folder::new();
         root.repository("shop");
         assert_eq!(look(&root.path("shop/removed")), Found::Gone);
     }
@@ -928,7 +924,7 @@ mod tests {
     #[test]
     fn a_guarded_folder_is_not_looked_into() {
         // The repositories are real, so touching the disk would find them.
-        let root = Folder::new("untouched");
+        let root = Folder::new();
         root.repository("Documents/shop");
         root.repository("mnt/shop");
         let home = root.0.to_str().unwrap().to_owned();
@@ -952,7 +948,7 @@ mod tests {
     #[test]
     fn a_home_behind_a_link_is_still_home() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("linked-home");
+        let root = Folder::new();
         for repository in [".", "Documents/shop", "code/shop"] {
             root.repository(&format!("disk/eve/{repository}"));
         }
@@ -977,7 +973,7 @@ mod tests {
 
     #[test]
     fn a_home_in_another_unicode_form_is_still_home() {
-        let root = Folder::new("unicode-home");
+        let root = Folder::new();
         root.repository("jose\u{301}");
         root.repository("jose\u{301}/Documents/shop");
         let homes = homes(&root.path("jos\u{e9}"), &[]);
@@ -990,7 +986,7 @@ mod tests {
     #[test]
     fn links_are_not_read_on_other_volumes_or_in_private_folders() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("links");
+        let root = Folder::new();
         root.folder("nas");
         root.folder("real");
         // Following this one would show that the volume was read.
@@ -1088,7 +1084,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         // The home and the volume are invented; what is guarded there is real,
         // and leads back out, so following any of it would clear the path.
-        let root = Folder::new("through");
+        let root = Folder::new();
         root.repository("home/x");
         root.folder("home/code/deep");
         root.folder("nas/in");
@@ -1156,7 +1152,7 @@ mod tests {
     #[test]
     fn what_follows_a_link_starts_where_it_leads() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("after-link");
+        let root = Folder::new();
         for inside in ["home/code", "home/x", "home/Music", "far/x", "far/deep"] {
             root.folder(inside);
         }
@@ -1180,7 +1176,7 @@ mod tests {
     #[test]
     fn a_link_does_not_go_up_in_the_data_volume() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("data-volume");
+        let root = Folder::new();
         root.folder("shop/src");
         symlink("shop/src", root.path("down")).unwrap();
         symlink("../shop/src", root.path("shop/up")).unwrap();
@@ -1198,7 +1194,7 @@ mod tests {
     #[test]
     fn a_link_that_cannot_be_read_is_not_taken_for_a_folder() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("unread-link");
+        let root = Folder::new();
         root.repository("home/Documents/in");
         root.repository("home/code/in");
         let homes = [root.path("home")];
@@ -1245,7 +1241,7 @@ mod tests {
     #[test]
     fn the_links_of_package_managers_are_cleared() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("packages");
+        let root = Folder::new();
         root.file("brew/Cellar/tool/1.0/bin/tool", "");
         root.file("home/.store/pkg@2.0/node_modules/pkg/bin/cli.js", "");
         for folder in ["brew/bin", "brew/opt", "home/.local/bin", "home/Library"] {
@@ -1275,7 +1271,7 @@ mod tests {
     #[test]
     fn more_links_than_the_kernel_follows_clear_nothing() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("many-links");
+        let root = Folder::new();
         root.repository("shop");
         symlink("shop", root.path("link1")).unwrap();
         for n in 2..=33 {
@@ -1293,7 +1289,7 @@ mod tests {
 
     #[test]
     fn answers_are_reused_for_a_while() {
-        let root = Folder::new("cache");
+        let root = Folder::new();
         let folder = root.folder("shop");
         let mut finder = Finder::new(None);
         assert_eq!(finder.find(&folder, 1), Found::Nothing);
@@ -1340,7 +1336,7 @@ mod tests {
 
     #[test]
     fn each_worktree_has_its_branch() {
-        let root = Folder::new("branches");
+        let root = Folder::new();
         root.repository("shop");
         root.file(
             "fix/.git",
@@ -1365,7 +1361,7 @@ mod tests {
     fn head_is_not_read_in_a_guarded_folder() {
         use std::os::unix::fs::symlink;
         // The files are real, so touching the disk would give a branch.
-        let root = Folder::new("guarded-head");
+        let root = Folder::new();
         for inside in ["Documents/shop", "mnt/shop", "code/shop"] {
             root.file(
                 &format!("{inside}/.git/worktrees/fix/HEAD"),
@@ -1389,7 +1385,7 @@ mod tests {
     #[test]
     fn head_is_only_read_from_a_file() {
         use std::os::unix::fs::symlink;
-        let root = Folder::new("odd-head");
+        let root = Folder::new();
         root.file("real", "ref: refs/heads/main\n");
         root.folder("link");
         symlink(root.path("real"), root.path("link/HEAD")).unwrap();
@@ -1442,7 +1438,7 @@ mod tests {
 
     #[test]
     fn a_new_branch_shows_within_a_few_samples() {
-        let root = Folder::new("switch");
+        let root = Folder::new();
         root.repository("shop");
         let shop = worktree(&root.path("shop"));
         let mut finder = Finder::new(None);

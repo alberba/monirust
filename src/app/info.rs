@@ -671,7 +671,8 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let process = state.monitor.process(pid)?;
             let identity = process.identity;
             let group = state.monitor.group(process.group);
-            let app_name = group.map_or_else(|| MISSING.to_owned(), |group| group.name.to_string());
+            let app_name =
+                group.map_or_else(|| MISSING.to_owned(), |group| group.shown_name.to_string());
             let path = process.path.clone();
             let bundle = path.as_deref().and_then(enclosing_bundle);
             let (bundle_id, version) = bundle.map_or((None, None), bundle_info);
@@ -798,7 +799,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
         }
         Row::Project(id) => {
             let project = state.monitor.project(id)?;
-            let app = state.monitor.group(project.group)?.name.clone();
+            let app = state.monitor.group(project.group)?.shown_name.clone();
             let folder = project
                 .repository()
                 .map(|repository| repository.folder.clone());
@@ -926,7 +927,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 SectionData {
                     title: texts::IDENTITY,
                     fields: vec![
-                        field(texts::NAME, group.name.to_string()),
+                        field(texts::NAME, group.shown_name.to_string()),
                         field(
                             texts::BUNDLE_PATH,
                             bundle.unwrap_or_else(|| MISSING.to_owned()),
@@ -954,7 +955,7 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                 _ => texts::PROCESSES_EXITED,
             };
             Some(Content {
-                title: group.name.to_string(),
+                title: group.shown_name.to_string(),
                 subtitle: subtitle.to_string(),
                 sections,
                 target,
@@ -1810,7 +1811,8 @@ mod tests {
 
     #[test]
     fn reads_bundle_identifier_and_version() {
-        let root = std::env::temp_dir().join(format!("monirust-info-{}.app", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
+        let root = folder.join("Test.app");
         let contents = root.join("Contents");
         let macos = contents.join("MacOS");
         std::fs::create_dir_all(&macos).expect("create bundle dirs");
@@ -1828,7 +1830,6 @@ mod tests {
         .expect("write Info.plist");
         let path = root.to_str().expect("utf-8 path");
         let (id, version) = bundle_info(path);
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(id.as_deref(), Some("com.example.test"));
         assert_eq!(version.as_deref(), Some("1.2.3"));
     }

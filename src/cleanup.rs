@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use libc::pid_t;
 
 use crate::abandoned::{self, Ignored, Recheck};
+use crate::app_names;
 use crate::candidates::{self, Reason, Thresholds};
 use crate::group::Kind;
 use crate::lang::Text;
@@ -135,7 +136,7 @@ fn process_item(
     let name = process.display_name().to_owned();
     Item {
         owner: group
-            .map(|group| group.name.to_string())
+            .map(|group| group.shown_name.to_string())
             .filter(|group| *group != name),
         memory: process.memory,
         why,
@@ -170,12 +171,12 @@ pub fn abandoned<'a>(
             let reason = process.abandoned_reason(now)?;
             let why = process.starter_app.as_deref().map_or_else(
                 || texts::LEFT_RUNNING.to_string(),
-                |app| texts::left_by(crate::group::bundle_name(app)),
+                |app| texts::left_by(app_names::shown(app)),
             );
             let mut item = process_item(monitor, process, true, why, reason, &safety);
             // The app that started it, which the reason names too.
             if let Some(app) = &process.starter_app {
-                item.owner = Some(crate::group::bundle_name(app).to_owned());
+                item.owner = Some(app_names::shown(app).into_owned());
             }
             // Views without a Memory column do not read it; the sheet does.
             item.memory = item
@@ -775,6 +776,27 @@ mod tests {
             let items = candidate_items(&monitor, &found);
             assert!(items[0].reasons.starts_with("La app o el terminal"));
         });
+    }
+
+    #[test]
+    fn a_leftover_names_its_app_as_the_table_does() {
+        let orphan = test_support::spawn_orphan(Some("com.apple.Chess"), Stdio::ClosedPipes);
+        app_names::with(
+            |_| "Ajedrez".to_owned(),
+            || {
+                let mut monitor = Monitor::new();
+                candidates::sample(&mut monitor);
+                let process = monitor.process(orphan.pid).expect("orphan tracked");
+                let items = abandoned(&monitor, std::iter::once(process));
+                assert_eq!(items[0].owner.as_deref(), Some("Ajedrez"));
+                assert_eq!(items[0].why, texts::left_by("Ajedrez"));
+                assert!(items[0].reasons.contains("Ajedrez"));
+                let safety = Safety::current();
+                let (why, reasons) = (String::new(), String::new());
+                let item = process_item(&monitor, process, false, why, reasons, &safety);
+                assert_eq!(item.owner.as_deref(), Some("Ajedrez"));
+            },
+        );
     }
 
     #[test]

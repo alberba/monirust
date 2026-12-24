@@ -454,9 +454,10 @@ The window speaks English and Spanish. It follows the preferred languages of
 your Mac, with English for any other language. Choose one in monirust ›
 Language, or for monirust in System Settings › General › Language & Region ›
 Applications: both change the same setting. A change applies the next time
-monirust opens, and the menu offers to reopen it at once. Decimal separators
-follow your region, not the language. Release notes and `monirust-cli`, with
-its JSON, are always in English.
+monirust opens, and the menu offers to reopen it at once. The names of the apps
+that come with macOS follow the language too; decimal separators follow your
+region instead. Release notes and `monirust-cli`, with its JSON, are always in
+English.
 
 ### Processes left behind by closed apps
 
@@ -787,6 +788,17 @@ Closed, nothing is asked.
 <sub>Release build, on a Mac in use with 577 processes and its display asleep, so what
 drawing the rows takes is not included. The figures of OrbStack vary by several points
 from one spell to the next, also when nothing is asked.</sub>
+
+## How apps are named
+
+An app goes by the name of its file, without `.app`. In the window, the apps that
+come with macOS, in `/System/Applications`, have the name Finder gives them
+instead, in the language of the window: `FindMy` is Find My, or Buscar in Spanish.
+Search finds them by either name. Apps of other developers always keep the name of
+their file, as any app could declare the name of another one.
+
+`monirust-cli`, its JSON and `--group` use the name of the file in every case, so
+scripts do not depend on the language. So does **Search the Web**.
 
 ## How processes are named
 
