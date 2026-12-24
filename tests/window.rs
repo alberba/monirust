@@ -439,13 +439,15 @@ fn the_menu_shares_the_sample_of_the_window() {
 }
 
 /// The view selector leaves room for the other items of the toolbar at the
-/// default width of the window, in every language. At the minimum width macOS
+/// default width of the window, in every language, also while the button of the
+/// abandoned processes is there. At the minimum width macOS
 /// moves it to the overflow menu, as it did before.
 fn the_selector_fits(mtm: MainThreadMarker) {
-    const WINDOW: f64 = 900.0;
     // The title, the quit button, the filter, the search field, and what the
     // toolbar adds around each item, measured on macOS 27.
-    const OTHERS: f64 = 566.0;
+    const OTHERS: f64 = 555.0;
+    // The button of the abandoned processes with a count of two digits.
+    const ABANDONED: f64 = 72.0;
     for language in Lang::ALL {
         let width = with(language, || {
             let titles: Vec<_> = VIEWS
@@ -466,7 +468,10 @@ fn the_selector_fits(mtm: MainThreadMarker) {
             window::fit_segments(&control);
             control.frame().size.width
         });
-        assert!(width + OTHERS <= WINDOW, "{language:?}: {width}");
+        assert!(
+            width + OTHERS + ABANDONED <= window::DEFAULT_WIDTH,
+            "{language:?}: {width}"
+        );
         println!("the selector takes {width} points in {language:?}");
     }
 }

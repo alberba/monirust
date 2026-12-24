@@ -28,6 +28,9 @@ use super::graph::GraphView;
 use super::lang::ns;
 use super::prefs;
 
+/// Width of the content the first time the window opens. The toolbar shows the
+/// view selector in it, also with the button of the abandoned processes.
+pub const DEFAULT_WIDTH: f64 = 960.0;
 /// Narrowest content of the window.
 const MIN_WIDTH: f64 = 480.0;
 /// Height of the summary bar below the table.
@@ -172,7 +175,7 @@ pub fn build(
     remember_frame: bool,
     mtm: MainThreadMarker,
 ) -> Ui {
-    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(900.0, 560.0));
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(DEFAULT_WIDTH, 560.0));
     // SAFETY: released-when-closed is turned off right below.
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(

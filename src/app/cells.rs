@@ -336,6 +336,7 @@ impl Col {
 #[cfg(test)]
 mod tests {
     use super::super::lang::text_width;
+    use super::super::window::DEFAULT_WIDTH;
     use super::*;
 
     const COLUMNS: [Col; 20] = [
@@ -376,15 +377,13 @@ mod tests {
 
     #[test]
     fn spanish_tables_fit_where_the_english_ones_do() {
-        // The default window.
-        const WINDOW: f64 = 900.0;
         const SPACING: f64 = 17.0;
         for view in monirust::views::VIEWS {
             let total = |lang| -> f64 {
                 let cols = view.columns.iter().map(|&column| Col::for_column(column));
                 cols.map(|col| col.width_in(lang) + SPACING).sum()
             };
-            let limit = total(Lang::En).max(WINDOW);
+            let limit = total(Lang::En).max(DEFAULT_WIDTH);
             assert!(total(Lang::Es) <= limit, "{}", view.key);
         }
     }
