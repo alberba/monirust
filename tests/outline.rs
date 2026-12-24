@@ -809,6 +809,70 @@ fn a_match_stays_in_sight(mtm: MainThreadMarker) {
     assert_eq!(rows_of(source.outline()), [all, app, process]);
 }
 
+/// The search opened an app for one of its processes, and the app closed
+/// meanwhile: neither its row nor the one it moved into stays open afterwards.
+fn a_search_closes_what_it_opened(mtm: MainThreadMarker) {
+    let (source, _scroll, _window) = new_table(mtm);
+    let of = |pid, group| Process {
+        pid,
+        group,
+        project: None,
+        holder: None,
+    };
+    let change = |change: &dyn Fn(&mut Model)| {
+        change(&mut source.ivars().model.borrow_mut());
+        outline::sync(&*source);
+        rows_of(source.outline())
+    };
+    let (all, app, process) = (Row::Extensions, Row::Group(1), Row::Process(10));
+    change(&|model| {
+        model.processes = vec![of(10, 1), of(11, 1)];
+        model.found = Some(10);
+    });
+    outline::expand_matches(&*source);
+    let closes = change(&|model| model.extensions = vec![1]);
+    assert_eq!(closes, [all, app, process]);
+    change(&|model| model.found = None);
+    outline::expand_matches(&*source);
+    assert_eq!(rows_of(source.outline()), [all]);
+    set_open(&source, all, true);
+    assert_eq!(rows_of(source.outline()), [all, app], "the app stays open");
+}
+
+/// A row that the user closes and opens again during a search shows the
+/// matches of the apps that come later.
+fn a_row_opened_again_shows_new_matches(mtm: MainThreadMarker) {
+    let (source, _scroll, _window) = new_table(mtm);
+    let only = |pid, group| {
+        {
+            let mut model = source.ivars().model.borrow_mut();
+            model.processes = vec![Process {
+                pid,
+                group,
+                project: None,
+                holder: None,
+            }];
+            model.found = Some(pid);
+        }
+        outline::sync(&*source);
+        rows_of(source.outline())
+    };
+    let extensions = |groups: &[u64]| {
+        source.ivars().model.borrow_mut().extensions = groups.to_vec();
+        outline::sync(&*source);
+    };
+    let all = Row::Extensions;
+    extensions(&[1, 2]);
+    only(10, 1);
+    outline::expand_matches(&*source);
+    set_open(&source, all, false);
+    set_open(&source, all, true);
+    // The app opens, so the row goes, and then another has only a widget.
+    extensions(&[2]);
+    assert!(!rows_of(source.outline()).contains(&all));
+    assert_eq!(only(20, 2), [all, Row::Group(2), Row::Process(20)]);
+}
+
 /// An open and selected holder goes back and forth between two projects, the
 /// other open or closed.
 fn moves_between_projects(mtm: MainThreadMarker, other_open: bool) {
@@ -898,6 +962,8 @@ fn main() {
         moves_into_closed_rows(mtm);
         apps_move_with_their_extensions(mtm);
         a_match_stays_in_sight(mtm);
+        a_search_closes_what_it_opened(mtm);
+        a_row_opened_again_shows_new_matches(mtm);
         moves_between_projects(mtm, true);
         moves_between_projects(mtm, false);
         a_search_drops_the_selection(mtm);

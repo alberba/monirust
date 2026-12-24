@@ -23,8 +23,7 @@ pub struct Tree {
     /// the table, which the test checks.
     pub children: HashMap<Row, Vec<Row>>,
     items: HashMap<Row, Retained<NSNumber>>,
-    /// Rows the search opened, to close again when it changes; each comes
-    /// before those inside it.
+    /// Rows the search opened, to close again when it changes.
     auto_expanded: Vec<Row>,
     /// Rows the user has closed since the search last changed.
     closed: HashSet<Row>,
@@ -338,7 +337,9 @@ pub fn did_collapse(host: &impl Host, row: Row) {
 /// leaves the selected row inside a closed one, this is selected in its place.
 pub fn expand_matches(host: &impl Host) {
     let selected = selected_row(host.outline()).map(|row| (row, ancestors(host, row)));
-    let previous = std::mem::take(&mut host.tree().borrow_mut().auto_expanded);
+    let mut previous = std::mem::take(&mut host.tree().borrow_mut().auto_expanded);
+    // An app opened by the search may have moved into a row opened later.
+    previous.sort_by_key(|row| row.level());
     for row in previous.into_iter().rev() {
         let shown = {
             let mut tree = host.tree().borrow_mut();
