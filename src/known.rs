@@ -155,7 +155,7 @@ fn extension_contents(path: &str) -> Option<&Path> {
 }
 
 /// The extension point that the bundle with these `contents` says it extends.
-fn declared_point(contents: &Path) -> Option<String> {
+pub(crate) fn declared_point(contents: &Path) -> Option<String> {
     let info = plist::parse(&std::fs::read(contents.join("Info.plist")).ok()?)?;
     [
         ("NSExtension", "NSExtensionPointIdentifier"),

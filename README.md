@@ -698,7 +698,8 @@ add up to the group.
 
 - **One sentence each.** The tooltip of a known process and its Get Info say what
   it does, in the language of the window. The sentences come with monirust;
-  nothing is looked up online.
+  nothing is looked up online. A service of macOS that an app uses, such as the
+  one that decodes video, has its sentence inside the app too.
 - **Never a guess.** Each one was written from a page somebody published: the
   system manual, Apple's site or another public source, noted beside it in
   `src/known/entries.rs`. A process without such a page goes to
@@ -708,7 +709,8 @@ add up to the group.
   without a sentence of its own gets that of its kind, such as “Adds a panel to
   System Settings”, and no more. The kinds and their sources are in
   `src/known/extensions.rs`.
-- **The rest, from the manual.** For a process monirust does not explain, Get
+- **The rest, from the manual.** For a process of the **macOS** group that
+  monirust does not explain, Get
   Info looks for its page in the manual that comes with macOS and quotes it, in
   English. If there is none, or it says nothing useful, it says the process is
   not known.
