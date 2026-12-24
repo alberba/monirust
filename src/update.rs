@@ -11,6 +11,7 @@ use std::fmt::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+use crate::disk;
 use crate::texts;
 
 /// Command shown in the sheet when the app cannot replace itself.
@@ -186,8 +187,15 @@ pub fn can_replace_bundle(bundle: &Path) -> bool {
 
 /// The writable `.app` bundle around `executable`, if there is one.
 pub fn replaceable_bundle(executable: &Path) -> Option<PathBuf> {
+    replaceable_where(executable, disk::may_read)
+}
+
+/// Replacing a bundle reads and writes the folder it is in, so `may_read` is
+/// asked first.
+fn replaceable_where(executable: &Path, may_read: impl Fn(&str) -> bool) -> Option<PathBuf> {
     let bundle = enclosing_app(executable)?;
-    can_replace_bundle(&bundle).then_some(bundle)
+    let may_read = bundle.to_str().is_some_and(may_read);
+    (may_read && can_replace_bundle(&bundle)).then_some(bundle)
 }
 
 /// The writable `.app` bundle containing the running executable. `None` when
@@ -378,6 +386,11 @@ mod tests {
         assert_eq!(
             replaceable_bundle(&bundle.join("Contents/MacOS/monirust")),
             Some(bundle.clone())
+        );
+        assert_eq!(
+            replaceable_where(&bundle.join("Contents/MacOS/monirust"), |_| false),
+            None,
+            "where macOS could ask for access"
         );
         assert_eq!(
             replaceable_bundle(&dir.join("monirust")),

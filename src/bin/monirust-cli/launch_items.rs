@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 
 use libc::pid_t;
+use monirust::disk;
 use monirust::format::MISSING;
 use monirust::launch_control::{self, Action, HomeError, current_home, launchctl_output};
 use monirust::launch_items::{self as rules, Scope};
@@ -202,7 +203,7 @@ fn list(json: bool, all: bool) -> i32 {
     } else {
         &[Scope::UserAgent, Scope::LocalAgent, Scope::LocalDaemon]
     };
-    let listed = launch_control::list(&home, uid, scopes, |_| true);
+    let listed = launch_control::list(&home, uid, scopes, disk::may_read);
     if json {
         let items = listed
             .iter()

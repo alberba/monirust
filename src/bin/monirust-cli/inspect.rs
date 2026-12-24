@@ -162,7 +162,7 @@ pub fn run(args: &[String]) -> i32 {
         .and_then(|project| project.area())
         .map(|area| area.name().to_string());
     let explanation = explanation(tracked, group.kind());
-    let signature: Option<Signature> = path.as_deref().map(|path| {
+    let signature: Option<Signature> = path.as_deref().and_then(|path| {
         let code = group::bundle_path(path).unwrap_or(path);
         signature::classify(code)
     });

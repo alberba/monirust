@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 
-use crate::texts;
+use crate::{disk, texts};
 
 /// Who signed the code at a path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,17 +65,18 @@ impl Signature {
 /// Answers [`classify`] once per path.
 #[derive(Default)]
 pub struct SignatureCache {
-    entries: HashMap<String, Signature>,
+    entries: HashMap<String, Option<Signature>>,
 }
 
 impl SignatureCache {
-    /// The signature of `path`, reading it only the first time.
-    pub fn get(&mut self, path: &str) -> &Signature {
+    /// The signature of `path`, reading it only the first time. `None` when
+    /// the disk may not be read there.
+    pub fn get(&mut self, path: &str) -> Option<&Signature> {
         if !self.entries.contains_key(path) {
             let signature = classify(path);
             self.entries.insert(path.to_owned(), signature);
         }
-        self.entries.get(path).expect("inserted above")
+        self.entries.get(path)?.as_ref()
     }
 
     /// Forgets the answers for paths `keep` rejects.
@@ -90,12 +91,19 @@ impl SignatureCache {
 
     #[cfg(test)]
     pub(crate) fn insert(&mut self, path: &str, signature: Signature) {
-        self.entries.insert(path.to_owned(), signature);
+        self.entries.insert(path.to_owned(), Some(signature));
     }
 }
 
-/// Reads the code signature of `path`, an app bundle or an executable.
-pub fn classify(path: &str) -> Signature {
+/// Reads the code signature of `path`, an app bundle or an executable. `None`
+/// when macOS could ask the user for access to it, or it is on another volume:
+/// nothing is known of it then, not even that it is unsigned.
+pub fn classify(path: &str) -> Option<Signature> {
+    // An empty path is no place to guard.
+    (path.is_empty() || disk::may_read(path)).then(|| read(path))
+}
+
+fn read(path: &str) -> Signature {
     if path.is_empty() || path.as_bytes().contains(&0) {
         return Signature::Unsigned;
     }
@@ -430,17 +438,20 @@ mod tests {
 
     #[test]
     fn apple_binaries_are_apple() {
-        assert_eq!(classify("/bin/ls"), Signature::Apple);
+        assert_eq!(classify("/bin/ls"), Some(Signature::Apple));
     }
 
     #[test]
     fn missing_and_plain_files_are_unsigned() {
-        assert_eq!(classify("/nonexistent/monirust-test"), Signature::Unsigned);
-        assert_eq!(classify(""), Signature::Unsigned);
+        assert_eq!(
+            classify("/nonexistent/monirust-test"),
+            Some(Signature::Unsigned)
+        );
+        assert_eq!(classify(""), Some(Signature::Unsigned));
         let path =
             std::env::temp_dir().join(format!("monirust-unsigned-{}.txt", std::process::id()));
         std::fs::write(&path, b"not code").expect("write temp file");
-        let signature = classify(path.to_str().expect("utf-8 path"));
+        let signature = classify(path.to_str().expect("utf-8 path")).expect("may be read");
         let _ = std::fs::remove_file(&path);
         assert_eq!(signature, Signature::Unsigned);
     }
@@ -448,7 +459,7 @@ mod tests {
     #[test]
     fn local_test_binary_is_not_signed_by_apple() {
         let path = std::env::current_exe().expect("test executable");
-        let signature = classify(path.to_str().expect("utf-8 path"));
+        let signature = classify(path.to_str().expect("utf-8 path")).expect("may be read");
         assert!(!signature.is_apple());
         assert!(!matches!(
             signature,
@@ -461,15 +472,32 @@ mod tests {
     }
 
     #[test]
+    fn says_nothing_of_what_may_not_be_read() {
+        use crate::test_support::{REFUSED_APP, Scratch};
+        assert_eq!(read(REFUSED_APP), Signature::Apple, "it is there");
+        let root = Scratch::new("signature");
+        std::os::unix::fs::symlink(REFUSED_APP, root.path("Link.app")).unwrap();
+        let mut cache = SignatureCache::default();
+        for path in [REFUSED_APP, &root.path("Link.app")] {
+            assert_eq!(classify(path), None);
+            assert_eq!(cache.get(path), None);
+            assert_eq!(cache.get(path), None);
+        }
+        assert_eq!(cache.len(), 2, "looked into only once");
+        let app = "/System/Cryptexes/App/System/Applications/Safari.app";
+        assert_eq!(classify(app), Some(Signature::Apple));
+    }
+
+    #[test]
     fn cache_reads_each_path_once() {
         let mut cache = SignatureCache::default();
-        assert!(cache.get("/bin/ls").is_apple());
+        assert!(cache.get("/bin/ls").unwrap().is_apple());
         assert_eq!(cache.len(), 1);
-        assert!(cache.get("/bin/ls").is_apple());
+        assert!(cache.get("/bin/ls").unwrap().is_apple());
         assert_eq!(cache.len(), 1);
         assert_eq!(
             cache.get("/nonexistent/monirust-test"),
-            &Signature::Unsigned
+            Some(&Signature::Unsigned)
         );
         assert_eq!(cache.len(), 2);
     }
@@ -477,12 +505,12 @@ mod tests {
     #[test]
     fn cache_retain_forgets_unused_paths() {
         let mut cache = SignatureCache::default();
-        assert!(cache.get("/bin/ls").is_apple());
+        assert!(cache.get("/bin/ls").unwrap().is_apple());
         cache.get("/nonexistent/monirust-test");
         assert_eq!(cache.len(), 2);
         cache.retain(|path| path == "/bin/ls");
         assert_eq!(cache.len(), 1);
-        assert!(cache.get("/bin/ls").is_apple());
+        assert!(cache.get("/bin/ls").unwrap().is_apple());
         assert_eq!(cache.len(), 1);
     }
 

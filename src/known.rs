@@ -15,7 +15,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 use crate::lang::Text;
-use crate::{plist, project};
+use crate::{disk, plist};
 
 /// Longest declaration of a bundle read, in bytes. Real ones take a few
 /// thousand.
@@ -133,7 +133,7 @@ impl Finder {
         self.point_with(path, |contents| {
             // Another program's can lead anywhere, also through a link.
             let info = contents.join("Info.plist");
-            (is_protected(path) || project::can_read(info.to_str()?))
+            (is_protected(path) || disk::may_read(info.to_str()?))
                 .then(|| declared_point(contents))
                 .flatten()
         })

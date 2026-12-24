@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+use crate::disk;
 use crate::launch_items::{self as rules, LaunchItem, Reason, Refusal, Resolution, Scope};
 use crate::signature::{Signature, SignatureCache};
 use crate::sys;
@@ -128,6 +129,10 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
     } else {
         format!("{trimmed}/Library/LaunchAgents")
     };
+    if !rules::may_read_user_agents(home) {
+        // As when it cannot be read: none of its items is listed or changed.
+        return Ok(PathBuf::from(dir));
+    }
     let canonical = rules::canonical_path(Path::new(&dir)).ok_or_else(|| HomeError {
         exit_code: 1,
         reason: "home_unavailable",
@@ -209,7 +214,7 @@ fn list_in(
             // Reading anything else, such as a pipe, could wait for ever.
             let signature = program
                 .filter(|program| checked && Path::new(program).is_file())
-                .map(|program| cache.get(program).clone());
+                .and_then(|program| cache.get(program).cloned());
             let reasons = match program {
                 Some(program) if !checked || (exists && signature.is_none()) => {
                     rules::classify_path(program)
@@ -604,7 +609,9 @@ fn loaded_mismatch_result(item: &LaunchItem, reported: Option<&str>, home: &str)
             .and_then(rules::refusal)
             .or_else(|| rules::is_apple_cryptex(path).then_some(Refusal::Apple))
             .or_else(|| {
-                rules::canonical_path(Path::new(path)).and_then(|canonical| {
+                let canonical =
+                    disk::may_read(path).then(|| rules::canonical_path(Path::new(path)));
+                canonical.flatten().and_then(|canonical| {
                     match rules::protected_root_containing(&canonical) {
                         Some(root) if root.starts_with("/System/Library") => Some(Refusal::Apple),
                         Some(_) => Some(Refusal::MachineWide),

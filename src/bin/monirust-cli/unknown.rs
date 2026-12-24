@@ -1,5 +1,6 @@
 //! `unknown`: processes outside apps and macOS, and suspicious apps.
 
+use monirust::cleanup;
 use monirust::monitor::Monitor;
 use monirust::signature::SignatureCache;
 use monirust::unknown::{self as rules, Finding};
@@ -35,7 +36,8 @@ JSON (--json), schema_version 1:
                               memory_bytes, reasons[]
              kind \"app\":     name, bundle, signature{kind,name,team},
                               memory_bytes, reasons[], processes[]
-             signature.kind is apple|developer_id|app_store|ad_hoc|unsigned.
+             signature.kind is apple|developer_id|app_store|ad_hoc|unsigned;
+             signature is null when macOS could ask for access to read it.
 
 Use `inspect <process> --json` for details and `quit --dry-run <token> --json`
 before quitting anything.
@@ -64,7 +66,9 @@ pub fn run(args: &[String]) -> i32 {
     let mut monitor = Monitor::new();
     monitor.refresh(rules::NEEDS);
     let mut cache = SignatureCache::default();
-    let findings = rules::find(&monitor, |bundle, _| Some(cache.get(bundle).clone()));
+    let findings = rules::find(&monitor, |bundle, group| {
+        cleanup::read_signature(&monitor, &mut cache, bundle, group)
+    });
 
     if json {
         let unknown = findings

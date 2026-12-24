@@ -20,6 +20,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use monirust::background::Sampler;
 use monirust::busiest::{Reader, Usage};
 use monirust::containers::{self as engine, Entry, Figures, Machine, Tracker};
+use monirust::disk;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory, Power, Rate};
 use monirust::group::Kind;
 use monirust::history::Timeline;
@@ -815,9 +816,7 @@ impl State {
             return Some(icon.clone());
         }
         let icon = match (group.kind(), group.key.bundle()) {
-            (Kind::App, Some(bundle)) => {
-                NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(bundle))
-            }
+            (Kind::App, Some(bundle)) => app_icon(bundle),
             (Kind::System, _) => NSImage::imageWithSystemSymbolName_accessibilityDescription(
                 ns_string!("apple.logo"),
                 Some(ns_string!("macOS")),
@@ -2818,6 +2817,17 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
         let tip = state.tooltip(row);
         cell.setToolTip(tip.map(|tip| NSString::from_str(&tip)).as_deref());
     }
+}
+
+/// The icon of the app at `bundle`, or that of any app where the disk may not
+/// be read.
+fn app_icon(bundle: &str) -> Retained<NSImage> {
+    let workspace = NSWorkspace::sharedWorkspace();
+    if disk::may_read(bundle) {
+        return workspace.iconForFile(&NSString::from_str(bundle));
+    }
+    #[expect(deprecated, reason = "its successor needs one more dependency")]
+    workspace.iconForFileType(ns_string!("app"))
 }
 
 /// What a process does, if known, and its file.

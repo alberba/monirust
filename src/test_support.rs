@@ -585,3 +585,33 @@ pub fn wait_for_test_started(fd: RawFd, helper: &str) -> bool {
     }
     false
 }
+
+/// An app that is there and that `disk::may_read` refuses, although reading it
+/// asks the user for nothing: Safari, on a volume that is not the startup disk,
+/// written with a `..` so that it does not pass for a part of macOS.
+pub const REFUSED_APP: &str = "/System/Cryptexes/App/../App/System/Applications/Safari.app";
+
+/// The launch agents beside [`REFUSED_APP`].
+pub const REFUSED_AGENTS: &str = "/System/Cryptexes/App/../App/System/Library/LaunchAgents";
+
+/// A folder that is removed with it.
+pub struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    pub fn new(name: &str) -> Self {
+        let name = format!("monirust-{name}-{}", std::process::id());
+        let folder = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&folder).unwrap();
+        Scratch(folder.canonicalize().unwrap())
+    }
+
+    pub fn path(&self, name: &str) -> String {
+        self.0.join(name).to_str().unwrap().to_owned()
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}

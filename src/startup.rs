@@ -263,7 +263,7 @@ pub fn read_installed() -> Result<Vec<Thing>, HomeError> {
             program: program_of(&listed),
             opens: opened_app(&listed).and_then(|bundle| {
                 let may_read = project::can_read(&bundle) && Path::new(&bundle).is_dir();
-                let signature = may_read.then(|| signatures.get(&bundle).clone())?;
+                let signature = may_read.then(|| signatures.get(&bundle).cloned())??;
                 Some((bundle, signature))
             }),
             listed,
@@ -373,7 +373,7 @@ fn installed_apps(folder: &Path, signatures: &mut SignatureCache) -> Apps {
     let mut apps = Apps::new();
     for path in paths.iter().filter(|path| may_look(path) && path.is_dir()) {
         let Some(path) = path.to_str() else { continue };
-        if let Some((team, _)) = developer(signatures.get(path)) {
+        if let Some((team, _)) = signatures.get(path).and_then(developer) {
             let names = apps.entry(team).or_default();
             names.push(bundle_name(path).to_owned());
         }

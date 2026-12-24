@@ -15,7 +15,6 @@ use crate::candidates::{self, Reason, Thresholds};
 use crate::group::Kind;
 use crate::lang::Text;
 use crate::monitor::{Monitor, Needs, TrackedGroup, TrackedProcess};
-use crate::project;
 use crate::signature::{Signature, SignatureCache};
 use crate::sys::{self, Identity, SignalError};
 use crate::terminate::{self, Blocked, Refusal, Safety, Sent};
@@ -291,11 +290,7 @@ pub fn read_unknown() -> Vec<Item> {
     monitor.refresh(unknown::NEEDS);
     let mut cache = SignatureCache::default();
     let found = unknown::find(&monitor, |bundle, group| {
-        if project::can_look_at(bundle) {
-            Some(cache.get(bundle).clone())
-        } else {
-            running_signature(&monitor, bundle, group)
-        }
+        read_signature(&monitor, &mut cache, bundle, group)
     });
     let safety = Safety::current();
     found
@@ -357,6 +352,18 @@ fn plain(reasons: &[unknown::Reason]) -> String {
     reasons
         .first()
         .map_or_else(String::new, |reason| reason.plain().to_string())
+}
+
+/// The signature of an app that is running or, where the disk may not be read,
+/// what the kernel says of it.
+pub fn read_signature(
+    monitor: &Monitor,
+    cache: &mut SignatureCache,
+    bundle: &str,
+    group: &TrackedGroup,
+) -> Option<Signature> {
+    let read = cache.get(bundle).cloned();
+    read.or_else(|| running_signature(monitor, bundle, group))
 }
 
 /// What the kernel says of the signature of an app that runs from where the

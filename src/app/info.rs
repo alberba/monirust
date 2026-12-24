@@ -12,12 +12,13 @@ use std::cell::Cell;
 use block2::RcBlock;
 use libc::pid_t;
 use monirust::containers::{ContainerId, StackId};
+use monirust::disk;
 use monirust::format::{Cpu, CpuTime, MISSING, Memory};
 use monirust::group::Kind;
 use monirust::known::{self, Known};
 use monirust::lang::Text;
 use monirust::manual;
-use monirust::monitor::{Filter, GroupId, Needs, ProjectId};
+use monirust::monitor::{Filter, GroupId, Monitor, Needs, ProjectId};
 use monirust::sys::{self, Identity};
 use monirust::texts;
 use objc2::rc::Retained;
@@ -397,18 +398,13 @@ pub fn show_in_finder(controller: &Controller) {
     let Some(path) = path else {
         return;
     };
-    // Said to be a folder or not here, as finding out would look inside a
-    // project's folder, which can be one macOS asks the user about.
+    // Said to be a folder or not here, as finding out would look at the disk,
+    // and what is there now can lead to where macOS asks the user about.
     let folder = controller.info_mut(|slot| {
         slot.as_ref()
-            .is_some_and(|sheet| matches!(sheet.target, Target::Project { .. }))
+            .is_some_and(|sheet| !matches!(sheet.target, Target::Process { .. }))
     });
-    let path = NSString::from_str(&path);
-    let url = if folder {
-        NSURL::fileURLWithPath_isDirectory(&path, true)
-    } else {
-        NSURL::fileURLWithPath(&path)
-    };
+    let url = NSURL::fileURLWithPath_isDirectory(&NSString::from_str(&path), folder);
     let urls = NSArray::from_retained_slice(&[url]);
     NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&urls);
 }
@@ -695,14 +691,8 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
                     || MISSING.to_owned(),
                     |arguments| format_arguments(&arguments),
                 );
-            let signature = path.as_deref().map_or_else(
-                || MISSING.to_owned(),
-                |path| state.monitor.signature(path).describe(),
-            );
-            let finder_path = path
-                .as_ref()
-                .filter(|path| std::path::Path::new(path).exists())
-                .cloned();
+            let signature = signature_text(&state.monitor, path.as_deref());
+            let finder_path = path.clone().filter(|path| is_there(path));
             let target = Target::Process {
                 pid,
                 identity,
@@ -908,14 +898,8 @@ fn build_content(controller: &Controller, row: Row) -> Option<Content> {
             let kind = group.kind();
             let bundle = group.key.bundle().map(str::to_owned);
             let (bundle_id, version) = bundle.as_deref().map_or((None, None), bundle_info);
-            let signature = bundle.as_deref().map_or_else(
-                || MISSING.to_owned(),
-                |bundle| state.monitor.signature(bundle).describe(),
-            );
-            let finder_path = bundle
-                .as_ref()
-                .filter(|path| std::path::Path::new(path).exists())
-                .cloned();
+            let signature = signature_text(&state.monitor, bundle.as_deref());
+            let finder_path = bundle.clone().filter(|path| is_there(path));
             let subtitle = match kind {
                 Kind::App => texts::APPLICATION,
                 Kind::System => texts::MACOS_GROUP,
@@ -1067,7 +1051,23 @@ fn enclosing_bundle(path: &str) -> Option<&str> {
         .map(|(index, extension)| &path[..index + extension.len() - 1])
 }
 
+/// Who signed what is at `path`, or "—" where the disk may not be read.
+fn signature_text(monitor: &Monitor, path: Option<&str>) -> String {
+    path.and_then(|path| monitor.signature(path))
+        .map_or_else(|| MISSING.to_owned(), |signature| signature.describe())
+}
+
+/// Whether `path` is seen to exist, which it is not where the disk may not be
+/// read.
+fn is_there(path: &str) -> bool {
+    disk::may_read(path) && std::path::Path::new(path).exists()
+}
+
 fn bundle_info(path: &str) -> (Option<String>, Option<String>) {
+    // Also when the file itself is a link.
+    if !disk::may_read(&format!("{path}/Contents/Info.plist")) {
+        return (None, None);
+    }
     let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(path)) else {
         return (None, None);
     };
@@ -1806,6 +1806,27 @@ mod tests {
             )
         );
         assert_eq!(enclosing_bundle("/bin/ls"), None);
+    }
+
+    #[test]
+    fn what_may_not_be_read_looks_like_what_cannot() {
+        // On a volume that is not the startup disk, and with a `..` so that it
+        // does not pass for a part of macOS. Reading it asks for nothing.
+        let refused = "/System/Cryptexes/App/../App/System/Applications/Safari.app";
+        assert!(std::path::Path::new(refused).exists());
+        assert!(!is_there(refused));
+        assert_eq!(bundle_info(refused), (None, None));
+        let monitor = Monitor::default();
+        assert_eq!(signature_text(&monitor, Some(refused)), MISSING);
+        assert_eq!(signature_text(&monitor, None), MISSING);
+
+        // The same app as macOS runs it.
+        let app = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Safari.app";
+        for app in [app, "/Applications/Safari.app"] {
+            assert!(is_there(app));
+            assert_eq!(bundle_info(app).0.as_deref(), Some("com.apple.Safari"));
+            assert_eq!(signature_text(&monitor, Some(app)), "Apple");
+        }
     }
 
     #[test]
