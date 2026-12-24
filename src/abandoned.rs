@@ -444,12 +444,7 @@ mod tests {
             "Started by Finder, which has quit; nothing is connected to its input or output; running for "
         ));
 
-        let key = IgnoreKey::new(
-            std::env::current_exe()
-                .expect("test executable")
-                .to_string_lossy(),
-            evidence.args,
-        );
+        let key = IgnoreKey::new(test_support::own_executable(), evidence.args);
         let ignored = Ignored::from_keys([key]);
         assert!(evaluate(orphan.pid, uid, &ignored).is_none());
     }

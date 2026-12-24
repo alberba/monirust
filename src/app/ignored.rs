@@ -59,43 +59,18 @@ pub fn save(defaults: &NSUserDefaults, keys: &[IgnoreKey]) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::prefs::TestDefaults;
     use super::*;
-    use objc2::AnyThread;
 
     #[test]
     fn ignored_keys_round_trip_through_user_defaults() {
-        let suite = "io.github.alberba.monirust.test-ignored".to_owned();
-        let name = NSString::from_str(&suite);
-        let Some(defaults) =
-            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name))
-        else {
-            panic!("suite defaults");
-        };
-        struct Cleanup {
-            defaults: objc2::rc::Retained<NSUserDefaults>,
-            name: String,
-        }
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                self.defaults
-                    .removePersistentDomainForName(&NSString::from_str(&self.name));
-            }
-        }
-        let _cleanup = Cleanup {
-            defaults: defaults.clone(),
-            name: suite,
-        };
+        let own = TestDefaults::new();
         let keys = vec![
             IgnoreKey::new("/usr/bin/node", ["--profile", "acp"].map(str::to_owned)),
             IgnoreKey::new("/bin/sleep", Vec::new()),
         ];
-        save(&defaults, &keys);
+        save(&own.defaults, &keys);
         // A fresh instance reads what was persisted.
-        let Some(reopened) =
-            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name))
-        else {
-            panic!("reopened defaults");
-        };
-        assert_eq!(load(&reopened), keys);
+        assert_eq!(load(&TestDefaults::open(&own.name)), keys);
     }
 }

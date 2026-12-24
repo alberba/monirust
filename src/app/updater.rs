@@ -1235,6 +1235,7 @@ fn present_update_failure(controller: &Controller, message: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_folder::TestFolder;
 
     #[test]
     fn an_update_waits_for_a_reopening_and_for_a_stop() {
@@ -1283,10 +1284,7 @@ mod tests {
 
     #[test]
     fn curl_paths_prepare_and_cleanup_remove_temp_files() {
-        let dir =
-            std::env::temp_dir().join(format!("monirust-curl-paths-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create test dir");
+        let dir = TestFolder::new();
         let paths = CurlPaths {
             body: dir.join("request.body"),
             status: dir.join("request.status"),
@@ -1301,17 +1299,11 @@ mod tests {
         assert!(!paths.status.exists());
         assert!(!paths.stderr.exists());
         assert!(!paths.body.exists());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn curl_paths_prepare_failure_cleans_up_partial_files() {
-        let dir = std::env::temp_dir().join(format!(
-            "monirust-curl-paths-failure-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create test dir");
+        let dir = TestFolder::new();
         let paths = CurlPaths {
             body: dir.join("request.body"),
             status: dir.join("request.status"),
@@ -1327,15 +1319,11 @@ mod tests {
         assert!(!paths.status.exists());
         assert!(!paths.body.exists());
         assert!(paths.stderr.is_dir());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn shutdown_clears_active_fetches_and_removes_their_temp_files() {
-        let dir =
-            std::env::temp_dir().join(format!("monirust-shutdown-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create test dir");
+        let dir = TestFolder::new();
         let paths = CurlPaths {
             body: dir.join("request.body"),
             status: dir.join("request.status"),
@@ -1359,7 +1347,6 @@ mod tests {
         assert!(!check.body.exists());
         assert!(runtime.fetch_tasks.borrow().is_empty());
         assert!(runtime.tool_task.borrow().is_none());
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

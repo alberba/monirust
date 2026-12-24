@@ -56,4 +56,4 @@ Anything drawn, such as a sheet, a font, a colour or an icon, also follows [look
 | [information](docs/design/information.md) | Get Info, Search the Web | `src/app/info.rs`, `src/app/web.rs` |
 | [updates](docs/design/updates.md) | What's New, updating | `src/app/updater.rs`, `src/update.rs`, `src/app/whats_new.rs`, `src/release_notes.rs` |
 | [language](docs/design/language.md) | Texts, Spanish terms, Language menu | `src/texts.rs`, `src/lang.rs`, `src/app/lang.rs`, `src/app_names.rs` |
-| none | The command line, which [README.md](README.md) describes, and support code | `src/bin/monirust-cli/`, `src/main.rs`, `src/lib.rs`, `src/test_support.rs` |
+| none | The command line, which [README.md](README.md) describes, and support code | `src/bin/monirust-cli/`, `src/main.rs`, `src/lib.rs`, `src/test_folder.rs`, `src/test_support.rs` |

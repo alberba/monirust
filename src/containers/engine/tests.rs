@@ -6,11 +6,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use super::*;
+use crate::test_folder::TestFolder;
 
 /// An engine of our own on a socket in a temporary home folder.
 struct Fake {
     socket: Socket,
-    _home: Home,
+    _home: TestFolder,
     asked: Arc<Mutex<Vec<String>>>,
     connections: Arc<AtomicUsize>,
     over: Arc<AtomicBool>,
@@ -23,7 +24,7 @@ type Pieces = Vec<Vec<u8>>;
 impl Fake {
     /// `answer` gets the method and path of each request.
     fn new(answer: impl Fn(&str) -> Pieces + Send + Sync + 'static) -> Fake {
-        let home = temporary_home();
+        let home = TestFolder::new();
         let path = home.join(SOCKET.join("/"));
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let listener = UnixListener::bind(&path).unwrap();
@@ -130,37 +131,6 @@ const STATS: &str = r#"{"cpu_stats":{"cpu_usage":{"total_usage":7000}},
     "memory_stats":{"usage":1000,"stats":{"inactive_file":400,"anon":9}}}"#;
 /// Long enough for any answer that comes, and short for those that do not.
 const SHORT: Duration = Duration::from_millis(150);
-
-/// A home folder that goes when the test ends, also when it fails.
-struct Home(PathBuf);
-
-impl std::ops::Deref for Home {
-    type Target = Path;
-
-    fn deref(&self) -> &Path {
-        &self.0
-    }
-}
-
-impl Drop for Home {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temporary_home() -> Home {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    // Short: a socket's path has at most 103 bytes.
-    let name = format!(
-        "mr-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    );
-    let home = std::env::temp_dir().join(name);
-    let _ = std::fs::remove_dir_all(&home);
-    std::fs::create_dir_all(&home).unwrap();
-    Home(home)
-}
 
 fn ok(body: &str) -> Pieces {
     status(200, body)
@@ -356,7 +326,7 @@ fn only_a_socket_of_the_user_is_connected_to() {
 
     let link = |to: &Path, from: &Path| std::os::unix::fs::symlink(to, from).unwrap();
     let real = fake.socket.home.join(".orbstack");
-    let home = temporary_home();
+    let home = TestFolder::new();
     let socket = Socket::new(&*home);
     // Nothing there.
     assert!(!reads(&socket));

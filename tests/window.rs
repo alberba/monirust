@@ -8,6 +8,9 @@
 //! only for the clicks, transparent and behind the others. It holds the
 //! processes of this Mac, so no message here quotes what it says.
 
+#[path = "../src/test_folder.rs"]
+mod test_folder;
+
 macro_rules! modules {
     ($($path:literal $name:ident;)*) => {
         $(#[path = $path]
@@ -66,6 +69,7 @@ use objc2_foundation::{
     NSString,
 };
 use rows::Row;
+use test_folder::TestFolder;
 
 fn graph_of(controller: &Controller, kind: GraphKind) -> Retained<GraphView> {
     let bar = controller.ui().summary.borrow();
@@ -443,7 +447,7 @@ fn the_menu_shares_the_sample_of_the_window() {
 
 /// An invented app, in a folder of its own that goes with it.
 struct Bundle {
-    folder: PathBuf,
+    folder: TestFolder,
     name: String,
 }
 
@@ -453,9 +457,8 @@ impl Bundle {
 
     fn new() -> Self {
         let name = format!("Lamps {}", std::process::id());
-        let folder = std::env::temp_dir().join(format!("monirust-window-{}", std::process::id()));
+        let folder = TestFolder::new();
         let bundle = Bundle { folder, name };
-        fs::create_dir_all(&bundle.folder).unwrap();
         // A copy of a program of macOS only runs if it is signed again. It is
         // signed out of the bundle, which has nothing else that codesign wants.
         let program = bundle.folder.join("sleep");
@@ -486,12 +489,6 @@ impl Bundle {
         // As above.
         #[allow(clippy::disallowed_methods)]
         Throwaway(command.spawn().unwrap())
-    }
-}
-
-impl Drop for Bundle {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.folder);
     }
 }
 

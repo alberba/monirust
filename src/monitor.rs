@@ -3587,8 +3587,7 @@ pub(crate) mod tests {
         assert_eq!(monitor.toggle_ignored(orphan.pid), Some(true));
         let keys = monitor.ignored_keys();
         assert_eq!(keys.len(), 1);
-        let exe = std::env::current_exe().expect("test executable");
-        assert_eq!(keys[0].path, exe.to_string_lossy());
+        assert_eq!(keys[0].path, test_support::own_executable());
         assert_eq!(keys[0].args.first().map(String::as_str), Some("--exact"));
         assert_eq!(
             keys[0].args.get(1).map(String::as_str),
@@ -3652,8 +3651,6 @@ pub(crate) mod tests {
             }
         }
         assert!(!monitor.process(orphan.pid).expect("tracked").abandoned);
-        let path = std::env::temp_dir().join(format!("monirust-test-stdout-{}", orphan.pid));
-        let _ = std::fs::remove_file(path);
     }
 
     #[test]
@@ -4373,14 +4370,13 @@ pub(crate) mod tests {
             .process(pid)
             .and_then(|process| process.bytes_written)
             .expect("cumulative written bytes");
-        let path = std::env::temp_dir().join(format!("monirust-test-rate-{}", pid));
+        let folder = crate::test_folder::TestFolder::new();
         {
             use std::io::Write;
-            let mut file = std::fs::File::create(&path).expect("temp file");
+            let mut file = std::fs::File::create(folder.join("written")).expect("temp file");
             file.write_all(&[0x5a; 1024 * 1024]).expect("write");
             file.sync_all().expect("sync");
         }
-        let _ = std::fs::remove_file(&path);
         std::thread::sleep(std::time::Duration::from_millis(20));
         monitor.refresh(DISK_NEEDS);
         let me = monitor.process(pid).expect("own process");
@@ -5583,7 +5579,7 @@ pub(crate) mod tests {
     /// started it, with nothing at the other end of its input and output.
     #[test]
     fn a_role_names_a_helper_without_moving_it_or_marking_it_abandoned() {
-        let folder = std::env::temp_dir().join(format!("monirust-role-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         let bundle = folder.join("Acme.app");
         std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
         let helper = bundle.join("Contents/MacOS/Acme Helper");
@@ -5608,7 +5604,6 @@ pub(crate) mod tests {
         let ended = child.try_wait();
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&folder);
         assert!(started, "the helper did not start");
         assert!(matches!(ended, Ok(None)), "the helper ended: {ended:?}");
         let process = monitor.process(pid).unwrap();
@@ -5690,7 +5685,7 @@ pub(crate) mod tests {
     /// itself. The second one is a helper only while the first is there.
     #[test]
     fn a_helper_takes_the_name_of_its_app_when_its_parent_exits() {
-        let folder = std::env::temp_dir().join(format!("monirust-helper-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         let programs = folder.join("Acme.app/Contents/MacOS");
         std::fs::create_dir_all(&programs).unwrap();
         let program = programs.join("stable");
@@ -5730,7 +5725,6 @@ pub(crate) mod tests {
             names_when(&|monitor| (monitor.process(second)?.ppid != first_pid).then_some(second))
         });
         drop(input);
-        let _ = std::fs::remove_dir_all(&folder);
         let (_, app, helper) = together.expect("the app started itself");
         assert_eq!(app.as_deref(), Some("Acme"));
         assert_eq!(helper.as_deref(), Some("Acme (Helper)"));
@@ -5741,8 +5735,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_script_names_its_shell_without_moving_its_group() {
-        let folder = std::env::temp_dir().join(format!("monirust-name-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::test_folder::TestFolder::new();
         let script = folder.join("nightly-report.sh");
         std::fs::write(&script, "read -r _\n").unwrap();
         let mut child = crate::test_support::spawn(
@@ -5765,7 +5758,6 @@ pub(crate) mod tests {
         let executable = monitor.process(pid).unwrap().name.clone();
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(shown, "nightly-report.sh");
         assert!(naming::is_interpreter(&executable), "{executable}");
     }
@@ -6574,11 +6566,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_process_that_changes_folder_moves_within_a_few_samples() {
-        let root = std::env::temp_dir().join(format!("monirust-move-{}", std::process::id()));
-        let root = {
-            std::fs::create_dir_all(&root).unwrap();
-            root.canonicalize().unwrap()
-        };
+        let folder = crate::test_folder::TestFolder::new();
+        let root = folder.canonicalize().unwrap();
         for name in ["one", "two"] {
             std::fs::create_dir_all(root.join(name).join(".git")).unwrap();
             std::fs::write(root.join(name).join(".git/HEAD"), "").unwrap();
@@ -6685,11 +6674,8 @@ pub(crate) mod tests {
 
     #[test]
     fn a_branch_shows_only_beside_another_worktree() {
-        let root = std::env::temp_dir().join(format!("monirust-branch-{}", std::process::id()));
-        let root = {
-            std::fs::create_dir_all(&root).unwrap();
-            root.canonicalize().unwrap()
-        };
+        let folder = crate::test_folder::TestFolder::new();
+        let root = folder.canonicalize().unwrap();
         let mut monitor = folding_monitor();
         monitor.generation = 1;
         let checked_out = |name: &str, branch: &str| {
@@ -6736,7 +6722,6 @@ pub(crate) mod tests {
 
         settle(&mut monitor, &[(6, &one), (7, &one), (12, &one)]);
         assert_eq!(shown(&monitor), [const { None }; 5]);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

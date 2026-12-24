@@ -257,8 +257,7 @@ pub fn width_in_font(text: &str, font: Retained<objc2_app_kit::NSFont>) -> f64 {
 
 #[cfg(test)]
 mod tests {
-    use objc2::AnyThread;
-
+    use super::super::prefs::TestDefaults;
     use super::*;
 
     fn languages(codes: &[&str]) -> Retained<NSArray<NSString>> {
@@ -296,17 +295,15 @@ mod tests {
     #[test]
     fn the_choice_is_the_setting_of_macos() {
         // Defaults of the test's own, never the app's.
-        let name = NSString::from_str("io.github.alberba.monirust.test-language");
-        let defaults =
-            NSUserDefaults::initWithSuiteName(NSUserDefaults::alloc(), Some(&name)).unwrap();
-        defaults.removePersistentDomainForName(&name);
+        let own = TestDefaults::new();
+        let (defaults, name) = (&own.defaults, &own.name);
         let key = NSString::from_str(KEY);
         let put = |value: &AnyObject| {
             // SAFETY: the values below are property lists.
             unsafe { defaults.setObject_forKey(Some(value), &key) };
         };
         let raw = || {
-            stored(&defaults, &name).map(|languages| {
+            stored(defaults, name).map(|languages| {
                 languages
                     .iter()
                     .map(|language| language.to_string())
@@ -315,18 +312,18 @@ mod tests {
         };
 
         // The system's languages are not a choice.
-        assert_eq!(read(&defaults, &name), Choice::System);
+        assert_eq!(read(defaults, name), Choice::System);
         for choice in [
             Choice::Use(Lang::Es),
             Choice::Use(Lang::En),
             Choice::System,
             Choice::Use(Lang::En),
         ] {
-            write(&defaults, &name, choice);
-            assert_eq!(read(&defaults, &name), choice);
+            write(defaults, name, choice);
+            assert_eq!(read(defaults, name), choice);
         }
         assert_eq!(raw(), Some(vec!["en".to_owned()]));
-        write(&defaults, &name, Choice::System);
+        write(defaults, name, Choice::System);
         assert_eq!(raw(), None);
 
         // What System Settings can have written.
@@ -338,32 +335,30 @@ mod tests {
             (&[], Choice::System),
         ] {
             put(&languages(codes));
-            assert_eq!(read(&defaults, &name), choice, "{codes:?}");
+            assert_eq!(read(defaults, name), choice, "{codes:?}");
         }
         put(ns_string!("es"));
-        assert_eq!(read(&defaults, &name), Choice::System, "not a list");
+        assert_eq!(read(defaults, name), Choice::System, "not a list");
 
         // System Default leaves nothing behind, not even what is no choice.
         let left = || {
-            let domain = defaults.persistentDomainForName(&name);
+            let domain = defaults.persistentDomainForName(name);
             domain.is_some_and(|domain| domain.objectForKey(&key).is_some())
         };
         let malformed: [&AnyObject; 2] = [ns_string!("es"), &languages(&[])];
         for value in malformed {
             put(value);
             assert!(left(), "{value:?}");
-            write(&defaults, &name, Choice::System);
+            write(defaults, name, Choice::System);
             assert!(!left(), "{value:?}");
         }
 
         // Choosing the same keeps the variant; another replaces it.
         put(&languages(&["es-ES"]));
-        write(&defaults, &name, Choice::Use(Lang::Es));
+        write(defaults, name, Choice::Use(Lang::Es));
         assert_eq!(raw(), Some(vec!["es-ES".to_owned()]));
-        write(&defaults, &name, Choice::Use(Lang::En));
+        write(defaults, name, Choice::Use(Lang::En));
         assert_eq!(raw(), Some(vec!["en".to_owned()]));
-
-        defaults.removePersistentDomainForName(&name);
     }
 
     #[test]

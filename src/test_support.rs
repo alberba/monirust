@@ -3,7 +3,7 @@
 //! Each process is started under a disclaimed intermediate shell (so the
 //! shell, then its background child, has no app responsible for it) and the
 //! shell exits, leaving the child adopted by launchd. [`Orphan`] kills the
-//! child, closes its terminal and removes its file when dropped, even when
+//! child, closes its terminal and removes its folder when dropped, even when
 //! the test panics.
 
 #![cfg(test)]
@@ -11,7 +11,6 @@
 use std::ffi::{CString, c_char, c_void};
 use std::os::fd::{IntoRawFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
 use std::process::{Child, Command};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -21,6 +20,10 @@ use std::time::{Duration, Instant};
 use libc::{c_int, pid_t};
 
 use crate::sys::{self, Identity};
+use crate::test_folder::TestFolder;
+
+/// Tells the process of an [`Orphan`] which folder is its own.
+const FOLDER: &str = "MONIRUST_TEST_FOLDER";
 
 /// Serializes spawning with the short window where pipes do not yet have
 /// close-on-exec set, so a parallel test's spawn cannot inherit another
@@ -48,6 +51,71 @@ unsafe extern "C" {
         attrs: *mut libc::posix_spawnattr_t,
         disclaim: c_int,
     ) -> c_int;
+}
+
+#[test]
+fn a_folder_goes_with_its_test_also_when_it_fails() {
+    let mut paths = Vec::new();
+    for fails in [false, true] {
+        let (send, path) = std::sync::mpsc::channel();
+        let test = std::thread::spawn(move || {
+            let folder = TestFolder::new();
+            std::fs::create_dir(folder.join("inside")).unwrap();
+            std::fs::write(folder.join("inside/file"), "x").unwrap();
+            send.send(folder.to_path_buf()).unwrap();
+            assert!(!fails, "a failure made on purpose");
+        });
+        assert_eq!(test.join().is_err(), fails);
+        paths.push(path.recv().unwrap());
+    }
+    assert_ne!(paths[0], paths[1]);
+    assert!(!paths.iter().any(|path| path.exists()));
+}
+
+#[test]
+fn only_folders_of_tests_that_ended_are_leftovers() {
+    use crate::test_folder::{is_leftover, make, open, remove_leftovers};
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // A process being started holds what is open here until its `exec`.
+    let _guard = spawn_lock();
+    let parent = TestFolder::new();
+    let (used, lock) = make(&parent);
+    let (left, ended) = make(&parent);
+    // macOS closes it in the same way for a process that is killed.
+    drop(ended);
+    let closed = left.join("closed");
+    fs::create_dir(&closed).unwrap();
+    fs::write(closed.join("file"), "x").unwrap();
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // Like those of the tests, but nothing says that they made them.
+    let folder = parent.join("monirust-tmp-1-0");
+    let file = parent.join("monirust-tmp-1-1");
+    let link = parent.join("monirust-tmp-1-2");
+    fs::create_dir(&folder).unwrap();
+    fs::write(&file, "x").unwrap();
+    // One that has the mark, by another name and by a link to it.
+    let (marked, ended) = make(&parent);
+    drop(ended);
+    let renamed = parent.join("lamps");
+    let opened = open(&marked).unwrap();
+    assert!(is_leftover(&marked, &opened));
+    fs::rename(&marked, &renamed).unwrap();
+    fs::create_dir(&marked).unwrap();
+    assert!(!is_leftover(&marked, &opened), "another folder by now");
+    drop(opened);
+    symlink(&renamed, &link).unwrap();
+    assert!(open(&link).is_err());
+
+    remove_leftovers(&parent);
+    assert!(!left.exists());
+    for path in [&used, &folder, &file, &link, &marked, &renamed] {
+        assert!(path.exists(), "{}", path.display());
+    }
+    drop(lock);
+    remove_leftovers(&parent);
+    assert!(!used.exists());
 }
 
 /// An app that starts its own executable again and stays until that one ends.
@@ -140,8 +208,8 @@ fn stdout_to_file_sleeper() {
     }
     loop {
         if SWITCH_STDOUT.swap(false, Ordering::Relaxed) {
-            let path =
-                std::env::temp_dir().join(format!("monirust-test-stdout-{}", std::process::id()));
+            let folder = std::env::var_os(FOLDER).expect("folder of the orphan");
+            let path = std::path::Path::new(&folder).join("switched-stdout");
             if let Ok(path) = CString::new(path.as_os_str().as_bytes()) {
                 // SAFETY: valid C path and plain descriptor calls.
                 unsafe {
@@ -180,10 +248,11 @@ pub enum Stdio {
 pub struct Orphan {
     pub pid: pid_t,
     pub identity: Identity,
-    file: Option<PathBuf>,
     pty_master: Option<RawFd>,
     /// Parent ends of the pipes held open by [`Stdio::OpenPipes`].
     peers: Vec<RawFd>,
+    /// Goes once the process has ended.
+    _folder: TestFolder,
 }
 
 impl Orphan {
@@ -220,9 +289,6 @@ impl Drop for Orphan {
             // SAFETY: we own this descriptor.
             unsafe { libc::close(master) };
         }
-        if let Some(file) = self.file.take() {
-            let _ = std::fs::remove_file(file);
-        }
     }
 }
 
@@ -235,22 +301,12 @@ fn dup_high(fd: RawFd) -> RawFd {
     high
 }
 
-fn temp_file() -> (RawFd, PathBuf) {
-    let unique = format!(
-        "monirust-test-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |t| t.as_nanos())
-    );
-    let path = std::env::temp_dir().join(unique);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .expect("temporary file");
-    (file.into_raw_fd(), path)
+/// The path of this program as macOS gives it for the process of an
+/// [`Orphan`]: a checkout can be under a link, as `/tmp` is.
+pub fn own_executable() -> String {
+    let path = std::env::current_exe().and_then(|path| path.canonicalize());
+    let path = path.expect("current test executable");
+    path.to_str().expect("utf-8 path").to_owned()
 }
 
 /// Starts a real orphaned process with `bundle_id` in its environment (or
@@ -274,7 +330,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     let keep_peers = matches!(stdio, Stdio::OpenPipes);
     let mut peers: Vec<RawFd> = Vec::new();
 
-    let mut file = None;
+    let folder = TestFolder::new();
     let mut pty_master = None;
     let (child_stdout, child_stderr, parent_stdout, parent_stderr) = match stdio {
         Stdio::ClosedPipes | Stdio::OpenPipes => {
@@ -290,9 +346,8 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
             (child_out, child_err, Some(parent_out), Some(parent_err))
         }
         Stdio::FileStdout => {
-            let (fd, path) = temp_file();
-            file = Some(path);
-            let child_out = dup_high(fd);
+            let file = std::fs::File::create(folder.join("stdout")).expect("temporary file");
+            let child_out = dup_high(file.into_raw_fd());
             let mut err = [0 as RawFd; 2];
             assert_eq!(unsafe { libc::pipe(err.as_mut_ptr()) }, 0);
             let child_err = dup_high(err[1]);
@@ -356,8 +411,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
         );
     }
 
-    let exe = std::env::current_exe().expect("current test executable");
-    let exe_text = exe.to_string_lossy().into_owned();
+    let exe_text = own_executable();
     let program = CString::new("/bin/sh").unwrap();
     let script = CString::new(format!(
         "\"$1\" --exact {helper} --ignored --nocapture --test-threads=1 <&0 >&1 2>&2 & echo $! >&3"
@@ -379,7 +433,7 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     let mut env_storage: Vec<CString> = std::env::vars_os()
         .filter_map(|(name, value)| {
             let name = name.as_bytes();
-            if name == b"__CFBundleIdentifier" {
+            if name == b"__CFBundleIdentifier" || name == FOLDER.as_bytes() {
                 return None;
             }
             let mut entry = name.to_vec();
@@ -391,6 +445,9 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     if let Some(bundle_id) = bundle_id {
         env_storage.push(CString::new(format!("__CFBundleIdentifier={bundle_id}")).unwrap());
     }
+    let mut own_folder = format!("{FOLDER}=").into_bytes();
+    own_folder.extend_from_slice(folder.as_os_str().as_bytes());
+    env_storage.push(CString::new(own_folder).unwrap());
     let mut envp: Vec<*mut c_char> = env_storage
         .iter()
         .map(|entry| entry.as_ptr().cast_mut())
@@ -537,9 +594,9 @@ pub fn spawn_orphan_with(bundle_id: Option<&str>, stdio: Stdio, helper: &str) ->
     Orphan {
         pid,
         identity,
-        file,
         pty_master,
         peers,
+        _folder: folder,
     }
 }
 

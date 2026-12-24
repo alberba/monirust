@@ -953,7 +953,7 @@ mod tests {
 
     #[test]
     fn finds_apps_only_one_folder_deep() {
-        let folder = std::env::temp_dir().join(format!("monirust-apps-{}", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
         for app in ["One.app", "Suite/Two.app", "Suite/More/Three.app"] {
             std::fs::create_dir_all(folder.join(app)).unwrap();
         }
@@ -963,7 +963,6 @@ mod tests {
             signatures.insert(path.to_str().unwrap(), signed("T1", "Acme").unwrap());
         }
         let mut found = installed_apps(&folder, &mut signatures);
-        std::fs::remove_dir_all(&folder).unwrap();
         let mut names = found.remove("T1").unwrap();
         names.sort();
         assert_eq!(names, ["One", "Two"]);
@@ -990,8 +989,9 @@ mod tests {
     #[test]
     fn a_program_that_cannot_be_read_is_not_gone() {
         use std::os::unix::fs::PermissionsExt;
-        let folder = std::env::temp_dir().join(format!("monirust-look-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let root = crate::test_folder::TestFolder::new();
+        let folder = root.join("closed");
+        std::fs::create_dir(&folder).unwrap();
         let program = folder.join("tool");
         std::fs::write(&program, "x").unwrap();
         let allow = |path: &Path, mode| {

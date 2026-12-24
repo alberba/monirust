@@ -1811,7 +1811,8 @@ mod tests {
 
     #[test]
     fn reads_bundle_identifier_and_version() {
-        let root = std::env::temp_dir().join(format!("monirust-info-{}.app", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
+        let root = folder.join("Test.app");
         let contents = root.join("Contents");
         let macos = contents.join("MacOS");
         std::fs::create_dir_all(&macos).expect("create bundle dirs");
@@ -1829,7 +1830,6 @@ mod tests {
         .expect("write Info.plist");
         let path = root.to_str().expect("utf-8 path");
         let (id, version) = bundle_info(path);
-        let _ = std::fs::remove_dir_all(&root);
         assert_eq!(id.as_deref(), Some("com.example.test"));
         assert_eq!(version.as_deref(), Some("1.2.3"));
     }
