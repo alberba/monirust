@@ -143,6 +143,8 @@ fn user_can_quit(monitor: &Monitor, row: Row, uid: u32) -> bool {
         Row::Group(id) => monitor
             .group(id)
             .is_some_and(|group| group.kind() != Kind::System && group.members.iter().any(owned)),
+        // It gathers apps that have nothing to do with each other.
+        Row::Extensions => false,
         // No process to quit: see `containers` for how they are stopped.
         Row::Stack(_) | Row::Container(_) | Row::Machine(_) => false,
     }
@@ -224,7 +226,7 @@ fn target(controller: &Controller, row: Row) -> Option<Target> {
                 members,
             }
         }
-        Row::Stack(_) | Row::Container(_) | Row::Machine(_) => return None,
+        Row::Extensions | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => return None,
     })
 }
 
@@ -493,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_of_a_container_can_be_quit() {
+    fn rows_without_a_process_of_their_own_cannot_be_quit() {
         let mut monitor = Monitor::new();
         monitor.refresh(Needs::NONE);
         // A process and a group of ours with the same numbers can.
@@ -505,6 +507,7 @@ mod tests {
             Row::Container(own as u64),
             Row::Stack(own as u64),
             Row::Machine(group),
+            Row::Extensions,
         ] {
             assert_eq!(row.pid(), None);
             assert!(!user_can_quit(&monitor, row, uid), "{row:?}");

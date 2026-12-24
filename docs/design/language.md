@@ -20,6 +20,7 @@ The window is in English and Spanish (`Lang` in `src/lang.rs`). Every text lives
 | Compressed Memory | Memoria comprimida | | Preventing Sleep | Impedir entrada en reposo |
 | GPU Time | Tiempo de GPU | | GPU Use | Uso de la GPU |
 | Get Info | Obtener información | | Show in Finder | Mostrar en el Finder |
+| Widgets and Extensions | Widgets y extensiones | | Search the Web | Buscar en internet |
 | Container | Contenedor | | Stop (a container) | Detener |
 
 Buttons and menu commands use the infinitive (Cancelar, Copiar); sentences address the user as «tú». Quotes are “ ” in both languages, as in macOS.

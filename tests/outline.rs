@@ -49,6 +49,8 @@ struct Process {
 #[derive(Debug, Clone, Default)]
 struct Model {
     processes: Vec<Process>,
+    /// The groups in the row of the apps with only extensions running.
+    extensions: Vec<u64>,
     /// Group left out, as by a search.
     hidden: Option<u64>,
     /// The only process a search finds.
@@ -67,6 +69,15 @@ impl Model {
 
     fn holds(&self, pid: pid_t) -> bool {
         self.processes.iter().any(|other| other.holder == Some(pid))
+    }
+
+    /// The row at the top level that is or has `group`.
+    fn top_row(&self, group: u64) -> Row {
+        if self.extensions.contains(&group) {
+            Row::Extensions
+        } else {
+            Row::Group(group)
+        }
     }
 
     fn row(&self, process: &Process) -> Row {
@@ -95,7 +106,13 @@ impl Model {
             }
             let project = project_row(process);
             let row = match parent {
-                None if self.hidden != Some(process.group) => Row::Group(process.group),
+                None if self.hidden != Some(process.group) => self.top_row(process.group),
+                Some(Row::Extensions)
+                    if self.hidden != Some(process.group)
+                        && self.extensions.contains(&process.group) =>
+                {
+                    Row::Group(process.group)
+                }
                 Some(Row::Group(id)) if process.group == id => {
                     project.unwrap_or_else(|| self.row(process))
                 }
@@ -139,18 +156,19 @@ impl Model {
     }
 
     fn exists(&self, row: Row) -> bool {
-        let of_machine = [
+        let always = [
+            Row::Extensions,
             Row::Group(CONTAINERS),
             Row::Machine(CONTAINERS),
             Row::Process(MACHINE),
         ];
-        of_machine.contains(&row)
+        always.contains(&row)
             || self.processes.iter().any(|process| match row {
                 Row::Group(id) => process.group == id,
                 Row::Project(_) | Row::Stack(_) => project_row(process) == Some(row),
                 Row::Holder(pid) | Row::Process(pid) => process.pid == pid,
                 Row::Container(_) => self.row(process) == row,
-                Row::Machine(_) => false,
+                Row::Extensions | Row::Machine(_) => false,
             })
     }
 
@@ -159,6 +177,13 @@ impl Model {
             Row::Process(MACHINE) if self.live => return vec![Row::Machine(CONTAINERS)],
             Row::Machine(_) if !self.live => return vec![Row::Process(MACHINE)],
             _ => {}
+        }
+        if let Row::Group(_) | Row::Project(_) = row {
+            let mut processes = self.processes.iter();
+            let inside = processes.find(|process| {
+                Row::Group(process.group) == row || project_row(process) == Some(row)
+            });
+            return inside.map_or_else(Vec::new, |process| self.extensions_of(process));
         }
         let process = match row {
             Row::Container(id) if self.live => self.process(id as pid_t),
@@ -169,8 +194,15 @@ impl Model {
             .map_or_else(Vec::new, |process| {
                 let holder = process.holder.map(Row::Holder);
                 let holder = holder.filter(|_| process.group != CONTAINERS);
-                holder.into_iter().chain(project_row(process)).collect()
+                let place = holder.into_iter().chain(project_row(process));
+                place.chain(self.extensions_of(process)).collect()
             })
+    }
+
+    /// The row of the apps with only extensions, if `process` is shown in it.
+    fn extensions_of(&self, process: &Process) -> Vec<Row> {
+        let inside = self.hidden != Some(process.group) && self.extensions.contains(&process.group);
+        inside.then_some(Row::Extensions).into_iter().collect()
     }
 }
 
@@ -269,7 +301,7 @@ fn disturb(model: &mut Model, next_id: &mut pid_t, random: &mut Random) {
     for _ in 0..=random.below(3) {
         let count = model.processes.len();
         let at = random.below(count.max(1));
-        match if count > 60 { 2 } else { random.below(9) } {
+        match if count > 60 { 2 } else { random.below(10) } {
             // One starts, on its own or from another.
             0 | 1 => {
                 *next_id += 1;
@@ -344,6 +376,16 @@ fn disturb(model: &mut Model, next_id: &mut pid_t, random: &mut Random) {
                     model
                         .processes
                         .swap(random.below(count), random.below(count));
+                }
+            }
+            // An app opens, or closes and leaves its extensions.
+            9 => {
+                let group = 1 + random.below(2) as u64;
+                match model.extensions.iter().position(|&other| other == group) {
+                    Some(index) => {
+                        model.extensions.remove(index);
+                    }
+                    None => model.extensions.push(group),
                 }
             }
             // The engine answers, or stops answering.
@@ -500,7 +542,10 @@ fn search(source: &Source, found: &Process, before: &[Row], context: &str) {
     outline::sync(source);
     let itself = |row: Row| row.pid() == Some(found.pid) || row == Row::Container(found.pid as u64);
     outline::expand_matches(source, &|row| !itself(row));
-    let mut wanted = vec![Row::Group(found.group)];
+    let mut wanted = vec![source.ivars().model.borrow().top_row(found.group)];
+    if wanted[0] == Row::Extensions {
+        wanted.push(Row::Group(found.group));
+    }
     wanted.extend(project_row(found));
     wanted.extend(
         found
@@ -658,6 +703,69 @@ fn moves_into_closed_rows(mtm: MainThreadMarker) {
     );
 }
 
+/// An app closes and leaves its extensions, and opens again: its row goes into
+/// the row of such apps and back, with what is open in it.
+fn apps_move_with_their_extensions(mtm: MainThreadMarker) {
+    let (source, _scroll, _window) = new_table(mtm);
+    let of = |pid, group| Process {
+        pid,
+        group,
+        project: None,
+        holder: None,
+    };
+    {
+        let mut model = source.ivars().model.borrow_mut();
+        model.processes = vec![of(10, 1), of(20, 2)];
+        model.extensions = vec![2];
+    }
+    outline::sync(&*source);
+    let (all, app, other) = (Row::Extensions, Row::Group(1), Row::Group(2));
+    let (process, inside) = (Row::Process(10), Row::Process(20));
+    let view = source.outline();
+    assert_eq!(rows_of(view), [app, all], "it starts closed");
+    set_open(&source, app, true);
+    let close = |model: &mut Model| model.extensions = vec![1, 2];
+    let open = |model: &mut Model| model.extensions = vec![2];
+
+    // Into the closed row, which stands for the app and for what is in it.
+    refresh(&source, app, close, &[all], all);
+    refresh(&source, all, open, &[app, process, all], all);
+    refresh(&source, process, close, &[all], all);
+
+    // Into the open one and back.
+    set_open(&source, all, true);
+    assert_eq!(rows_of(view), [all, app, process, other]);
+    let home = [app, process, all, other];
+    refresh(&source, app, open, &home, app);
+    refresh(&source, app, close, &[all, app, process, other], app);
+    refresh(&source, process, open, &home, process);
+    refresh(
+        &source,
+        process,
+        close,
+        &[all, app, process, other],
+        process,
+    );
+
+    // With none left the row goes, and comes back as it was.
+    let none = |model: &mut Model| model.extensions.clear();
+    refresh(&source, app, none, &[app, process, other], app);
+    refresh(&source, app, close, &[all, app, process, other], app);
+
+    // An app that is picked elsewhere is found in the closed row.
+    set_open(&source, all, false);
+    assert!(outline::reveal(&*source, other));
+    assert_eq!(outline::selected_row(view), Some(other));
+    assert_eq!(rows_of(view), [all, app, process, other]);
+    // One that a search leaves out opens nothing.
+    set_open(&source, all, false);
+    source.ivars().model.borrow_mut().hidden = Some(2);
+    outline::sync(&*source);
+    assert!(!outline::reveal(&*source, other));
+    assert_eq!(rows_of(view), [all]);
+    assert!(!outline::reveal(&*source, inside));
+}
+
 /// An open and selected holder goes back and forth between two projects, the
 /// other open or closed.
 fn moves_between_projects(mtm: MainThreadMarker, other_open: bool) {
@@ -745,6 +853,7 @@ fn main() {
         .setActivationPolicy(NSApplicationActivationPolicy::Prohibited);
     objc2::rc::autoreleasepool(|_| {
         moves_into_closed_rows(mtm);
+        apps_move_with_their_extensions(mtm);
         moves_between_projects(mtm, true);
         moves_between_projects(mtm, false);
         a_search_drops_the_selection(mtm);

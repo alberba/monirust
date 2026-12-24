@@ -47,6 +47,8 @@ fn name_in(state: &State, row: Row) -> Option<String> {
             .group(id)
             .filter(|group| group.kind() != Kind::System)
             .map(|group| group.name.to_string()),
+        // It is no app to search for.
+        Row::Extensions => None,
         // The name of a project or a container is private: it is never sent.
         Row::Project(_) | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => None,
         Row::Process(pid) | Row::Holder(pid) => state
@@ -147,6 +149,7 @@ mod tests {
         assert_eq!(name_in(&state, Row::Stack(stack)), None);
         assert_eq!(name_in(&state, Row::Container(container)), None);
         assert_eq!(name_in(&state, Row::Machine(1)), None);
+        assert_eq!(name_in(&state, Row::Extensions), None);
     }
 
     #[test]

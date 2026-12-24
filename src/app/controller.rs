@@ -26,7 +26,7 @@ use monirust::history::Timeline;
 use monirust::known::Known;
 use monirust::lang::Text;
 use monirust::monitor::{
-    Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary,
+    Filter, GroupFigures, GroupId, Hidden, Member, Monitor, Needs, Sort, Summary, TopRow,
 };
 use monirust::peaks::{Moment, Top};
 use monirust::sys::{self, Identity, MemoryStats};
@@ -129,6 +129,8 @@ enum IconKey {
     Area,
     /// One shared icon for command-line programs.
     Executable,
+    /// That of the row of apps with only extensions running.
+    Extensions,
 }
 
 pub struct State {
@@ -140,6 +142,8 @@ pub struct State {
     view_index: usize,
     sort: Sort,
     filter: Filter,
+    /// The filter that leaves nothing out.
+    everything: Filter,
     pub hidden: Hidden,
     shown: HashMap<Row, Shown>,
     icons: HashMap<IconKey, Retained<NSImage>>,
@@ -192,6 +196,7 @@ impl State {
             view_index: 0,
             sort: Sort::default(),
             filter: Filter::default(),
+            everything: Filter::default(),
             hidden,
             shown: HashMap::new(),
             icons: HashMap::new(),
@@ -223,6 +228,43 @@ impl State {
         self.open_machine()
             .is_some_and(|machine| machine.group == id)
             && self.containers.any_matches(&self.filter)
+    }
+
+    /// The group that `row` is or is in, if it is about apps or processes.
+    fn group_of(&self, row: Row) -> Option<GroupId> {
+        match row {
+            Row::Group(id) => Some(id),
+            Row::Project(id) => Some(self.monitor.project(id)?.group),
+            Row::Process(pid) | Row::Holder(pid) => Some(self.monitor.process(pid)?.group),
+            Row::Extensions | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => None,
+        }
+    }
+
+    /// Whether `row` is, or is in, an app of which only extensions are running.
+    fn in_extensions(&self, row: Row) -> bool {
+        self.group_of(row)
+            .and_then(|id| self.monitor.group(id))
+            .is_some_and(|group| group.only_extensions)
+    }
+
+    /// What the search asks of `row`: nothing if it is in the row of the apps
+    /// with only extensions running and that one is found by its own name.
+    fn filter_of(&self, row: Row) -> &Filter {
+        if self.filter.matches(texts::EXTENSIONS.get()) && self.in_extensions(row) {
+            &self.everything
+        } else {
+            &self.filter
+        }
+    }
+
+    /// Whether the table has `row`, of an app, a project or a process, in
+    /// sight or not.
+    fn shows(&self, row: Row) -> bool {
+        let filter = self.filter_of(row);
+        match row {
+            Row::Process(pid) | Row::Holder(pid) => self.monitor.shows(pid, filter, self.hidden),
+            _ => self.figures(row).is_some(),
+        }
     }
 
     pub fn is_searching(&self) -> bool {
@@ -280,17 +322,32 @@ impl State {
     /// Fills `rows` with what the outline should show under `parent`, or at
     /// the top level.
     fn wanted_rows(&self, parent: Option<Row>, rows: &mut Vec<Row>) {
-        let (monitor, sort, filter, hidden) = (&self.monitor, self.sort, &self.filter, self.hidden);
+        let (monitor, sort, hidden) = (&self.monitor, self.sort, self.hidden);
+        let filter = parent.map_or(&self.filter, |parent| self.filter_of(parent));
         rows.clear();
         match parent {
             None => {
-                let mut groups = Vec::new();
+                let mut top = Vec::new();
                 let also = self
                     .machine
                     .map(|machine| machine.group)
                     .filter(|&id| self.finds_containers(id));
-                monitor.visible_groups_and(also, sort, filter, hidden, &mut groups);
-                rows.extend(groups.into_iter().map(Row::Group));
+                let extensions = texts::EXTENSIONS.get();
+                monitor.visible_top(also, extensions, sort, filter, hidden, &mut top);
+                rows.extend(top.into_iter().map(|row| match row {
+                    TopRow::Group(id) => Row::Group(id),
+                    TopRow::Extensions => Row::Extensions,
+                }));
+            }
+            Some(Row::Extensions) => {
+                let filter = if filter.matches(texts::EXTENSIONS.get()) {
+                    &self.everything
+                } else {
+                    filter
+                };
+                let mut apps = Vec::new();
+                monitor.visible_extension_apps(sort, filter, hidden, &mut apps);
+                rows.extend(apps.into_iter().map(Row::Group));
             }
             Some(Row::Group(id)) => {
                 if let Some(machine) = self.open_machine().filter(|m| m.group == id) {
@@ -335,10 +392,12 @@ impl State {
 
     /// Whether the search shows `row` only for some of what it holds.
     fn shown_partly(&self, row: Row) -> bool {
+        let filter = self.filter_of(row);
         !match row {
-            Row::Group(id) => self.monitor.group_name_matches(id, &self.filter),
-            Row::Project(id) => self.monitor.project_name_matches(id, &self.filter),
-            Row::Holder(pid) => self.monitor.process_name_matches(pid, &self.filter),
+            Row::Extensions => filter.matches(texts::EXTENSIONS.get()),
+            Row::Group(id) => self.monitor.group_name_matches(id, filter),
+            Row::Project(id) => self.monitor.project_name_matches(id, filter),
+            Row::Holder(pid) => self.monitor.process_name_matches(pid, filter),
             Row::Stack(id) => {
                 self.containers.stack_matches(id, &self.filter)
                     || self.machine.is_some_and(|machine| {
@@ -351,17 +410,17 @@ impl State {
 
     /// Figures of a row that sums others.
     fn figures(&self, row: Row) -> Option<GroupFigures> {
+        let filter = self.filter_of(row);
         match row {
+            Row::Extensions => self.monitor.extension_figures(self.hidden),
             Row::Group(id) if self.finds_containers(id) => {
                 self.monitor
                     .visible_group_figures(id, &Filter::default(), self.hidden)
             }
-            Row::Group(id) => self
-                .monitor
-                .visible_group_figures(id, &self.filter, self.hidden),
+            Row::Group(id) => self.monitor.visible_group_figures(id, filter, self.hidden),
             Row::Project(id) => self
                 .monitor
-                .visible_project_figures(id, &self.filter, self.hidden),
+                .visible_project_figures(id, filter, self.hidden),
             Row::Holder(pid) => self.monitor.visible_held_figures(pid, self.hidden),
             Row::Process(_) | Row::Stack(_) | Row::Container(_) | Row::Machine(_) => None,
         }
@@ -397,6 +456,7 @@ impl State {
                 Some(format!("{}\n{}", reading.name, reading.image))
             }
             Row::Machine(_) => Some(texts::VIRTUAL_MACHINE_IS.to_string()),
+            Row::Extensions => Some(texts::EXTENSIONS_ARE.to_string()),
             Row::Group(_) => None,
         };
         if !row.opens() || matches!(row, Row::Stack(_)) {
@@ -464,36 +524,38 @@ impl State {
                     ..Shown::default()
                 }
             }
-            Row::Group(_) | Row::Project(_) | Row::Holder(_) => match self.figures(row) {
-                Some(figures) => Shown {
-                    cpu: figures.readable_cpu().map(Cpu::new),
-                    cpu_time: figures.readable_cpu_time().map(CpuTime::new),
-                    threads: figures.readable_threads(),
-                    memory: figures.readable_memory().map(Memory::new),
-                    compressed: figures.readable_compressed().map(Memory::new),
-                    bytes_written: figures.readable_bytes_written().map(Memory::new),
-                    bytes_read: figures.readable_bytes_read().map(Memory::new),
-                    write_rate: figures.readable_write_rate().map(Rate::new),
-                    read_rate: figures.readable_read_rate().map(Rate::new),
-                    sent_bytes: figures.readable_network_sent().map(Memory::new),
-                    received_bytes: figures.readable_network_received().map(Memory::new),
-                    sent_rate: figures.readable_network_sent_rate().map(Rate::new),
-                    received_rate: figures.readable_network_received_rate().map(Rate::new),
-                    power: figures.readable_power().map(Power::new),
-                    preventing_sleep: figures.preventing_sleep,
-                    gpu: figures.readable_gpu().map(Cpu::new),
-                    gpu_time: figures.readable_gpu_time().map(CpuTime::new),
-                    count: figures.members,
-                    name: match row {
-                        Row::Project(id) => {
-                            hash(&self.monitor.project(id).map(|project| &project.name))
-                        }
-                        _ => 0,
+            Row::Extensions | Row::Group(_) | Row::Project(_) | Row::Holder(_) => {
+                match self.figures(row) {
+                    Some(figures) => Shown {
+                        cpu: figures.readable_cpu().map(Cpu::new),
+                        cpu_time: figures.readable_cpu_time().map(CpuTime::new),
+                        threads: figures.readable_threads(),
+                        memory: figures.readable_memory().map(Memory::new),
+                        compressed: figures.readable_compressed().map(Memory::new),
+                        bytes_written: figures.readable_bytes_written().map(Memory::new),
+                        bytes_read: figures.readable_bytes_read().map(Memory::new),
+                        write_rate: figures.readable_write_rate().map(Rate::new),
+                        read_rate: figures.readable_read_rate().map(Rate::new),
+                        sent_bytes: figures.readable_network_sent().map(Memory::new),
+                        received_bytes: figures.readable_network_received().map(Memory::new),
+                        sent_rate: figures.readable_network_sent_rate().map(Rate::new),
+                        received_rate: figures.readable_network_received_rate().map(Rate::new),
+                        power: figures.readable_power().map(Power::new),
+                        preventing_sleep: figures.preventing_sleep,
+                        gpu: figures.readable_gpu().map(Cpu::new),
+                        gpu_time: figures.readable_gpu_time().map(CpuTime::new),
+                        count: figures.members,
+                        name: match row {
+                            Row::Project(id) => {
+                                hash(&self.monitor.project(id).map(|project| &project.name))
+                            }
+                            _ => 0,
+                        },
+                        ..Shown::default()
                     },
-                    ..Shown::default()
-                },
-                None => Shown::default(),
-            },
+                    None => Shown::default(),
+                }
+            }
             Row::Process(pid) => match self.monitor.process(pid) {
                 Some(process) => Shown {
                     cpu: process.cpu.map(Cpu::new),
@@ -529,6 +591,7 @@ impl State {
         let out = &mut self.text;
         match col {
             Col::Name => match row {
+                Row::Extensions => out.push_str(texts::EXTENSIONS.get()),
                 Row::Group(id) => {
                     if let Some(group) = self.monitor.group(id) {
                         out.push_str(&group.name);
@@ -711,14 +774,19 @@ impl State {
     fn icon(&mut self, row: Row) -> Option<Retained<NSImage>> {
         let id = match row {
             Row::Group(id) => id,
-            Row::Project(_) | Row::Stack(_) => {
+            Row::Extensions | Row::Project(_) | Row::Stack(_) => {
                 let area = match row {
                     Row::Project(id) => self.monitor.project(id)?.area(),
                     _ => None,
                 };
-                let (key, symbol, description) = match area {
-                    Some(_) => (IconKey::Area, ns_string!("square.grid.2x2"), texts::AREA),
-                    None => (IconKey::Project, ns_string!("folder"), texts::PROJECT),
+                let (key, symbol, description) = match (row, area) {
+                    (Row::Extensions, _) => (
+                        IconKey::Extensions,
+                        ns_string!("puzzlepiece.extension"),
+                        texts::APP_GROUP,
+                    ),
+                    (_, Some(_)) => (IconKey::Area, ns_string!("square.grid.2x2"), texts::AREA),
+                    (_, None) => (IconKey::Project, ns_string!("folder"), texts::PROJECT),
                 };
                 if let Some(icon) = self.icons.get(&key) {
                     return Some(icon.clone());
@@ -764,7 +832,7 @@ impl State {
         self.shown.retain(|row, _| exists(row));
         self.icons.retain(|key, _| match *key {
             IconKey::Group(id) => monitor.group(id).is_some(),
-            IconKey::Executable | IconKey::Project | IconKey::Area => true,
+            IconKey::Executable | IconKey::Project | IconKey::Area | IconKey::Extensions => true,
         });
     }
 }
@@ -772,6 +840,7 @@ impl State {
 /// Whether `row` still stands for something.
 fn exists(monitor: &Monitor, containers: &Tracker, machine: Option<Machine>, row: Row) -> bool {
     match row {
+        Row::Extensions => monitor.groups().any(|group| group.only_extensions),
         Row::Group(id) => monitor.group(id).is_some(),
         Row::Project(id) => monitor.project(id).is_some(),
         Row::Process(pid) | Row::Holder(pid) => monitor.process(pid).is_some(),
@@ -1821,7 +1890,8 @@ impl Controller {
             self.ivars()
                 .tree
                 .borrow_mut()
-                .prune(|row| state.exists(row));
+                // Open or not, that row comes back as it was left.
+                .prune(|row| row == Row::Extensions || state.exists(row));
             drop(state);
             let samples = self.ivars().samples.get() + 1;
             self.ivars().samples.set(samples);
@@ -2635,11 +2705,16 @@ impl outline::Host for Controller {
         }
         let place = row
             .pid()
-            .and_then(|pid| state.monitor.place(pid, &state.filter, state.hidden));
-        place.map_or_else(Vec::new, |(project, holder)| {
-            let holder = holder.map(Row::Holder);
-            holder.into_iter().chain([Row::Project(project)]).collect()
-        })
+            .and_then(|pid| state.monitor.place(pid, state.filter_of(row), state.hidden));
+        let mut rows = Vec::new();
+        if let Some((project, holder)) = place {
+            rows.extend(holder.map(Row::Holder));
+            rows.push(Row::Project(project));
+        }
+        if state.in_extensions(row) && state.shows(row) {
+            rows.push(Row::Extensions);
+        }
+        rows
     }
 }
 
@@ -2754,7 +2829,31 @@ mod tests {
 
     use monirust::containers::{Reading, Usage};
 
+    use super::super::rows::Row;
     use super::{State, process_tooltip, shown_age};
+
+    #[test]
+    fn the_row_of_extensions_says_that_its_apps_are_not_open() {
+        let mut state = State::new();
+        for (language, name, tip) in [
+            (
+                Lang::En,
+                "Widgets and Extensions",
+                "Apps that are not open:",
+            ),
+            (
+                Lang::Es,
+                "Widgets y extensiones",
+                "Apps que no están abiertas:",
+            ),
+        ] {
+            lang::with(language, || {
+                state.write_text(Row::Extensions, super::Col::Name);
+                assert_eq!(state.text, name);
+                assert!(state.tooltip(Row::Extensions).unwrap().starts_with(tip));
+            });
+        }
+    }
 
     #[test]
     fn a_search_finds_containers_only_while_their_row_is_open() {

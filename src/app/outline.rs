@@ -73,8 +73,8 @@ pub trait Host {
     fn tree(&self) -> &RefCell<Tree>;
     /// Fills `out` with the rows to show under `parent`, or at the top level.
     fn wanted(&self, parent: Option<Row>, out: &mut Vec<Row>);
-    /// The rows that now hold the process of `row`, nearest first; none if
-    /// the table does not show it.
+    /// The rows that `row`, or its process, is now inside, nearest first and
+    /// without its app; none if the table does not show it.
     fn holders(&self, row: Row) -> Vec<Row>;
 }
 
@@ -126,13 +126,19 @@ pub fn sync(host: &impl Host) -> usize {
         .map(|scroll| scroll.contentView());
     let scrolled = clip.as_ref().map(|clip| clip.bounds());
     let mut steps = Steps::default();
+
+    // Nothing is ever in two places at once: AppKit does not promise that an
+    // item may have two parents, even for a moment. So an app that opens leaves
+    // the row of extensions before it goes to the top level.
+    let extensions = Row::Extensions;
+    if host.tree().borrow().children.contains_key(&extensions) {
+        sync_children(host, Some(extensions), true, &mut steps);
+    }
     sync_children(host, None, false, &mut steps);
 
-    // Children the outline has loaded, in two passes: all removals first, so
+    // Children the outline has loaded, in two passes: all removals first, for
     // a process that moves to another parent (a reused pid, an `exec`, a
-    // change of folder, a parent that exits) is never in two places at once.
-    // The tests also pass without the first pass, but AppKit does not promise
-    // that an item may have two parents, even for a moment.
+    // change of folder, a parent that exits).
     // The outermost rows go first: removing a row unloads what is inside.
     let mut loaded: Vec<Row> = host.tree().borrow().children.keys().copied().collect();
     loaded.sort_by_key(|row| row.level());
@@ -205,10 +211,11 @@ fn sync_children(host: &impl Host, parent: Option<Row>, removals_only: bool, ste
         {
             let mut guard = host.tree().borrow_mut();
             let tree = &mut *guard;
-            if let Op::Insert(_, row) = op
-                && tree.open.contains(&row)
-            {
-                steps.reopen.push(row);
+            if let Op::Insert(_, row) = op {
+                debug_assert!(!tree.has(row), "{row:?}");
+                if tree.open.contains(&row) {
+                    steps.reopen.push(row);
+                }
             }
             match parent {
                 None => op.apply(&mut tree.root),
@@ -385,9 +392,14 @@ fn select_row(host: &impl Host, row: Row) -> bool {
     index >= 0
 }
 
-/// Selects `row` and scrolls to it, if the outline shows it; returns whether
-/// it does.
+/// Selects the `row` of an app and scrolls to it, opening the row it is
+/// inside, if any. Returns whether the table shows it.
 pub fn reveal(host: &impl Host, row: Row) -> bool {
+    for holder in host.holders(row).into_iter().rev() {
+        if !is_expanded(host, holder) {
+            set_open(host, holder, true);
+        }
+    }
     let shown = select_row(host, row);
     if shown {
         let outline = host.outline();
@@ -422,13 +434,13 @@ fn parents(host: &impl Host, row: Row) -> Vec<Row> {
     let mut rows = Vec::new();
     // SAFETY: the item is a row of this outline.
     while let Some(parent) = unsafe { host.outline().parentForItem(Some(&item)) } {
-        match Row::from_item(&parent) {
-            Some(row @ (Row::Project(_) | Row::Holder(_) | Row::Stack(_))) => {
-                rows.push(row);
-                item = host.tree().borrow_mut().item(row);
-            }
-            _ => break,
+        let Some(row) = Row::from_item(&parent) else {
+            break;
+        };
+        if !matches!(row, Row::Group(_)) {
+            rows.push(row);
         }
+        item = host.tree().borrow_mut().item(row);
     }
     rows
 }

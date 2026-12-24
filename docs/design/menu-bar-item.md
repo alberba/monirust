@@ -6,9 +6,9 @@ Off by default. View › Show in Menu Bar puts it on, with a checkmark, and it i
 
 A native `NSMenu`, from top to bottom: CPU and Memory; "Using the Most CPU" over three apps; Open monirust and Remove from the Menu Bar; Quit monirust (⌘Q). Names are on the left, and figures on the right in monospaced digits. They end at a fixed tab stop and a long name is cut with "…", so the width never changes. CPU and Memory are there to be read: they cannot be picked, but are not dimmed.
 
-- **Same meaning as the window:** CPU is user plus system of the whole machine, as in its graph. The apps are the top rows of the table, with their names and sums, where 100 % is one core. The hide options leave out what they leave out of the table; the search does not count.
+- **Same meaning as the window:** CPU is user plus system of the whole machine, as in its graph. The apps are those of the table, with their names and sums, one by one also when they are in Widgets and Extensions, where 100 % is one core. The hide options leave out what they leave out of the table; the search does not count.
 - **"—":** the CPU figures and the apps show it until there are two readings, about a second after opening, or until the window's next sample. Figures from the last time the menu was open are never shown. Memory needs one reading, so it is there at once.
-- **Picking an app** brings the window back in the view it was in, as every view has every app, with that row selected and in sight. A search that leaves it out is cleared. If the app has quit, only the window comes back.
+- **Picking an app** brings the window back in the view it was in, as every view has every app, with that row selected and in sight, for which Widgets and Extensions opens if it is there. A search that leaves it out is cleared. If the app has quit, only the window comes back.
 
 ## What it reads
 

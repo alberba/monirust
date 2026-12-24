@@ -39,6 +39,8 @@ modules! {
     "../src/app/window.rs" window;
 }
 
+use std::fs;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -438,6 +440,141 @@ fn the_menu_shares_the_sample_of_the_window() {
     let_go(&controller);
 }
 
+/// An invented app, in a folder of its own that goes with it.
+struct Bundle {
+    folder: PathBuf,
+    name: String,
+}
+
+impl Bundle {
+    const MAIN: &str = "Contents/MacOS/Lamps";
+    const WIDGET: &str = "Contents/PlugIns/LampsWidget.appex/Contents/MacOS/LampsWidget";
+
+    fn new() -> Self {
+        let name = format!("Lamps {}", std::process::id());
+        let folder = std::env::temp_dir().join(format!("monirust-window-{}", std::process::id()));
+        let bundle = Bundle { folder, name };
+        fs::create_dir_all(&bundle.folder).unwrap();
+        // A copy of a program of macOS only runs if it is signed again. It is
+        // signed out of the bundle, which has nothing else that codesign wants.
+        let program = bundle.folder.join("sleep");
+        fs::copy("/bin/sleep", &program).unwrap();
+        let mut codesign = Command::new("/usr/bin/codesign");
+        codesign.args(["--force", "--sign", "-"]).arg(&program);
+        codesign.stdout(Stdio::null()).stderr(Stdio::null());
+        // No other test runs in this program, whose pipes it could inherit.
+        #[allow(clippy::disallowed_methods)]
+        let signed = codesign.status().unwrap();
+        assert!(signed.success());
+        for path in [Self::MAIN, Self::WIDGET] {
+            let path = bundle.path(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::copy(&program, path).unwrap();
+        }
+        bundle
+    }
+
+    fn path(&self, inside: &str) -> PathBuf {
+        self.folder.join(format!("{}.app", self.name)).join(inside)
+    }
+
+    fn start(&self, program: &str) -> Throwaway {
+        let mut command = Command::new(self.path(program));
+        command.arg("120").stdin(Stdio::null());
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+        // As above.
+        #[allow(clippy::disallowed_methods)]
+        Throwaway(command.spawn().unwrap())
+    }
+}
+
+impl Drop for Bundle {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn shown_rows(controller: &Controller) -> Vec<Row> {
+    let table = &controller.ui().outline;
+    (0..table.numberOfRows())
+        .filter_map(|row| Row::from_item(&*table.itemAtRow(row)?))
+        .collect()
+}
+
+/// An app of which only a widget runs is in the row of such apps, where the
+/// menu bar item finds it, and leaves it while the app is open.
+fn apps_with_only_extensions_have_their_row() {
+    let bundle = Bundle::new();
+    let widget = bundle.start(Bundle::WIDGET);
+    let controller = sampled("all");
+    let ui = controller.ui();
+    ui.window.setAlphaValue(0.0);
+    let app = || {
+        let state = controller.state();
+        let mut groups = state.monitor.groups();
+        let group = groups.find(|group| *group.name == *bundle.name)?;
+        Some((group.id, group.only_extensions, group.members.len()))
+    };
+    let refresh_until = |what, wanted: &dyn Fn(Option<(u64, bool, usize)>) -> bool| {
+        wait_until(what, || {
+            controller.refresh();
+            wanted(app())
+        });
+    };
+    refresh_until("the widget is not seen", &|app| app.is_some());
+    let (id, only_extensions, _) = app().unwrap();
+    assert!(only_extensions);
+    let app_row = Row::Group(id);
+    let shown = || shown_rows(&controller);
+    let selected = || outline::selected_row(&ui.outline);
+    let at = |row| shown().iter().position(|&shown| shown == row);
+    assert!(shown().contains(&Row::Extensions) && !shown().contains(&app_row));
+
+    // As picked in the menu bar item.
+    controller.show_app(id);
+    assert!(selected() == Some(app_row), "it is not found in its row");
+    assert!(quit::can_quit(&controller), "it keeps its commands");
+
+    // The app opens and closes.
+    let main = bundle.start(Bundle::MAIN);
+    refresh_until("the app is not seen to open", &|app| {
+        app.is_some_and(|app| app.2 == 2)
+    });
+    assert!(app() == Some((id, false, 2)));
+    let level = |row| ui.outline.levelForRow(at(row).unwrap() as isize);
+    assert!(level(app_row) == 0 && selected() == Some(app_row));
+    drop(main);
+    refresh_until("the app is not seen to close", &|app| {
+        app.is_some_and(|app| app.2 == 1)
+    });
+    assert!(app() == Some((id, true, 1)));
+    assert!(level(app_row) == 1 && selected() == Some(app_row));
+
+    // The search opens the row, or finds it by its own name with all it has.
+    controller.apply_search(&bundle.name);
+    assert!(shown() == [Row::Extensions, app_row]);
+    controller.apply_search(texts::EXTENSIONS.get());
+    assert!(shown().contains(&app_row));
+    // SAFETY: the row is one of this outline.
+    unsafe {
+        let item = ui.outline.itemAtRow(at(app_row).unwrap() as isize);
+        ui.outline.expandItem(item.as_deref());
+    }
+    assert!(shown().contains(&Row::Process(widget.0.id() as i32)));
+    controller.apply_search("");
+
+    // The row itself is no app.
+    let index = NSIndexSet::indexSetWithIndex(at(Row::Extensions).unwrap());
+    ui.outline
+        .selectRowIndexes_byExtendingSelection(&index, false);
+    assert!(!quit::can_quit(&controller) && !reopen::can_reopen(&controller));
+    assert!(web::row_name(&controller, Row::Extensions).is_none());
+    assert!(info::can_open_selected(&controller));
+
+    ui.window.orderOut(None);
+    let_go(&controller);
+}
+
 /// The view selector leaves room for the other items of the toolbar at the
 /// default width of the window, in every language, also while the button of the
 /// abandoned processes is there. At the minimum width macOS
@@ -504,6 +641,7 @@ fn main() {
     quitting_during_a_stop_brings_the_window_back(&controller);
     controller.set_menu_bar(false, false);
     the_menu_shares_the_sample_of_the_window();
+    apps_with_only_extensions_have_their_row();
 
     // Another view brings its own graph.
     let cpu = VIEWS.iter().find(|view| view.key == "cpu").unwrap();

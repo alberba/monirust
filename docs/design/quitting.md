@@ -2,7 +2,7 @@
 
 ## Quit button and command
 
-SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group or project with at least one such process. The **macOS** group can never be quit as a whole, nor an area of it: it contains `loginwindow`, and quitting it would log the user out.
+SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q) and the row's context menu. Enabled only when the selected row is a process of the current user, or a group or project with at least one such process. The **macOS** group can never be quit as a whole, nor an area of it: it contains `loginwindow`, and quitting it would log the user out. Nor can **Widgets and Extensions**, whose apps have nothing else in common; each one inside can.
 
 ## Confirmation sheet
 
@@ -16,7 +16,7 @@ SF Symbol `xmark.octagon`, label "Quit". Also View › Quit Process… (⌥⌘Q)
 
 ## Quit and Reopen
 
-View › Quit and Reopen…, below Quit Process…, and the same place in the row's context menu; no shortcut and no toolbar button. Like the Quit command it keeps its title and is disabled where it does not apply. Enabled only on an app row whose bundle exists (in a folder macOS guards or on another volume the disk is not read, and opening it reports a missing one) and which has exactly one main process, of the current user, that is a regular app (one with a Dock icon). Any other app could only be stopped with a signal, which would not let it ask about unsaved changes. Never on a process, a project, the **macOS** group, monirust itself, Finder or anything else under `/System/Library/`, an app that launchd runs as one of its own jobs (it may start it again), an app running from an App Translocation path, or an app open several times, as the row does not say which copy is meant.
+View › Quit and Reopen…, below Quit Process…, and the same place in the row's context menu; no shortcut and no toolbar button. Like the Quit command it keeps its title and is disabled where it does not apply. Enabled only on an app row whose bundle exists (in a folder macOS guards or on another volume the disk is not read, and opening it reports a missing one) and which has exactly one main process, of the current user, that is a regular app (one with a Dock icon). Any other app could only be stopped with a signal, which would not let it ask about unsaved changes. Never on a process, a project, the **macOS** group, **Widgets and Extensions**, monirust itself, Finder or anything else under `/System/Library/`, an app that launchd runs as one of its own jobs (it may start it again), an app running from an App Translocation path, or an app open several times, as the row does not say which copy is meant.
 
 - **Confirmation:** `NSAlert` sheet, warning style: `Quit “Safari” and open it again?`. Buttons: **Quit and Reopen** (default, Return), **Cancel** (Escape). There is no Force Quit here, nor in anything that follows. The body says that the app can ask about unsaved changes and what happens if it stays open.
 - **Wait:** only the main process is asked to quit, after its identity is checked again. monirust looks four times a second whether that same process is still there, and for at most 30 seconds, counting time asleep: enough to shut down a large app or answer a question, and short enough that the app coming back is no surprise. The window stays usable. Meanwhile Quit and Reopen and Language are disabled.
