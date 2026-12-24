@@ -266,10 +266,14 @@ fn homes(home: &str, mounts: &[String]) -> Vec<String> {
 /// before anything on another volume or in a private folder, so unlike
 /// `fs::canonicalize` it never waits for a server or asks the user for access.
 ///
+/// `Ok` has the very path that was walked, or the kernel's own name for what is
+/// there: never one rewritten as text, which nobody would have looked at.
+///
 /// `Err` when it stopped, also where it cannot tell what comes next: a link
 /// that cannot be read, more of them than the kernel follows, or `..` in the
-/// data volume. It has the rest as written, with `..` removed as text, so it no
-/// longer shows what the path goes through: it is never a path to open.
+/// data volume; and when what it reached has no name outside that volume. It
+/// has the rest as written, with `..` removed as text, so it no longer shows
+/// what the path goes through: it is never a path to open.
 fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<String, String> {
     let mut real = String::from("/");
     let mut rest = path.to_owned();
@@ -279,9 +283,15 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
         rest = rest.trim_start_matches('/').to_owned();
         let (name, after) = rest.split_once('/').unwrap_or((&rest, ""));
         if name.is_empty() {
-            // A name can be written in more than one Unicode form.
+            // A name can be written in more than one Unicode form. This also
+            // gives the plain name of what the data volume shares with `/`.
             let real = sys::path_on_disk(&real).unwrap_or(real);
-            return Ok(without_data_volume(&real).to_owned());
+            // The rest is missing or only there: without the prefix it would
+            // be another path, which can go through links nobody looked at.
+            if below(&real, sys::DATA_VOLUME).is_some() {
+                return Err(without_data_volume(&real).to_owned());
+            }
+            return Ok(real);
         }
         let next = resolve(&real, name);
         let stopped = || Err(without_data_volume(&resolve(&next, after)).to_owned());
@@ -1189,6 +1199,60 @@ mod tests {
                 assert_eq!(leads_to_allowed(&path, &[], &[]), cleared, "{path}");
             }
         }
+    }
+
+    #[test]
+    fn what_is_missing_in_the_data_volume_is_not_looked_for_outside() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new();
+        root.repository("home/Documents/in");
+        root.repository("home/code/in");
+        symlink(root.path("home/Documents/in"), root.path("out")).unwrap();
+        symlink(root.path("home/code/in"), root.path("near")).unwrap();
+        let homes = [root.path("home")];
+        // `/var` and `/tmp` are links of the system volume to folders in
+        // `/private`, and the data volume does not have them.
+        let real = root.path("");
+        let short = real.strip_prefix("/private").expect("a temporary folder");
+        let data = sys::DATA_VOLUME;
+        let mut finder = Finder {
+            homes: homes.to_vec(),
+            ..Finder::default()
+        };
+        let mut check = |number: usize, path: &str, cleared: bool| {
+            let found = finder.find_written(path, 1);
+            assert_eq!(matches!(found, Found::Repository(..)), cleared, "{path}");
+            let git_dir = format!("{path}/.git");
+            let head = read_head(&git_dir, &homes, &[]);
+            assert_eq!(head.is_some(), cleared, "{path}");
+            // The same from the `gitdir:` line of a worktree.
+            let tree = format!("tree{number}");
+            root.file(&format!("{tree}/.git"), &format!("gitdir: {git_dir}\n"));
+            let tree = worktree(&root.path(&tree));
+            assert_eq!(finder.branch(&tree, 1).is_some(), cleared, "{path}");
+        };
+        let lower = data.to_lowercase();
+        for (number, (path, cleared)) in [
+            (format!("{short}near"), true),
+            (format!("{data}{real}near"), true),
+            (format!("{short}out"), false),
+            (format!("{data}{real}out"), false),
+            (format!("{data}{short}out"), false),
+            (format!("{lower}{short}out"), false),
+            // Not there, whatever is outside.
+            (format!("{data}{short}near"), false),
+        ]
+        .iter()
+        .enumerate()
+        {
+            check(number, path, *cleared);
+        }
+        // Nor is it when nothing has that name.
+        let missing = format!("{data}/no/one");
+        assert_eq!(
+            without_links(&missing, &homes, &[]),
+            Err("/no/one".to_owned())
+        );
     }
 
     #[test]
