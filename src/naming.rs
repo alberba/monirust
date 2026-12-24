@@ -237,6 +237,21 @@ pub fn is_app_helper(executable: &str, path: &str) -> bool {
     executable.contains("Helper") || path.contains(".app/Contents/Frameworks/")
 }
 
+/// The roles that say more than `Utility`, which adds nothing beside them.
+const CLEAR_ROLES: [&str; 11] = [
+    "GPU",
+    "Renderer",
+    "Network",
+    "Storage",
+    "Audio",
+    "Video Capture",
+    "Tracing",
+    "Plugin",
+    "Zygote",
+    "Crash Handler",
+    "Extension",
+];
+
 /// Our words for what the Chromium-style options of a child say it does.
 fn chromium_roles(args: &[String]) -> Vec<&'static str> {
     let value = |option: &str| args.iter().find_map(|arg| arg.strip_prefix(option));
@@ -275,7 +290,10 @@ fn with_roles(program: &str, roles: &[&str]) -> Option<String> {
         .iter()
         .copied()
         .filter(|role| match inside {
-            Some(inside) => !has_words(inside, role),
+            Some(inside) => {
+                let clear = |role: &&str| has_words(inside, role);
+                !has_words(inside, role) && (*role != "Utility" || !CLEAR_ROLES.iter().any(clear))
+            }
             // Only at the end: `Network Studio Helper` is named after its app.
             None => !ends_in_words(program, role),
         })
@@ -665,6 +683,17 @@ mod tests {
         ] {
             assert_eq!(name(executable, args), None, "{executable}");
         }
+        // `Utility` says less than any other role, but more than none.
+        for role in CLEAR_ROLES {
+            let executable = format!("Acme Helper ({role})");
+            assert_eq!(name(&executable, &["--type=utility"]), None, "{role}");
+        }
+        let utility = ["--type=utility"];
+        check(
+            "Acme Helper (Beta)",
+            &utility,
+            "Acme Helper (Beta, Utility)",
+        );
         // Part of a word, or the name of the app, says no role.
         let gpu = ["--type=gpu-process"];
         check("Acme (GPUs)", &gpu, "Acme (GPUs, GPU)");

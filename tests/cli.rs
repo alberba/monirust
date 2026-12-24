@@ -107,7 +107,7 @@ impl Drop for SleepGuard {
     }
 }
 
-/// A copy of a system program with a unique executable name, so its process group
+/// A copy of a program with a unique executable name, so its process group
 /// cannot collide with other processes on the machine.
 struct Fixture {
     dir: PathBuf,
@@ -117,29 +117,40 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self::copy_of(Path::new("/bin/sleep"))
+        let fixture = Self::copy_of(Path::new("/bin/sleep"));
+        // A moved platform binary is killed unless signed ad hoc again.
+        let signed = output(
+            Command::new("/usr/bin/codesign")
+                .args(["--force", "--sign", "-"])
+                .arg(&fixture.path),
+        );
+        assert!(
+            signed.status.success(),
+            "codesign fixture failed: {:?}: {}",
+            signed.status,
+            stderr(&signed)
+        );
+        fixture
     }
 
+    /// A copy that keeps the signature of `program`: enough for what this
+    /// project builds, not for a program of macOS.
     fn copy_of(program: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = format!("monirust-cli-fixture-{}-{id}", std::process::id());
         let dir = std::env::temp_dir().join(&name);
-        fs::create_dir_all(&dir).expect("create fixture dir");
         let path = dir.join(&name);
-        fs::copy(program, &path).expect("copy fixture program");
-        let mut permissions = fs::metadata(&path).expect("fixture metadata").permissions();
+        // First of all, so that a failure below removes the folder too.
+        let fixture = Fixture { dir, name, path };
+        fs::create_dir_all(&fixture.dir).expect("create fixture dir");
+        fs::copy(program, &fixture.path).expect("copy fixture program");
+        let mut permissions = fs::metadata(&fixture.path)
+            .expect("fixture metadata")
+            .permissions();
         permissions.set_mode(0o755);
-        fs::set_permissions(&path, permissions).expect("make fixture executable");
-        // A moved platform binary is killed unless signed ad hoc again.
-        let status = output(
-            Command::new("/usr/bin/codesign")
-                .args(["--force", "--sign", "-"])
-                .arg(&path),
-        )
-        .status;
-        assert!(status.success(), "codesign fixture failed: {status:?}");
-        Fixture { dir, name, path }
+        fs::set_permissions(&fixture.path, permissions).expect("make fixture executable");
+        fixture
     }
 }
 
@@ -689,30 +700,62 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
     }
 }
 
-/// An invented app, started for real, whose helpers are its own children. They
-/// all end when its input closes.
+/// The invented app of the test below: starts its helpers, which stand beside
+/// it, and stays until its input closes.
+#[test]
+#[ignore = "helper process for the roles test"]
+fn acme_app() {
+    let programs = std::env::current_exe().expect("own path");
+    let mut helpers: Vec<Child> = [
+        (
+            "Acme Helper",
+            &["--type=gpu-process", "--token=hunter2"][..],
+        ),
+        (
+            "Acme Helper",
+            &[
+                "--type=utility",
+                "--utility-sub-type=network.mojom.NetworkService",
+            ],
+        ),
+        ("Acme Helper", &["--type=hunter2"]),
+        ("Acme Helper (Beta)", &["--type=gpu-process"]),
+    ]
+    .into_iter()
+    .map(|(name, args)| {
+        spawn(
+            Command::new(programs.with_file_name(name))
+                .args(["--exact", "acme_helper", "--ignored", "--"])
+                .args(args),
+        )
+    })
+    .collect();
+    for helper in &mut helpers {
+        let _ = helper.wait();
+    }
+}
+
+/// A helper of [`acme_app`]: stays until its input, which is the app's, closes.
+#[test]
+#[ignore = "helper process for the roles test"]
+fn acme_helper() {
+    let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+}
+
+/// Starts [`acme_app`] for real, so that the helpers are its own children. All
+/// are copies of this test program, which needs no signing to run elsewhere.
 #[test]
 fn list_names_each_helper_of_an_app_after_its_role() {
-    // A moved platform binary is killed unless signed ad hoc again.
-    let shell = Fixture::copy_of(Path::new("/bin/bash"));
-    let app = &shell.name;
-    let programs = shell.dir.join(format!("{app}.app/Contents/MacOS"));
+    let program = Fixture::copy_of(&std::env::current_exe().expect("own path"));
+    let app = &program.name;
+    let programs = program.dir.join(format!("{app}.app/Contents/MacOS"));
     fs::create_dir_all(&programs).expect("create fixture app");
     for name in [app, "Acme Helper", "Acme Helper (Beta)"] {
-        fs::copy(&shell.path, programs.join(name)).expect("copy fixture program");
+        fs::copy(&program.path, programs.join(name)).expect("copy fixture program");
     }
-    let start = "cd \"$1\"
-        run() { program=$1; shift; \"./$program\" -c 'read -r _; :' helper \"$@\" <&3 & }
-        exec 3<&0
-        run 'Acme Helper' --type=gpu-process --token=hunter2
-        run 'Acme Helper' --type=utility --utility-sub-type=network.mojom.NetworkService
-        run 'Acme Helper' --type=hunter2
-        run 'Acme Helper (Beta)' --type=gpu-process
-        wait";
     let mut child = spawn(
         Command::new(programs.join(app))
-            .args(["-c", start, app])
-            .arg(&programs)
+            .args(["--exact", "acme_app", "--ignored"])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null()),
