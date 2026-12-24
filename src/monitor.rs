@@ -2593,9 +2593,10 @@ impl Monitor {
     }
 
     /// The signature of `path`, read once and shared with the cache that
-    /// decides the visibility options, so other views reuse it.
-    pub fn signature(&self, path: &str) -> Signature {
-        self.signatures.borrow_mut().get(path).clone()
+    /// decides the visibility options, so other views reuse it. `None` when it
+    /// cannot be read without leaving the bundle for a place we must not touch.
+    pub fn signature(&self, path: &str) -> Option<Signature> {
+        self.signatures.borrow_mut().get(path).cloned()
     }
 
     /// Fills `out` with the groups that have visible members passing `filter`
@@ -2749,17 +2750,21 @@ impl Monitor {
     fn is_apple_group(&self, group: &TrackedGroup, hidden: Hidden) -> bool {
         hidden.apple
             && group.kind() == Kind::App
-            && group
-                .key
-                .bundle()
-                .is_some_and(|bundle| self.signatures.borrow_mut().get(bundle).is_apple())
+            && group.key.bundle().is_some_and(|bundle| {
+                self.signatures
+                    .borrow_mut()
+                    .get(bundle)
+                    .is_some_and(Signature::is_apple)
+            })
     }
 
     fn process_is_apple(&self, process: &TrackedProcess) -> bool {
-        process
-            .path
-            .as_deref()
-            .is_some_and(|path| self.signatures.borrow_mut().get(path).is_apple())
+        process.path.as_deref().is_some_and(|path| {
+            self.signatures
+                .borrow_mut()
+                .get(path)
+                .is_some_and(Signature::is_apple)
+        })
     }
 
     fn member_hidden(
@@ -7000,6 +7005,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_unread_signature_is_not_taken_for_apples() {
+        let mut monitor = Monitor::default();
+        for (id, app) in [(1, "One"), (2, "Two")] {
+            let bundle = format!("/Applications/{app}.app");
+            let program = format!("{bundle}/Contents/MacOS/{app}");
+            add_group(&mut monitor, id, Key::App(bundle.clone()), &[id as pid_t]);
+            add_process(&mut monitor, id as pid_t, id, &program, Some(0.0), Some(1));
+            let cache = monitor.signatures.get_mut();
+            // The app of one is unread, and the program of the other.
+            cache.insert(&bundle, (id == 2).then_some(Signature::Apple));
+            cache.insert(&program, (id == 1).then_some(Signature::Apple));
+        }
+        let hidden = Hidden {
+            macos: false,
+            apple: true,
+        };
+        let mut groups = Vec::new();
+        monitor.visible_groups(Sort::default(), &Filter::default(), hidden, &mut groups);
+        assert_eq!(groups.len(), 2);
+    }
+
+    #[test]
     fn refresh_forgets_signatures_for_paths_no_longer_used() {
         let mut monitor = Monitor::new();
         monitor.refresh(ALL_NEEDS);
@@ -7017,7 +7044,7 @@ pub(crate) mod tests {
         monitor.refresh(ALL_NEEDS);
         assert_eq!(monitor.signatures.borrow().len(), 1);
         assert!(
-            monitor.signature(&own_path).is_apple(),
+            monitor.signature(&own_path) == Some(Signature::Apple),
             "kept the answer for a path still in use"
         );
     }

@@ -782,6 +782,38 @@ fn list_names_each_helper_of_an_app_after_its_role() {
     assert!(!json.contains("hunter2") && !table.contains("hunter2"));
 }
 
+/// The broken declaration of an invented app could name any file, so its
+/// signature is not read, and that must show.
+#[test]
+fn unknown_lists_an_app_whose_signature_was_not_read() {
+    let program = Fixture::copy_of(&std::env::current_exe().expect("own path"));
+    let bundle = program.dir.join(format!("{}.app", program.name));
+    let programs = bundle.join("Contents/MacOS");
+    fs::create_dir_all(&programs).expect("create fixture app");
+    fs::write(bundle.join("Contents/Info.plist"), "broken").expect("write declaration");
+    let app = programs.join(&program.name);
+    fs::copy(&program.path, &app).expect("copy fixture program");
+    let mut child = spawn(
+        Command::new(&app)
+            .args(["--exact", "acme_helper", "--ignored"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null()),
+    );
+    let json = stdout(&run_cli(&["unknown", "--json"]));
+    drop(child.stdin.take());
+    let _ = child.wait();
+    let start = json
+        .find(&format!("{}.app\"", program.name))
+        .expect("listed");
+    let end = json[start..].find("\"processes\"").expect("its processes");
+    let entry = &json[start..start + end];
+    assert!(entry.contains("\"signature\":null"), "{entry}");
+    for reason in ["signature_not_checked", "temporary_directory"] {
+        assert!(entry.contains(reason), "{entry}");
+    }
+}
+
 /// The invented app of the test below: starts itself again, an extension of
 /// its own and, as a browser would, a tool beside the app.
 #[test]

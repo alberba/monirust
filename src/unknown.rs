@@ -2,7 +2,8 @@
 //!
 //! A standalone process belongs neither to an app nor to macOS. An app is
 //! suspicious when it is unsigned, signed ad hoc, or runs from a temporary
-//! folder, a Downloads folder or a hidden directory.
+//! folder, a Downloads folder or a hidden directory. One whose signature could
+//! not be read is listed too: that is not the same as a good one.
 
 use libc::pid_t;
 
@@ -21,6 +22,8 @@ pub enum Reason {
     Unsigned,
     /// The app is signed ad hoc, without an Apple-issued certificate.
     AdHoc,
+    /// Its signature could not be read, so nothing is known of it.
+    SignatureNotChecked,
     /// The app runs from a temporary directory.
     TemporaryDirectory,
     /// The app runs from a Downloads directory.
@@ -36,6 +39,7 @@ impl Reason {
             Reason::OutsideAppOrSystem => "not_in_app_or_macos",
             Reason::Unsigned => "unsigned",
             Reason::AdHoc => "ad_hoc",
+            Reason::SignatureNotChecked => "signature_not_checked",
             Reason::TemporaryDirectory => "temporary_directory",
             Reason::DownloadsDirectory => "downloads_directory",
             Reason::HiddenDirectory => "hidden_directory",
@@ -49,6 +53,7 @@ impl Reason {
             Reason::OutsideAppOrSystem => texts::UNKNOWN_OUTSIDE,
             Reason::Unsigned => texts::UNKNOWN_UNSIGNED,
             Reason::AdHoc => texts::UNKNOWN_AD_HOC,
+            Reason::SignatureNotChecked => texts::UNKNOWN_NOT_CHECKED,
             Reason::TemporaryDirectory => texts::UNKNOWN_TEMPORARY,
             Reason::DownloadsDirectory => texts::UNKNOWN_DOWNLOADS,
             Reason::HiddenDirectory => texts::UNKNOWN_HIDDEN,
@@ -61,6 +66,7 @@ impl Reason {
             Reason::OutsideAppOrSystem => texts::NOT_IN_AN_APP,
             Reason::Unsigned => texts::WARN_UNSIGNED,
             Reason::AdHoc => texts::WARN_AD_HOC,
+            Reason::SignatureNotChecked => texts::WARN_NOT_CHECKED,
             Reason::TemporaryDirectory => texts::WARN_TEMPORARY,
             Reason::DownloadsDirectory => texts::WARN_DOWNLOADS,
             Reason::HiddenDirectory => texts::WARN_HIDDEN,
@@ -85,6 +91,24 @@ pub fn app_reasons(bundle: &str, signature: &Signature) -> Vec<Reason> {
     let mut reasons = signature_reasons(signature);
     reasons.extend(location_reasons(bundle));
     reasons
+}
+
+/// The same when its signature was not read. Its location goes first, as it says
+/// more. What macOS keeps on a volume of its own, such as Safari, is not
+/// suspicious for being unread.
+pub fn unread_reasons(path: &str) -> Vec<Reason> {
+    let mut reasons = location_reasons(path);
+    if !is_macos_own(path) {
+        reasons.push(Reason::SignatureNotChecked);
+    }
+    reasons
+}
+
+/// Only the exact spelling the kernel gives: in a launch item anyone can write
+/// the path, and the disk takes many others for the same place.
+fn is_macos_own(path: &str) -> bool {
+    path.starts_with("/System/Volumes/Preboot/Cryptexes/")
+        && !path.split('/').any(|name| name == "..")
 }
 
 fn signature_reasons(signature: &Signature) -> Vec<Reason> {
@@ -181,7 +205,7 @@ pub const NEEDS: Needs = Needs {
 
 /// Every unknown process, by pid, and then every suspicious app, by name.
 /// `signature` reads an app's; an app whose signature it does not give is
-/// judged by its path.
+/// listed as not checked.
 pub fn find(
     monitor: &Monitor,
     mut signature: impl FnMut(&str, &TrackedGroup) -> Option<Signature>,
@@ -217,7 +241,7 @@ pub fn find(
         let signature = signature(bundle, group);
         let reasons = match &signature {
             Some(signature) => app_reasons(bundle, signature),
-            None => location_reasons(bundle),
+            None => unread_reasons(bundle),
         };
         if reasons.is_empty() {
             continue;
@@ -280,6 +304,35 @@ mod tests {
         );
         assert!(app_reasons("/Applications/Dev.app", &developer_id()).is_empty());
         assert!(app_reasons("/Applications/Apple.app", &Signature::Apple).is_empty());
+    }
+
+    #[test]
+    fn an_unread_signature_is_a_reason_except_for_what_is_macos_own() {
+        assert_eq!(
+            unread_reasons("/Applications/Sealed.app"),
+            [Reason::SignatureNotChecked]
+        );
+        assert_eq!(
+            unread_reasons("/Users/alice/Downloads/Sealed.app"),
+            [Reason::DownloadsDirectory, Reason::SignatureNotChecked]
+        );
+        let own = "/System/Volumes/Preboot/Cryptexes/App/System/Applications/Browser.app";
+        assert!(unread_reasons(own).is_empty());
+        for path in [
+            "/System/Volumes/Data/opt/tool",
+            "/System/volumes/data/opt/tool",
+            "/System//Volumes/Data/opt/tool",
+            "/System/./Volumes/Data/opt/tool",
+            "/System/Volume\u{17f}/Data/opt/tool",
+            "/System/Volumes/Preboot/Cryptexes/../../Data/opt/tool",
+            "/System/Volumes/Preboot/other/tool",
+            "/System/Library/../../opt/tool",
+        ] {
+            assert!(
+                unread_reasons(path).contains(&Reason::SignatureNotChecked),
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -351,6 +404,7 @@ mod tests {
         assert_eq!(Reason::OutsideAppOrSystem.id(), "not_in_app_or_macos");
         assert_eq!(Reason::Unsigned.id(), "unsigned");
         assert_eq!(Reason::AdHoc.id(), "ad_hoc");
+        assert_eq!(Reason::SignatureNotChecked.id(), "signature_not_checked");
         assert_eq!(Reason::TemporaryDirectory.id(), "temporary_directory");
         assert_eq!(Reason::DownloadsDirectory.id(), "downloads_directory");
         assert_eq!(Reason::HiddenDirectory.id(), "hidden_directory");

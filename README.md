@@ -541,7 +541,7 @@ cargo run --release --bin monirust-cli -- quit <token>
 | `list` (default) | Today's table and flags, plus `--json`. |
 | `summary` | Whole-machine CPU, memory and swap. |
 | `inspect <process>` | Everything known about one process: identity, ancestors up to launchd, responsible app, user, path, arguments, start time, code signature, usage, the launch item that started it, if any, and what it does if it is one of macOS's. |
-| `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed or running from temporary folders, Downloads or hidden directories, each with its reasons. |
+| `unknown` | Processes that belong neither to an app nor to macOS, and apps that are unsigned, ad hoc signed, with a signature that could not be read, or running from temporary folders, Downloads or hidden directories, each with its reasons. |
 | `candidates` | What could be cleaned up, each with reasons and the memory it would free: zombies, standalone processes whose parent app or terminal exited and whose responsible process is gone, groups of identical leftover standalone processes (same executable path and arguments, also meeting another reason), and heavy idle standalone processes (never app processes). |
 | `launch-items` | Launch agents and daemons from the Library property lists: label, defining file, program, signer, loaded/running state and PID, and reasons when the program is missing, unsigned or flagged by `unknown`. |
 | `launch-items disable <label>` / `launch-items enable <label>` | Stop a launch agent of the current user and keep it stopped, or undo it; `--dry-run` prints the exact `launchctl` commands. |

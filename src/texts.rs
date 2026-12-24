@@ -291,12 +291,14 @@ texts! {
     UNKNOWN_OUTSIDE = "belongs neither to an app nor to macOS", "no pertenece a ninguna app ni a macOS";
     UNKNOWN_UNSIGNED = "app is not code signed", "la app no está firmada";
     UNKNOWN_AD_HOC = "app is signed ad hoc", "la app tiene una firma ad hoc";
+    UNKNOWN_NOT_CHECKED = "signature not checked", "firma sin comprobar";
     UNKNOWN_TEMPORARY = "runs from a temporary directory", "se ejecuta desde una carpeta temporal";
     UNKNOWN_DOWNLOADS = "runs from a Downloads directory", "se ejecuta desde una carpeta Descargas";
     UNKNOWN_HIDDEN = "runs from a hidden directory", "se ejecuta desde una carpeta oculta";
     PROGRAM_MISSING = "program is missing", "falta el programa";
     PROGRAM_UNSIGNED = "program is not code signed", "el programa no está firmado";
     PROGRAM_AD_HOC = "program is signed ad hoc", "el programa tiene una firma ad hoc";
+    PROGRAM_SIGNATURE_NOT_CHECKED = "signature of the program not checked", "firma del programa sin comprobar";
     PROGRAM_TEMPORARY = "program runs from a temporary directory", "el programa se ejecuta desde una carpeta temporal";
     PROGRAM_DOWNLOADS = "program runs from a Downloads directory", "el programa se ejecuta desde una carpeta Descargas";
     PROGRAM_HIDDEN = "program runs from a hidden directory", "el programa se ejecuta desde una carpeta oculta";
@@ -311,6 +313,7 @@ texts! {
     NOT_IN_AN_APP = "Not part of any app or of macOS", "No forma parte de ninguna app ni de macOS";
     WARN_UNSIGNED = "Unsigned: there is no way to know who made it", "Sin firmar: no se puede saber quién lo ha hecho";
     WARN_AD_HOC = "Signed without a name: there is no way to know who made it", "Firmado sin nombre: no se puede saber quién lo ha hecho";
+    WARN_NOT_CHECKED = "Signature not checked", "Firma sin comprobar";
     WARN_TEMPORARY = "Kept in a temporary folder, which is unusual for a program", "Está en una carpeta temporal, algo raro en un programa";
     WARN_DOWNLOADS = "Kept in a Downloads folder, which is unusual for a program", "Está en una carpeta de descargas, algo raro en un programa";
     WARN_HIDDEN = "Kept in a hidden folder, which is unusual for a program", "Está en una carpeta oculta, algo raro en un programa";

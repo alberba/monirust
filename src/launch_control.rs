@@ -209,11 +209,9 @@ fn list_in(
             // Reading anything else, such as a pipe, could wait for ever.
             let signature = program
                 .filter(|program| checked && Path::new(program).is_file())
-                .map(|program| cache.get(program).clone());
+                .and_then(|program| cache.get(program).cloned());
             let reasons = match program {
-                Some(program) if !checked || (exists && signature.is_none()) => {
-                    rules::classify_path(program)
-                }
+                Some(program) if !checked => rules::classify_path(program),
                 _ => rules::classify_program(program, exists, signature.as_ref()),
             };
             let (read, services, disabled_map) = if item.scope.is_gui() {
@@ -1152,5 +1150,23 @@ mod tests {
         });
         let signed = receive.recv_timeout(Duration::from_secs(10));
         assert_eq!(signed, Ok(vec![false, false]));
+    }
+
+    #[test]
+    fn a_program_with_an_unread_signature_is_marked_as_not_checked() {
+        let home = TempHome::new();
+        let program = home.root.join(".tools/program");
+        fs::create_dir_all(program.parent().unwrap()).unwrap();
+        fs::copy("/bin/sleep", &program).unwrap();
+        // It could name any other file as the one to read.
+        fs::write(program.with_file_name("Info.plist"), "broken").unwrap();
+        let path = write_agent(&home, "unread.plist", "unread");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("/bin/sleep", program.to_str().unwrap())).unwrap();
+        let listed = list_in(&empty_state(), home.text(), &[Scope::UserAgent], |_| true);
+        assert_eq!(listed[0].signature, None);
+        let ids: Vec<_> = listed[0].reasons.iter().map(|reason| reason.id()).collect();
+        assert!(ids.contains(&"signature_not_checked"), "{ids:?}");
+        assert!(ids.contains(&"hidden_directory"), "{ids:?}");
     }
 }

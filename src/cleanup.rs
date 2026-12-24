@@ -291,12 +291,10 @@ pub fn read_unknown() -> Vec<Item> {
     let mut monitor = Monitor::new();
     monitor.refresh(unknown::NEEDS);
     let mut cache = SignatureCache::default();
-    let found = unknown::find(&monitor, |bundle, group| {
-        if project::can_look_at(bundle) {
-            Some(cache.get(bundle).clone())
-        } else {
-            running_signature(&monitor, bundle, group)
-        }
+    let found = unknown::find(&monitor, |bundle, _| {
+        project::can_look_at(bundle)
+            .then(|| cache.get(bundle).cloned())
+            .flatten()
     });
     let safety = Safety::current();
     found
@@ -358,29 +356,6 @@ fn plain(reasons: &[unknown::Reason]) -> String {
     reasons
         .first()
         .map_or_else(String::new, |reason| reason.plain().to_string())
-}
-
-/// What the kernel says of the signature of an app that runs from where the
-/// disk is not to be touched: enough to tell the two that are listed.
-fn running_signature(monitor: &Monitor, bundle: &str, group: &TrackedGroup) -> Option<Signature> {
-    let inside = |pid: pid_t| {
-        monitor
-            .process(pid)
-            .and_then(|process| process.path.as_deref())
-            .and_then(|path| path.strip_prefix(bundle))
-            .is_some_and(|rest| rest.starts_with("/Contents/MacOS/"))
-    };
-    let main = group
-        .members
-        .iter()
-        .copied()
-        .filter(|&pid| inside(pid))
-        .min()?;
-    match sys::running_signature(main)? {
-        (false, _) => Some(Signature::Unsigned),
-        (true, true) => Some(Signature::AdHoc),
-        (true, false) => None,
-    }
 }
 
 /// What happened to one process.
@@ -580,6 +555,41 @@ mod tests {
     use super::*;
     use crate::lang::{Lang, with};
     use crate::test_support::{self, Orphan, Stdio};
+
+    /// Runs an invented app whose signature is not read, as its broken
+    /// declaration could name any other file.
+    #[test]
+    fn an_app_with_an_unread_signature_is_listed_and_not_ticked() {
+        let root = crate::test_folder::TestFolder::new();
+        let programs = root.join("Sealed.app/Contents/MacOS");
+        std::fs::create_dir_all(&programs).unwrap();
+        std::fs::write(root.join("Sealed.app/Contents/Info.plist"), "broken").unwrap();
+        let program = programs.join("Sealed");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let mut child = test_support::spawn(
+            std::process::Command::new(&program)
+                .args([
+                    "--exact",
+                    "test_support::waits_for_input_to_close",
+                    "--ignored",
+                ])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null()),
+        );
+        // As the kernel gives it, so that it is not that of another run.
+        let own = root.join("Sealed.app").canonicalize().unwrap();
+        let found = read_unknown().into_iter().find(
+            |item| matches!(&item.subject, Subject::App { bundle, .. } if own == std::path::Path::new(bundle)),
+        );
+        drop(child.stdin.take());
+        let _ = child.wait();
+        let found = found.expect("listed");
+        assert_eq!(found.signature, None);
+        assert_eq!(found.why, texts::WARN_TEMPORARY.to_string());
+        let unread = texts::UNKNOWN_NOT_CHECKED.to_string();
+        assert!(found.reasons.contains(&unread), "{}", found.reasons);
+        assert!(!found.starts_ticked() && !found.may_be_forced());
+    }
 
     fn item(orphan: &Orphan, abandoned: bool) -> Item {
         Item {
