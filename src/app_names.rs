@@ -75,9 +75,9 @@ fn finder_name(bundle: &str) -> String {
         return String::new();
     }
     autoreleasepool(|_| {
-        NSFileManager::defaultManager()
-            .displayNameAtPath(&NSString::from_str(bundle))
-            .to_string()
+        #[expect(clippy::disallowed_methods, reason = "cleared above")]
+        let name = NSFileManager::defaultManager().displayNameAtPath(&NSString::from_str(bundle));
+        name.to_string()
     })
 }
 

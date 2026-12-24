@@ -66,6 +66,7 @@ fn describe_until(name: &str, deadline: Instant) -> Option<Description> {
 
 /// The page called exactly like `name`, and its section: the disk may ignore
 /// case, and `Dock` is not `dock`.
+#[expect(clippy::disallowed_methods, reason = "only the manual of macOS")]
 fn page_in(folder: &Path, name: &str) -> Option<(PathBuf, &'static str)> {
     std::fs::read_dir(folder)
         .ok()?

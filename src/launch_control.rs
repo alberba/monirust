@@ -29,7 +29,7 @@ impl Action {
         }
     }
 
-    fn status(self) -> &'static str {
+    fn outcome(self) -> &'static str {
         match self {
             Action::Disable => "disabled",
             Action::Enable => "enabled",
@@ -133,6 +133,7 @@ fn verify_user_agents_dir(home: &str) -> Result<PathBuf, HomeError> {
         // As when it cannot be read: none of its items is listed or changed.
         return Ok(PathBuf::from(dir));
     }
+    #[expect(clippy::disallowed_methods, reason = "cleared by the condition above")]
     let canonical = rules::canonical_path(Path::new(&dir)).ok_or_else(|| HomeError {
         exit_code: 1,
         reason: "home_unavailable",
@@ -210,12 +211,14 @@ fn list_in(
         .into_iter()
         .map(|item| {
             let program = item.program.as_deref();
-            let checked =
-                program.is_none_or(|program| may_look(program) && disk::may_read(program));
-            let exists = checked && program.is_some_and(rules::program_exists);
+            let readable = program
+                .filter(|program| may_look(program))
+                .and_then(disk::readable);
+            let checked = program.is_none() || readable.is_some();
+            let exists = readable.is_some_and(|program| program.exists());
             // Reading anything else, such as a pipe, could wait for ever.
             let signature = program
-                .filter(|program| checked && Path::new(program).is_file())
+                .filter(|_| readable.is_some_and(|program| program.is_file()))
                 .and_then(|program| cache.get(program).cloned());
             let reasons = match program {
                 // Those of macOS are not suspicious for being unread.
@@ -476,13 +479,13 @@ fn change_item(
     let message = if dry_run {
         format!("would {} {}", action.name(), item.label)
     } else {
-        format!("{} {}", action.status(), item.label)
+        format!("{} {}", action.outcome(), item.label)
     };
     let mut result = ActionResult {
         label: item.label.clone(),
         plist: Some(item.plist.clone()),
         scope: Some(item.scope),
-        status: action.status(),
+        status: action.outcome(),
         reason: None,
         message,
         detail: None,
@@ -611,6 +614,7 @@ fn loaded_mismatch_result(item: &LaunchItem, reported: Option<&str>, home: &str)
             .and_then(rules::refusal)
             .or_else(|| rules::is_apple_cryptex(path).then_some(Refusal::Apple))
             .or_else(|| {
+                #[expect(clippy::disallowed_methods, reason = "cleared in the same line")]
                 let canonical =
                     disk::may_read(path).then(|| rules::canonical_path(Path::new(path)));
                 canonical.flatten().and_then(|canonical| {

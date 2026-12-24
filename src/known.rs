@@ -119,7 +119,12 @@ impl Finder {
         name: &str,
         path: Option<&str>,
     ) -> Option<&'static Known> {
-        self.find_with(pid, name, path, declared_point)
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "`find_with` only asks it for what macOS protects"
+        )]
+        let known = self.find_with(pid, name, path, declared_point);
+        known
     }
 
     /// The extension point of the extension whose executable is at `path`.
@@ -127,9 +132,10 @@ impl Finder {
         self.point_with(path, |contents| {
             // Another program's can lead anywhere, also through a link.
             let info = contents.join("Info.plist");
-            (is_protected(path) || disk::may_read(info.to_str()?))
-                .then(|| declared_point(contents))
-                .flatten()
+            let cleared = is_protected(path) || disk::may_read(info.to_str()?);
+            #[expect(clippy::disallowed_methods, reason = "cleared in the line above")]
+            let point = cleared.then(|| declared_point(contents));
+            point.flatten()
         })
     }
 
@@ -170,6 +176,10 @@ fn extension_contents(path: &str) -> Option<&Path> {
 }
 
 /// The extension point that the bundle with these `contents` says it extends.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "macOS protects it, or `Finder::point` cleared it"
+)]
 pub(crate) fn declared_point(contents: &Path) -> Option<String> {
     let info = plist::read(&contents.join("Info.plist"))?;
     [

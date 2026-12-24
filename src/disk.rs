@@ -2,8 +2,8 @@
 //! access: [`project::can_read`], plus the parts of macOS on a volume of their
 //! own.
 
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, ReadDir};
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use crate::launch_items::is_apple_cryptex;
@@ -17,6 +17,44 @@ pub fn may_read(path: &str) -> bool {
         || project::can_read(path)
         || leads_to_macos(path)
         || in_simulator(path, &sys::mounts(), &could_be_link)
+}
+
+/// A path that [`may_read`] cleared.
+#[derive(Clone, Copy)]
+pub struct Readable<'a>(&'a Path);
+
+/// `path`, to read what is there, if [`may_read`] clears it.
+pub fn readable<P: AsRef<Path> + ?Sized>(path: &P) -> Option<Readable<'_>> {
+    let path = path.as_ref();
+    path.to_str()
+        .is_some_and(may_read)
+        .then_some(Readable(path))
+}
+
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the path was cleared to make a `Readable`"
+)]
+impl Readable<'_> {
+    pub fn exists(self) -> bool {
+        self.0.exists()
+    }
+
+    pub fn is_dir(self) -> bool {
+        self.0.is_dir()
+    }
+
+    pub fn is_file(self) -> bool {
+        self.0.is_file()
+    }
+
+    pub fn canonicalize(self) -> io::Result<PathBuf> {
+        self.0.canonicalize()
+    }
+
+    pub fn read_dir(self) -> io::Result<ReadDir> {
+        self.0.read_dir()
+    }
 }
 
 /// Where a bundle can keep its own folders: itself, the app for iPad that it
@@ -54,6 +92,7 @@ fn declarations(path: &str) -> Option<(Vec<PathBuf>, Vec<PathBuf>)> {
         let mut found = Vec::new();
         for path in paths {
             path.to_str().is_some_and(may_read).then_some(())?;
+            #[expect(clippy::disallowed_methods, reason = "cleared by the line above")]
             if !matches!(path.try_exists(), Ok(false)) {
                 found.push(path);
             }
@@ -81,6 +120,7 @@ pub fn may_read_icon(path: &str) -> bool {
     let mut named = Vec::new();
     for file in files {
         // One we cannot read could name anything.
+        #[expect(clippy::disallowed_methods, reason = "`declarations` cleared it")]
         let Some(info) = plist::read(&file) else {
             return false;
         };
@@ -117,6 +157,7 @@ fn declared_icons(info: &plist::Dictionary) -> Vec<String> {
 }
 
 /// Whether every link in `folder`, which may be read, can be followed.
+#[expect(clippy::disallowed_methods, reason = "the caller cleared the folder")]
 fn may_read_links(folder: &Path) -> bool {
     let mut entries = match fs::read_dir(folder) {
         Ok(entries) => entries,
@@ -151,6 +192,10 @@ fn leads_to_macos(path: &str) -> bool {
     !path.split('/').any(|name| name == "..") && linked_to_macos(Path::new(path)).unwrap_or(false)
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the folder can be read, and the link is only looked at once cleared"
+)]
 fn linked_to_macos(path: &Path) -> Option<bool> {
     // What follows the last folder that can be read is what was refused.
     let folder = path
@@ -197,6 +242,10 @@ fn in_simulator(path: &str, mounts: &[Mount], could_be_link: &dyn Fn(&Path) -> b
     })
 }
 
+#[expect(
+    clippy::disallowed_methods,
+    reason = "only for a volume of a simulator, one step at a time"
+)]
 fn could_be_link(path: &Path) -> bool {
     fs::symlink_metadata(path).map_or_else(
         |error| error.kind() != ErrorKind::NotFound,

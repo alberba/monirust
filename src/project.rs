@@ -277,6 +277,7 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
         if name.is_empty() {
             // A name can be written in more than one Unicode form. This also
             // gives the plain name of what the data volume shares with `/`.
+            #[expect(clippy::disallowed_methods, reason = "every step of it was cleared")]
             let real = sys::path_on_disk(&real).unwrap_or(real);
             // The rest is missing or only there: without the prefix it would
             // be another path, which can go through links nobody looked at.
@@ -293,6 +294,10 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
         {
             return stopped();
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "cleared just above, and the link not followed"
+        )]
         match fs::read_link(&next) {
             Ok(_) if links == 32 => return stopped(),
             Ok(target) => {
@@ -318,6 +323,10 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
 }
 
 /// The repository containing `folder`, a path from [`without_links`].
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`allowed` cleared it, and it has no links"
+)]
 fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
     if contains_home(folder, homes) || !allowed(folder, homes, mounts) {
         return Found::Nothing;
@@ -347,6 +356,10 @@ fn find(folder: &str, homes: &[String], mounts: &[String]) -> Found {
 
 /// The repository whose `.git` is directly in `folder`, and the folder with
 /// its `HEAD` if that is known.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "in a folder that `find` cleared, and no link is followed"
+)]
 fn repository_at(folder: &str) -> Option<(Repository, Option<String>)> {
     let git = format!("{folder}/.git");
     let own = || Repository {
@@ -383,6 +396,10 @@ fn repository_at(folder: &str) -> Option<(Repository, Option<String>)> {
 
 /// The contents of `HEAD` in `git_dir`, unless its path leads, also through
 /// symbolic links, to a private folder or another volume.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`allowed` cleared it, and no link is followed"
+)]
 fn read_head(git_dir: &str, homes: &[String], mounts: &[String]) -> Option<String> {
     let git_dir = without_links(git_dir, homes, mounts).ok()?;
     let head = format!("{git_dir}/HEAD");

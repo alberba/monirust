@@ -1,5 +1,7 @@
 //! Every text of the window goes through `src/texts.rs`, in both languages.
 
+#![allow(clippy::disallowed_methods, reason = "it reads the repository")]
+
 use std::path::Path;
 
 /// Literals in the window's code that look like a text but are not one shown

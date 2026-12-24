@@ -100,6 +100,7 @@ impl Api {
     fn load() -> Option<Api> {
         // SAFETY: both paths are NUL-terminated C strings and RTLD flags are
         // plain libc constants. Loading a missing framework returns null.
+        #[expect(clippy::disallowed_methods, reason = "a framework of macOS")]
         let handle = unsafe {
             let first = libc::dlopen(FRAMEWORK_PATH.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
             if first.is_null() {

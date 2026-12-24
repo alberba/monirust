@@ -1,5 +1,7 @@
 //! Keeps the design documents short, and their index complete.
 
+#![allow(clippy::disallowed_methods, reason = "it reads the repository")]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

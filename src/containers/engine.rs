@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use super::json::Json;
+use crate::disk;
 use crate::project::is_unseen;
 use crate::sys;
 
@@ -183,9 +184,12 @@ impl Socket {
         }
     }
 
-    /// Connects, only if the way there is made of folders of the user, with
-    /// no link, to a socket of the user that a process of the user serves.
+    /// Connects, only if the whole way there may be read and, from the home
+    /// folder on, is made of folders of the user, with no link, to a socket of
+    /// the user that a process of the user serves.
+    #[expect(clippy::disallowed_methods, reason = "the whole path is cleared")]
     fn connect(&self) -> Option<UnixStream> {
+        disk::readable(&self.home.join(SOCKET.join("/")))?;
         let mut path = self.home.clone();
         for (index, name) in SOCKET.iter().enumerate() {
             path.push(name);

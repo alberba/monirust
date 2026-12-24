@@ -314,6 +314,10 @@ fn program_of(listed: &ListedItem) -> Program {
 }
 
 /// What the disk says of a program that may be looked at.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "`launch_control::list` cleared it"
+)]
 fn look(program: &Path) -> Program {
     match std::fs::metadata(program) {
         // Opening something else, such as a pipe, could wait for ever.
@@ -362,13 +366,13 @@ fn app_signature(bundle: &str, signatures: &mut SignatureCache) -> Option<Signat
 
 /// Whether there is a folder at `path`, as far as the disk may be read.
 fn is_folder(path: &Path) -> bool {
-    path.to_str().is_some_and(disk::may_read) && path.is_dir()
+    disk::readable(path).is_some_and(|path| path.is_dir())
 }
 
 /// What is in `folder`: nothing if it is not one, or may not be read.
 fn inside(folder: &Path) -> Vec<PathBuf> {
-    let entries = is_folder(folder).then(|| std::fs::read_dir(folder).ok());
-    let entries = entries.flatten().into_iter().flatten();
+    let entries = disk::readable(folder).and_then(|folder| folder.read_dir().ok());
+    let entries = entries.into_iter().flatten();
     entries.flatten().map(|entry| entry.path()).collect()
 }
 

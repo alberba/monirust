@@ -42,7 +42,9 @@ impl Drop for Dictionary {
     }
 }
 
-/// Reads the property list at `path`, what a bundle declares.
+/// Reads the property list at `path`, what a bundle declares. The caller clears
+/// the path.
+#[expect(clippy::disallowed_methods, reason = "for the caller to clear")]
 pub fn read(path: &Path) -> Option<Dictionary> {
     // Anyone can put anything there: a pipe would wait for a writer, and a huge
     // file would fill the memory.

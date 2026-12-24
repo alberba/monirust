@@ -367,6 +367,15 @@ fn only_a_socket_of_the_user_is_connected_to() {
     assert!(!reads(&socket));
     assert_eq!(fake.connections(), 1, "it was only told apart afterwards");
 
+    // The same folder, by a path through another volume: macOS could ask.
+    let home = TestFolder::new();
+    let real = fake.socket.home.canonicalize().unwrap();
+    let away = Path::new("/System/Cryptexes/App/../../../../..");
+    link(&away.join(real.strip_prefix("/").unwrap()), &home.join("h"));
+    let socket = Socket::new(home.join("h"));
+    assert!(home.join("h/.orbstack/run/docker.sock").exists());
+    assert!(!reads(&socket));
+
     // The user's own file, served by someone else.
     let other = Socket {
         server: fake.socket.server + 1,

@@ -151,6 +151,7 @@ impl Parts<'_> {
                 for declaration in DECLARATIONS {
                     if let Some(declaration) = self.reach(folder, declaration)? {
                         // One we cannot read could name anything.
+                        #[expect(clippy::disallowed_methods, reason = "`reach` cleared it")]
                         let declared = plist::read(&declaration)?;
                         names.extend(
                             EXECUTABLE_KEYS
@@ -177,6 +178,7 @@ impl Parts<'_> {
         self.reach(folder, "CodeResources")?;
         if let Some(loose) = self.reach(folder, "_CodeSignature")? {
             // Its files can be opened by name also when it cannot be listed.
+            #[expect(clippy::disallowed_methods, reason = "`reach` cleared it")]
             for file in std::fs::read_dir(loose).ok()? {
                 self.step(&file.ok()?.path())?;
             }
@@ -207,6 +209,10 @@ impl Parts<'_> {
 
     /// Whether there is something at `path`, whose folder was cleared.
     fn step(&self, path: &Path) -> Option<bool> {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "its folder is cleared, and the link not followed"
+        )]
         let Ok(metadata) = std::fs::symlink_metadata(path) else {
             return Some(false);
         };
@@ -217,6 +223,7 @@ impl Parts<'_> {
 
 /// The folder that Core Foundation takes for the bundle of `path`: itself or,
 /// for a file, the one that would have it as its executable.
+#[expect(clippy::disallowed_methods, reason = "`classify_with` cleared it")]
 fn bundle_of(path: &Path) -> Option<&Path> {
     if path.is_dir() {
         return Some(path);
@@ -233,6 +240,7 @@ fn bundle_of(path: &Path) -> Option<&Path> {
     Some(folder)
 }
 
+#[expect(clippy::disallowed_methods, reason = "`classify_with` cleared it")]
 fn read(path: &str) -> Signature {
     if path.is_empty() || path.as_bytes().contains(&0) {
         return Signature::Unsigned;
