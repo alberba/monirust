@@ -44,6 +44,8 @@ what asked for it is no longer on screen.
 - A test that starts a process goes through `test_support::spawn_lock` in the
   library and `spawn` or `output` in `tests/cli.rs`. A pipe made by a parallel
   test can otherwise be inherited and stay open.
+- A process that a test starts ends by itself within minutes, as a killed run
+  stops nothing: give it a time limit or an input that closes with the test.
 - Files of a test go in a `test_folder::TestFolder`, never straight in the
   temporary directory, and its preferences in a `prefs::TestDefaults`: a suite
   with any other name leaves a file in the Preferences folder for good.
