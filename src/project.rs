@@ -121,9 +121,17 @@ fn leads_to_allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
 fn allowed(path: &str, homes: &[String], mounts: &[String]) -> bool {
     let mut at = String::from("/");
     path.split('/').all(|name| {
+        let known = !leaves_data_volume(&at, name);
         at = resolve(&at, name);
-        !is_private(&at, homes) && on_startup_disk(&at, mounts)
+        known && !is_private(&at, homes) && on_startup_disk(&at, mounts)
     })
+}
+
+/// Whether going to `name` from `folder` goes up out of a folder at the top of
+/// the data volume. The kernel goes to `/` from some, such as `Users`, and to
+/// the top of the data volume from others, so what comes next is unknown.
+fn leaves_data_volume(folder: &str, name: &str) -> bool {
+    name == ".." && below(folder, sys::DATA_VOLUME).is_some_and(|inside| !inside.contains('/'))
 }
 
 /// Finds repositories and remembers the answers by folder.
@@ -261,8 +269,8 @@ fn homes(home: &str, mounts: &[String]) -> Vec<String> {
 /// before anything on another volume or in a private folder, so unlike
 /// `fs::canonicalize` it never waits for a server or asks the user for access.
 ///
-/// `Err` when it stopped, or found more links than the kernel follows. It has
-/// the rest as written, with `..` removed as text, so it no longer shows what
+/// `Err` when it stopped, also where it cannot tell what comes next: a link
+/// that cannot be read, or more of them than the kernel follows. It has the rest as written, with `..` removed as text, so it no longer shows what
 /// the path goes through: it is never a path to open.
 fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<String, String> {
     let mut real = String::from("/");
@@ -279,7 +287,10 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
         }
         let next = resolve(&real, name);
         let stopped = || Err(without_data_volume(&resolve(&next, after)).to_owned());
-        if !on_startup_disk(&next, mounts) || is_private(&next, homes) {
+        if leaves_data_volume(&real, name)
+            || !on_startup_disk(&next, mounts)
+            || is_private(&next, homes)
+        {
             return stopped();
         }
         match fs::read_link(&next) {
@@ -292,8 +303,13 @@ fn without_links(path: &str, homes: &[String], mounts: &[String]) -> Result<Stri
                 }
                 rest = format!("{target}/{after}");
             }
-            // Not a link, or one that leads nowhere.
-            _ => {
+            Err(error) => {
+                // Not a link, or nothing there. After any other error it can
+                // be a link that the kernel does follow.
+                let code = error.raw_os_error();
+                if !matches!(code, Some(libc::EINVAL | libc::ENOENT | libc::ENOTDIR)) {
+                    return stopped();
+                }
                 real = next;
                 rest = after.to_owned();
             }
@@ -1219,7 +1235,21 @@ mod tests {
         for path in ["/Volumes/../x", "/x/../Volumes/Backup/../../y", "/nas/../x"] {
             assert!(!look(path), "{path}");
         }
+        // Out of a folder at the top of the data volume, `..` can lead to `/`
+        // or to the top of that volume.
+        let up = format!("{}/Users/..", sys::DATA_VOLUME);
         for path in [
+            format!("{up}{up}{up}/bob/Documents/x"),
+            format!("{up}{}/Users/bob/Documents/x", sys::DATA_VOLUME),
+            "/System/Volumes/Data/usr/../../Data/Users/bob/Documents/x".to_owned(),
+        ] {
+            assert!(!look(&path), "{path}");
+            // No link of these is read: the walk stops at the first `..`.
+            assert!(without_links(&path, &homes, &mounts).is_err(), "{path}");
+        }
+        for path in [
+            "/System/Volumes/Data/Users/alice/../alice/code",
+            "/System/Volumes/Data/opt/tool",
             "/opt/bin/../Cellar/tool/bin/tool",
             "/Users/alice/code/../bin/./tool",
             "/Users/alice/../../opt//tool",
@@ -1321,6 +1351,54 @@ mod tests {
         // This one is in `far`, but as text in a guarded folder.
         assert!(leads("home/out/../x"));
         assert!(!leads("home/out/../Music"));
+    }
+
+    #[test]
+    fn a_link_that_cannot_be_read_is_not_taken_for_a_folder() {
+        use std::os::unix::fs::symlink;
+        let root = Folder::new("unread-link");
+        root.repository("home/Documents/in");
+        root.repository("home/code/in");
+        let homes = [root.path("home")];
+        let mut finder = Finder {
+            homes: homes.to_vec(),
+            ..Finder::default()
+        };
+        let mut check = |path: &str, cleared: bool| {
+            // The place is invented, so the kernel can be asked.
+            assert!(fs::metadata(path).is_ok(), "{path} leads somewhere");
+            let walked = without_links(path, &homes, &[]);
+            assert_eq!(walked.is_ok(), cleared, "{path}");
+            assert_eq!(leads_to_allowed(path, &homes, &[]), cleared, "{path}");
+            let found = finder.find_written(path, 1);
+            assert_eq!(matches!(found, Found::Repository(..)), cleared, "{path}");
+        };
+
+        let closed = root.path("closed");
+        symlink(root.path("home/Documents/in"), &closed).unwrap();
+        let name = std::ffi::CString::new(closed.as_str()).unwrap();
+        // SAFETY: `name` is a NUL-terminated path.
+        let status =
+            unsafe { libc::fchmodat(libc::AT_FDCWD, name.as_ptr(), 0, libc::AT_SYMLINK_NOFOLLOW) };
+        assert_eq!(status, 0);
+        assert!(fs::read_link(&closed).is_err());
+        check(&closed, false);
+
+        // Short links to a folder whose own path is too long to be used.
+        // Each folder has a short link to a long one inside it, so the way down
+        // is short but the real path of the last one is too long to be used.
+        let name = "n".repeat(200);
+        let mut deep = root.folder("deep");
+        for (folders, inside, cleared) in [(2, "code", true), (6, "Documents", false)] {
+            for _ in 0..folders {
+                fs::create_dir(format!("{deep}/{name}")).unwrap();
+                symlink(&name, format!("{deep}/n")).unwrap();
+                deep.push_str("/n");
+            }
+            let way_in = format!("{deep}/way-in");
+            symlink(root.path(&format!("home/{inside}/in")), &way_in).unwrap();
+            check(&way_in, cleared);
+        }
     }
 
     #[test]
