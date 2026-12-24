@@ -296,7 +296,7 @@ impl Tracker {
             let folder = stack.compose.folder.as_deref();
             if let Some(folder) = folder
                 && let Found::Repository(repository, worktree) =
-                    self.finder.find_written(folder, self.readings)
+                    self.finder.find(folder, self.readings)
             {
                 let branch = self.finder.branch_or_folder(&worktree, self.readings);
                 places.insert(stack.id, (repository, branch));
