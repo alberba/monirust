@@ -437,11 +437,10 @@ mod tests {
     fn missing_and_plain_files_are_unsigned() {
         assert_eq!(classify("/nonexistent/monirust-test"), Signature::Unsigned);
         assert_eq!(classify(""), Signature::Unsigned);
-        let path =
-            std::env::temp_dir().join(format!("monirust-unsigned-{}.txt", std::process::id()));
+        let folder = crate::test_folder::TestFolder::new();
+        let path = folder.join("unsigned.txt");
         std::fs::write(&path, b"not code").expect("write temp file");
         let signature = classify(path.to_str().expect("utf-8 path"));
-        let _ = std::fs::remove_file(&path);
         assert_eq!(signature, Signature::Unsigned);
     }
 

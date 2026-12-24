@@ -1,12 +1,16 @@
 //! Builds monirust's own window, with its real controller, and checks what
 //! joins the history graphs to it: the apps of each sample, the Tab key and
-//! the clicks; and the menu bar item, which keeps the app without a window. What
-//! the graph does by itself is in `tests/graph.rs`.
+//! the clicks; the menu bar item, which keeps the app without a window; and how
+//! the table cuts long names. What the graph does by itself is in
+//! `tests/graph.rs`.
 //!
 //! AppKit only works on the main thread, which the usual test harness does not
 //! give, so this is a plain program. Its window is never seen: it is on screen
 //! only for the clicks, transparent and behind the others. It holds the
 //! processes of this Mac, so no message here quotes what it says.
+
+#[path = "../src/test_folder.rs"]
+mod test_folder;
 
 macro_rules! modules {
     ($($path:literal $name:ident;)*) => {
@@ -39,11 +43,13 @@ modules! {
     "../src/app/window.rs" window;
 }
 
+use std::ffi::CString;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use cells::Col;
 use controller::Controller;
 use graph::GraphView;
 use menu_bar::MenuBar;
@@ -57,14 +63,15 @@ use objc2::runtime::AnyObject;
 use objc2::{DefinedClass, MainThreadOnly, msg_send};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSApplicationTerminateReply, NSEvent,
-    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSMenu, NSMenuItem,
-    NSSegmentSwitchTracking, NSSegmentedControl, NSWindow,
+    NSEventMask, NSEventModifierFlags, NSEventTrackingRunLoopMode, NSEventType, NSLineBreakMode,
+    NSMenu, NSMenuItem, NSSegmentSwitchTracking, NSSegmentedControl, NSTableCellView, NSWindow,
 };
 use objc2_foundation::{
     MainThreadMarker, NSArray, NSDate, NSDefaultRunLoopMode, NSIndexSet, NSPoint, NSRunLoop,
     NSString,
 };
 use rows::Row;
+use test_folder::TestFolder;
 
 fn graph_of(controller: &Controller, kind: GraphKind) -> Retained<GraphView> {
     let bar = controller.ui().summary.borrow();
@@ -442,7 +449,7 @@ fn the_menu_shares_the_sample_of_the_window() {
 
 /// An invented app, in a folder of its own that goes with it.
 struct Bundle {
-    folder: PathBuf,
+    folder: TestFolder,
     name: String,
 }
 
@@ -452,9 +459,8 @@ impl Bundle {
 
     fn new() -> Self {
         let name = format!("Lamps {}", std::process::id());
-        let folder = std::env::temp_dir().join(format!("monirust-window-{}", std::process::id()));
+        let folder = TestFolder::new();
         let bundle = Bundle { folder, name };
-        fs::create_dir_all(&bundle.folder).unwrap();
         // A copy of a program of macOS only runs if it is signed again. It is
         // signed out of the bundle, which has nothing else that codesign wants.
         let program = bundle.folder.join("sleep");
@@ -488,10 +494,131 @@ impl Bundle {
     }
 }
 
-impl Drop for Bundle {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.folder);
+/// A process of ours, at work in an invented repository, that joins an app of
+/// macOS by its environment, without opening the app. It must be nobody's child and answer for itself, or it
+/// would join whatever opened the tests.
+struct Joined(libc::pid_t);
+
+impl Joined {
+    fn new(bundle: &Bundle, identifier: &str) -> Self {
+        unsafe extern "C" {
+            fn responsibility_spawnattrs_setdisclaim(
+                attrs: *mut libc::posix_spawnattr_t,
+                disclaim: libc::c_int,
+            ) -> libc::c_int;
+        }
+        let output = bundle.folder.join("pid");
+        let repository = bundle.folder.join("shop");
+        fs::create_dir_all(repository.join(".git")).unwrap();
+        fs::write(repository.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        let text = |text: &str| CString::new(text).unwrap();
+        let arguments = [
+            text("sh"),
+            text("-c"),
+            text("cd \"$2\"; \"$0\" 120 </dev/null >/dev/null 2>&1 & echo $! >\"$1\""),
+            text(bundle.folder.join("sleep").to_str().unwrap()),
+            text(output.to_str().unwrap()),
+            text(repository.to_str().unwrap()),
+        ];
+        let environment = [text(&format!("__CFBundleIdentifier={identifier}"))];
+        let pointers = |texts: &[CString]| -> Vec<*mut libc::c_char> {
+            let texts = texts.iter().map(|text| text.as_ptr().cast_mut());
+            texts.chain([std::ptr::null_mut()]).collect()
+        };
+        let mut shell = 0;
+        let mut attrs: libc::posix_spawnattr_t = std::ptr::null_mut();
+        // SAFETY: the attributes are initialised before use and destroyed after,
+        // and every string outlives the call. As for `Bundle`, no other test
+        // runs in this program.
+        #[allow(clippy::disallowed_methods)]
+        unsafe {
+            assert_eq!(libc::posix_spawnattr_init(&mut attrs), 0);
+            assert_eq!(responsibility_spawnattrs_setdisclaim(&mut attrs, 1), 0);
+            let status = libc::posix_spawn(
+                &mut shell,
+                c"/bin/sh".as_ptr(),
+                std::ptr::null(),
+                &attrs,
+                pointers(&arguments).as_ptr(),
+                pointers(&environment).as_ptr(),
+            );
+            libc::posix_spawnattr_destroy(&mut attrs);
+            assert_eq!(status, 0);
+            assert_eq!(libc::waitpid(shell, &mut 0, 0), shell);
+        }
+        Joined(fs::read_to_string(output).unwrap().trim().parse().unwrap())
     }
+}
+
+impl Drop for Joined {
+    fn drop(&mut self) {
+        // SAFETY: it lives longer than these tests, so the number is still its.
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+/// The window names an app of Apple as Finder does, finds it by either name
+/// and searches the web for that of its file.
+fn an_app_of_apple_has_the_name_finder_gives_it() {
+    let bundle = Bundle::new();
+    let joined = Joined::new(&bundle, "com.apple.Chess");
+    let read = |path: &str| match path {
+        "/System/Applications/Chess.app" => "Ajedrez de prueba.app".to_owned(),
+        other => other.rsplit('/').next().unwrap().to_owned(),
+    };
+    monirust::app_names::with(read, || {
+        const NAME: &str = "Ajedrez de prueba";
+        let controller = sampled("all");
+        controller.ui().window.setAlphaValue(0.0);
+        let group = || {
+            let state = controller.state();
+            state.monitor.process(joined.0).map(|process| process.group)
+        };
+        wait_until("the process is not seen", || {
+            controller.refresh();
+            group().is_some()
+        });
+        let row = Row::Group(group().unwrap());
+        for text in [NAME, "Chess"] {
+            controller.apply_search(text);
+            assert!(shown_rows(&controller).contains(&row), "not found: {text}");
+        }
+        controller.apply_search(NAME);
+        assert!(shown_rows(&controller) == [row]);
+        let table = &controller.ui().outline;
+        let cell = table.viewAtColumn_row_makeIfNecessary(0, 0, true).unwrap();
+        let cell = cell.downcast::<NSTableCellView>().unwrap();
+        // SAFETY: the cell keeps its text field.
+        let text = unsafe { cell.textField() }.unwrap().stringValue();
+        assert!(text.to_string() == NAME, "the row has another name");
+        assert!(web::row_name(&controller, row).as_deref() == Some("Chess"));
+        for (row, label) in [(row, texts::NAME), (Row::Process(joined.0), texts::APP)] {
+            let (text, _) = info::preview(&controller, row).unwrap();
+            let line = format!("{label}: {NAME}");
+            assert!(text.lines().any(|found| found == line), "{label}");
+        }
+
+        // What the sheets that quit it would say.
+        let project = || {
+            let state = controller.state();
+            state.monitor.process(joined.0)?.project
+        };
+        wait_until("the repository is not seen", || {
+            controller.refresh();
+            project().is_some()
+        });
+        let (question, _, app) = quit::preview(&controller, row).unwrap();
+        assert!(question.contains(NAME) && app.as_deref() == Some(NAME));
+        let row = Row::Project(project().unwrap());
+        let (_, info, _) = quit::preview(&controller, row).unwrap();
+        assert!(info.contains(&texts::app_keeps_running(NAME)));
+        controller.show_app(group().unwrap());
+        assert!(reopen::preview(&controller, joined.0).as_deref() == Some(NAME));
+
+        controller.apply_search("");
+        controller.ui().window.orderOut(None);
+        let_go(&controller);
+    });
 }
 
 fn shown_rows(controller: &Controller) -> Vec<Row> {
@@ -675,6 +802,66 @@ fn the_selector_fits(mtm: MainThreadMarker) {
     }
 }
 
+/// What a cell draws, without a window.
+fn drawn(cell: &NSTableCellView) -> Vec<u8> {
+    let bounds = cell.bounds();
+    let image = cell.bitmapImageRepForCachingDisplayInRect(bounds).unwrap();
+    cell.cacheDisplayInRect_toBitmapImageRep(bounds, &image);
+    image.TIFFRepresentation().unwrap().to_vec()
+}
+
+/// Names that differ only at their end are drawn differently at the default
+/// width, also in a cell that had another name before.
+fn long_names_keep_their_end(mtm: MainThreadMarker) {
+    // What the outline takes from the column for a row two levels down.
+    const INDENT: f64 = 40.0;
+    let make = || Col::Name.make_cell(Col::Name.width() - INDENT, mtm);
+    let write = |cell: &NSTableCellView, name: &str| {
+        // SAFETY: reading the outlet set up in `Col::make_cell`.
+        let text = unsafe { cell.textField() }.unwrap();
+        text.setStringValue(&NSString::from_str(name));
+        text.intrinsicContentSize().width > text.frame().size.width
+    };
+    let reused = make();
+    let helper = "Acme Browser Helper (Beta Renderer)";
+    let ends = [
+        "Acme Browser Helper (Beta Renderer, Extension)",
+        "Acme Browser Helper (Beta Renderer) — Abandoned",
+        "Acme Browser Helper (Beta Renderer) — new-menu",
+    ];
+    let mut seen: Vec<Vec<u8>> = Vec::new();
+    for name in [helper].into_iter().chain(ends) {
+        let new = make();
+        assert!(write(&new, name), "{name} fits, and proves nothing");
+        assert!(!write(&reused, "Acme"));
+        write(&reused, name);
+        let image = drawn(&new);
+        assert!(image == drawn(&reused), "{name} in a reused cell");
+        assert!(!seen.contains(&image), "{name} looks like another name");
+        seen.push(image);
+    }
+}
+
+/// Only the names are cut in the middle, in the cells of the real table.
+fn only_names_are_cut_in_the_middle(controller: &Controller) {
+    let outline = &controller.ui().outline;
+    let columns = outline.tableColumns();
+    assert!(outline.numberOfRows() > 0 && columns.len() > 1);
+    for (index, column) in columns.iter().enumerate() {
+        let view = outline
+            .viewAtColumn_row_makeIfNecessary(index as isize, 0, true)
+            .unwrap();
+        let cell = view.downcast::<NSTableCellView>().unwrap();
+        // SAFETY: reading the outlet set up in `Col::make_cell`.
+        let text = unsafe { cell.textField() }.unwrap();
+        let expected = match Col::from_identifier(&column.identifier()).unwrap() {
+            Col::Name => NSLineBreakMode::ByTruncatingMiddle,
+            _ => NSLineBreakMode::ByTruncatingTail,
+        };
+        assert_eq!(text.lineBreakMode(), expected, "column {index}");
+    }
+}
+
 fn main() {
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -694,6 +881,8 @@ fn main() {
         "a sample of the visible window has no apps"
     );
 
+    long_names_keep_their_end(mtm);
+    only_names_are_cut_in_the_middle(&controller);
     tab_reaches_the_graphs(&controller, &[GraphKind::Cpu, GraphKind::Memory]);
 
     the_menu_bar_item_keeps_the_app(&controller);
@@ -704,6 +893,7 @@ fn main() {
     controller.set_menu_bar(false, false);
     the_menu_shares_the_sample_of_the_window();
     apps_with_only_extensions_have_their_row();
+    an_app_of_apple_has_the_name_finder_gives_it();
 
     // Another view brings its own graph.
     let cpu = VIEWS.iter().find(|view| view.key == "cpu").unwrap();

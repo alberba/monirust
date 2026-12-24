@@ -256,7 +256,7 @@ mod tests {
                 };
                 assert_eq!(Some(Cpu::new(app.cpu)), figure(app.id));
                 assert_eq!(figure(app.id), figure(row));
-                assert_eq!(app.name, monitor.group(app.id).unwrap().name);
+                assert_eq!(app.name, monitor.group(app.id).unwrap().shown_name);
             }
         }
     }

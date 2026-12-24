@@ -415,8 +415,7 @@ mod tests {
 
     #[test]
     fn only_a_page_with_exactly_that_name_is_read() {
-        let folder = std::env::temp_dir().join(format!("monirust-manual-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::test_folder::TestFolder::new();
         for file in ["Lampd.8", "bulbd.1", "wickd.1", "wickd.8", "waxd.5"] {
             std::fs::write(folder.join(file), "").unwrap();
         }
@@ -430,7 +429,6 @@ mod tests {
             found("wickd"),
             found("waxd"),
         ];
-        std::fs::remove_dir_all(&folder).unwrap();
         assert_eq!(
             answers,
             [Some("8"), None, None, None, Some("1"), Some("8"), None]
