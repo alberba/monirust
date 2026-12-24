@@ -661,7 +661,13 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
     let name = format!("monirust-report-{}.sh", std::process::id());
     let folder = TestFolder::new();
     let script = folder.join(&name);
-    fs::write(&script, "while :; do /bin/sleep 300; done\n").expect("write script");
+    // Waits by itself, as a program it started would outlive it, and only for
+    // a while, in case these tests are killed.
+    let pipe = folder.join("pipe");
+    let made = output(Command::new("/usr/bin/mkfifo").arg(&pipe));
+    assert!(made.status.success(), "{}", stderr(&made));
+    let wait = format!("read -r -t 300 _ <> '{}'; :", pipe.display());
+    fs::write(&script, &wait).expect("write script");
     let shell = SleepGuard::spawn_program(
         Path::new("/bin/bash"),
         &[script.to_str().unwrap(), "--password=hunter2"],
@@ -669,10 +675,8 @@ fn list_names_a_shell_after_its_script_and_never_prints_its_arguments() {
 
     let table = run_cli(&["list", "--expand", "--filter", &name]);
     let json = run_cli(&["list", "--json", "--filter", &name]);
-    let inline = SleepGuard::spawn_program(
-        Path::new("/bin/bash"),
-        &["-c", "read -r _ < /dev/zero; : hunter2"],
-    );
+    let inline =
+        SleepGuard::spawn_program(Path::new("/bin/bash"), &["-c", &format!("{wait} hunter2")]);
     let whole = run_cli(&["list", "--expand"]);
 
     let table = stdout(&table);

@@ -73,6 +73,17 @@ fn a_folder_goes_with_its_test_also_when_it_fails() {
 }
 
 #[test]
+fn a_new_folder_that_cannot_be_used_is_removed() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = TestFolder::new();
+    let closed = parent.join("closed");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(crate::test_folder::claim(&closed).is_err());
+    assert!(!closed.exists());
+}
+
+#[test]
 fn only_folders_of_tests_that_ended_are_leftovers() {
     use crate::test_folder::{is_leftover, make, open, remove_leftovers};
     use std::fs;
@@ -139,6 +150,43 @@ fn waits_for_input_to_close() {
     let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
 }
 
+/// Seconds a helper stays when its test does not stop it, if not the usual.
+const LIMIT: &str = "MONIRUST_TEST_LIMIT";
+
+/// Makes macOS end this helper after a while, as nobody else does once the
+/// test program is killed. It holds too after running another program.
+fn end_alone() {
+    let limit = std::env::var(LIMIT).ok().and_then(|text| text.parse().ok());
+    // SAFETY: it only sets a timer, whose signal nothing here handles.
+    unsafe { libc::alarm(limit.unwrap_or(300)) };
+}
+
+#[test]
+fn helpers_end_when_nobody_stops_them() {
+    use std::os::unix::process::ExitStatusExt;
+    let helpers = ["", "stubborn_", "changing_", "stdout_to_file_"].map(|kind| {
+        let name = format!("test_support::{kind}sleeper");
+        let mut command = Command::new(own_executable());
+        command.args(["--exact", &name, "--ignored"]);
+        command.env(LIMIT, "1").stdin(std::process::Stdio::null());
+        command
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        (name, spawn(&mut command))
+    });
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let ended = helpers.map(|(name, mut child)| {
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = child.kill();
+        (name, child.wait().unwrap().signal())
+    });
+    for (name, signal) in ended {
+        assert_eq!(signal, Some(libc::SIGALRM), "{name}");
+    }
+}
+
 /// The process [`spawn_orphan`] starts in the background. Ignored so a
 /// normal test run never reaches it; it only exists to be spawned as a
 /// non-system executable (the kernel hides the environment of system
@@ -146,6 +194,7 @@ fn waits_for_input_to_close() {
 #[test]
 #[ignore = "helper process for orphan tests"]
 fn sleeper() {
+    end_alone();
     loop {
         std::thread::sleep(Duration::from_secs(60));
     }
@@ -155,6 +204,7 @@ fn sleeper() {
 #[test]
 #[ignore = "helper process for orphan tests"]
 fn stubborn_sleeper() {
+    end_alone();
     // SAFETY: installing SIG_IGN needs no handler state.
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
@@ -175,6 +225,7 @@ extern "C" fn request_program_change(_signal: libc::c_int) {
 #[ignore = "helper process for orphan tests"]
 fn changing_sleeper() {
     use std::os::unix::process::CommandExt;
+    end_alone();
     // SAFETY: the handler only sets an atomic flag.
     unsafe {
         libc::signal(
@@ -199,6 +250,7 @@ extern "C" fn request_stdout_switch(_signal: libc::c_int) {
 #[test]
 #[ignore = "helper process for orphan tests"]
 fn stdout_to_file_sleeper() {
+    end_alone();
     // SAFETY: the handler only sets an atomic flag.
     unsafe {
         libc::signal(
