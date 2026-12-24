@@ -66,6 +66,9 @@ pub struct TrackedProcess {
     pub name: String,
     /// What it runs, when that says more than `name` (see [`naming`]).
     running: Option<String>,
+    /// The name shown while another process of its app that runs the same file
+    /// is its parent.
+    helper: Option<String>,
     pub path: Option<String>,
     /// What it does, for a macOS process we know, in whatever group it is.
     pub known: Option<&'static Known>,
@@ -182,17 +185,24 @@ pub struct TrackedProcess {
 
 /// Whether to read the arguments and environment of a process of our user:
 /// it may need attribution (not in an app bundle), may be abandoned (its
-/// parent is launchd) or may run a script that names it (Python lives in a
-/// bundle of its own).
+/// parent is launchd), may run a script that names it (Python lives in a
+/// bundle of its own) or may be one of an app's helpers, named after its role.
+/// What is read for a name changes nothing else: the bundle a process lives in
+/// decides its group first, and only a child of launchd can be abandoned.
 fn needs_strings(name: &str, path: Option<&str>, ppid: pid_t) -> bool {
-    ppid == 1 || naming::is_interpreter(name) || path.and_then(group::user_facing_bundle).is_none()
+    ppid == 1
+        || naming::is_interpreter(name)
+        || path.is_none_or(|path| {
+            group::user_facing_bundle(path).is_none() || naming::is_app_helper(name, path)
+        })
 }
 
 impl TrackedProcess {
     /// Name shown for the process: what it runs, or else its executable.
     /// Private script names can appear here, so it never leaves the Mac.
     pub fn display_name(&self) -> &str {
-        self.running.as_deref().unwrap_or(&self.name)
+        let better = self.helper.as_deref().or(self.running.as_deref());
+        better.unwrap_or(&self.name)
     }
 
     /// The branch checked out where it works, or the short commit, when others
@@ -708,10 +718,7 @@ impl Filter {
         self.pid == Some(process.pid)
             || self.matches(&process.name)
             || process.branch().is_some_and(|branch| self.matches(branch))
-            || process
-                .running
-                .as_deref()
-                .is_some_and(|running| self.matches(running))
+            || self.matches(process.display_name())
     }
 }
 
@@ -1452,16 +1459,22 @@ impl Monitor {
             .map(|disk| bytes_per_second(disk.bytes_written, now.saturating_sub(started_ns)));
         let read_strings = info.uid == self.uid && needs_strings(&name, path.as_deref(), info.ppid);
         let strings = read_strings.then(|| sys::process_strings(pid));
+        let channel = path.as_deref().and_then(naming::channel_app);
+        let called = channel.unwrap_or(&name);
         let mut running = None;
         let (args, bundle_id, starter_app, strings_read) = match strings.flatten() {
             Some(strings) => {
-                running = running_name(&name, &strings, identity, || sys::identity(pid));
+                running = running_name(called, &strings, identity, || sys::identity(pid));
                 let bundle_id = strings.bundle_id.filter(|id| !id.is_empty());
                 let starter_app = bundle_id.as_deref().and_then(bundle::resolve);
                 (Some(strings.args), bundle_id, starter_app, true)
             }
             None => (None, None, None, false),
         };
+        let running = running.or_else(|| channel.map(str::to_owned)).or_else(|| {
+            let path = path.as_deref()?;
+            naming::extension_name(&name, || self.explanations.point(path))
+        });
         self.fresh_state.push(Fresh {
             running,
             identity,
@@ -1609,6 +1622,7 @@ impl Monitor {
                     uid: process.uid,
                     name: process.name,
                     running,
+                    helper: None,
                     path: process.path,
                     known,
                     group: id,
@@ -1673,6 +1687,26 @@ impl Monitor {
             if let Some(process) = self.processes.get_mut(&pid) {
                 process.parent_identity = parent_identity;
             }
+            self.name_helper(pid);
+        }
+    }
+
+    /// Tells a process of an app from the one of the same file that started
+    /// it. For when its parent is first known or changes.
+    fn name_helper(&mut self, pid: pid_t) {
+        let helper = self.processes.get(&pid).and_then(|process| {
+            let path = process.path.as_deref()?;
+            let parent = self.parent(process)?;
+            let group = self.groups.get(&process.group)?;
+            let same = parent.path.as_deref() == Some(path)
+                && group::user_facing_bundle(path)
+                    .is_some_and(|bundle| group.key.bundle() == Some(bundle));
+            // Not from the name shown, which can say Helper from before.
+            let own = process.running.as_deref().unwrap_or(&process.name);
+            same.then(|| naming::helper_name(&process.name, own))?
+        });
+        if let Some(process) = self.processes.get_mut(&pid) {
+            process.helper = helper;
         }
     }
 
@@ -1764,6 +1798,7 @@ impl Monitor {
                 process.uid = info.uid;
                 process.parent_identity = parent_identity;
             }
+            self.name_helper(pid);
         }
     }
 
@@ -3400,6 +3435,7 @@ mod tests {
     use crate::abandoned::DescriptorKind;
     use crate::lang::{self, Lang};
     use crate::test_support::{self, Stdio};
+    use std::os::fd::AsRawFd;
 
     fn descriptor_kinds(pid: pid_t) -> [DescriptorKind; 3] {
         let descriptors = sys::standard_descriptors(pid);
@@ -4882,6 +4918,7 @@ mod tests {
                 uid: 501,
                 name,
                 running: None,
+                helper: None,
                 path: Some(path.to_owned()),
                 known,
                 group,
@@ -5400,11 +5437,190 @@ mod tests {
     fn arguments_are_read_for_interpreters_inside_bundles() {
         let python = "/opt/python/Resources/Python.app/Contents/MacOS/Python";
         assert!(needs_strings("Python", Some(python), 40));
-        let helper = "/Applications/Acme.app/Contents/MacOS/Acme Helper";
-        assert!(!needs_strings("Acme Helper", Some(helper), 40));
-        assert!(needs_strings("Acme Helper", Some(helper), 1));
+        let app = "/Applications/Acme.app/Contents/MacOS/Acme";
+        assert!(!needs_strings("Acme", Some(app), 40));
+        assert!(needs_strings("Acme", Some(app), 1));
         assert!(needs_strings("tool", Some("/opt/bin/tool"), 40));
         assert!(needs_strings("tool", None, 40));
+    }
+
+    #[test]
+    fn arguments_are_read_for_the_helpers_of_an_app() {
+        for path in [
+            "/Applications/Acme.app/Contents/MacOS/Acme Helper (Beta)",
+            "/Applications/Acme.app/Contents/Frameworks/Engine.framework/Helpers/EngineProcess.app/Contents/MacOS/EngineProcess",
+        ] {
+            let name = path.rsplit('/').next().unwrap();
+            assert!(needs_strings(name, Some(path), 40), "{path}");
+        }
+        for path in [
+            "/Applications/Acme.app/Contents/MacOS/Acme",
+            "/Applications/Acme.app/Contents/Resources/bin/tool",
+            "/Applications/Acme.app/Contents/XPCServices/Sync.xpc/Contents/MacOS/Sync",
+        ] {
+            let name = path.rsplit('/').next().unwrap();
+            assert!(!needs_strings(name, Some(path), 40), "{path}");
+        }
+    }
+
+    /// A helper of an invented app that says in its environment that Finder
+    /// started it, with nothing at the other end of its input and output.
+    #[test]
+    fn a_role_names_a_helper_without_moving_it_or_marking_it_abandoned() {
+        let folder = std::env::temp_dir().join(format!("monirust-role-{}", std::process::id()));
+        let bundle = folder.join("Acme.app");
+        std::fs::create_dir_all(bundle.join("Contents/MacOS")).unwrap();
+        let helper = bundle.join("Contents/MacOS/Acme Helper");
+        std::fs::copy(std::env::current_exe().unwrap(), &helper).unwrap();
+        let mut child = crate::test_support::spawn(
+            std::process::Command::new(&helper)
+                .args(["--exact", "test_support::sleeper", "--ignored"])
+                .args(["--test-threads=1", "--"])
+                .args(["--type=gpu-process", "--token=hunter2"])
+                .env("__CFBundleIdentifier", "com.apple.finder")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped()),
+        );
+        let output = child.stdout.as_ref().unwrap().as_raw_fd();
+        let started = test_support::wait_for_test_started(output, "test_support::sleeper");
+        drop((child.stdin.take(), child.stdout.take(), child.stderr.take()));
+        let pid = child.id() as pid_t;
+        let mut monitor = Monitor::new();
+        monitor.refresh(Needs::NONE);
+        monitor.refresh(Needs::NONE);
+        let ended = child.try_wait();
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert!(started, "the helper did not start");
+        assert!(matches!(ended, Ok(None)), "the helper ended: {ended:?}");
+        let process = monitor.process(pid).unwrap();
+        assert_eq!(process.display_name(), "Acme Helper (GPU)");
+        assert_eq!(process.web_search_name(), "Acme Helper");
+        assert!(process.strings_read, "nothing reads them again");
+        assert!(!process.abandoned);
+        let group = monitor.group(process.group).unwrap();
+        assert_eq!((group.kind(), &*group.name), (Kind::App, "Acme"));
+    }
+
+    #[test]
+    fn only_the_same_file_started_inside_an_app_is_its_helper() {
+        const ACME: &str = "/Applications/Acme.app/Contents/MacOS/Acme";
+        let mut monitor = fake_monitor();
+        let app = |bundle: &str| Key::App(bundle.to_owned());
+        add_group(&mut monitor, 20, app("/Applications/Acme.app"), &[]);
+        add_group(&mut monitor, 21, app("/Applications/Lamps.app"), &[]);
+        for (pid, group, path) in [
+            (30, 20, ACME),
+            (31, 20, ACME),
+            // Opened on its own.
+            (32, 20, ACME),
+            // Another file, and one of the app's group outside its bundle.
+            (33, 20, "/Applications/Acme.app/Contents/MacOS/tool"),
+            (34, 20, "/opt/bin/tool"),
+            (35, 20, "/opt/bin/tool"),
+            // In another group, or in no app.
+            (36, 21, ACME),
+            (37, 5, "/opt/bin/tool"),
+            (38, 5, "/opt/bin/tool"),
+            // Another process has had its parent's pid since.
+            (39, 20, ACME),
+        ] {
+            add_process(&mut monitor, pid, group, path, None, None);
+        }
+        for (pid, parent) in [
+            (31, 30),
+            (33, 30),
+            (34, 30),
+            (35, 34),
+            (36, 30),
+            (38, 37),
+            (39, 30),
+        ] {
+            start_from(&mut monitor, pid, parent);
+        }
+        let reused = Identity {
+            unique_id: 3,
+            version: 1,
+        };
+        monitor.processes.get_mut(&39).unwrap().parent_identity = Some(reused);
+        // Again when a parent changes, which leaves the rest as they are.
+        for pid in (30..40).chain(30..40) {
+            monitor.name_helper(pid);
+        }
+        let shown = |pid| monitor.processes[&pid].display_name();
+        assert_eq!(shown(31), "Acme (Helper)");
+        for pid in [30, 32, 36, 39] {
+            assert_eq!(shown(pid), "Acme", "{pid}");
+        }
+        for pid in [33, 34, 35, 37, 38] {
+            assert_eq!(shown(pid), "tool", "{pid}");
+        }
+        // Both names find it, and the web only hears of the executable.
+        let process = &monitor.processes[&31];
+        assert!(Filter::new("(helper)").matches_process(process));
+        assert!(Filter::new("acme").matches_process(process));
+        assert_eq!(process.web_search_name(), "Acme");
+        // One that says its role already keeps it.
+        let process = monitor.processes.get_mut(&31).unwrap();
+        process.helper = None;
+        process.running = Some("Acme (GPU)".to_owned());
+        monitor.name_helper(31);
+        assert_eq!(monitor.processes[&31].display_name(), "Acme (GPU)");
+    }
+
+    /// An invented app whose executable is named after a channel and starts
+    /// itself. The second one is a helper only while the first is there.
+    #[test]
+    fn a_helper_takes_the_name_of_its_app_when_its_parent_exits() {
+        let folder = std::env::temp_dir().join(format!("monirust-helper-{}", std::process::id()));
+        let programs = folder.join("Acme.app/Contents/MacOS");
+        std::fs::create_dir_all(&programs).unwrap();
+        let program = programs.join("stable");
+        std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+        let mut first = crate::test_support::spawn(
+            std::process::Command::new(&program)
+                .args(["--exact", "test_support::starts_itself", "--ignored"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        );
+        // Closing it ends the second one, also when this test panics.
+        let input = first.stdin.take();
+        let first_pid = first.id() as pid_t;
+        let mut monitor = Monitor::new();
+        let mut names_when = |ready: &dyn Fn(&Monitor) -> Option<pid_t>| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            loop {
+                monitor.refresh(Needs::NONE);
+                if let Some(second) = ready(&monitor) {
+                    let name = |pid| Some(monitor.process(pid)?.display_name().to_owned());
+                    return Some((second, name(first_pid), name(second)));
+                }
+                if std::time::Instant::now() > deadline {
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let together = names_when(&|monitor| {
+            let second = monitor.processes().find(|other| other.ppid == first_pid)?;
+            Some(second.pid)
+        });
+        let _ = first.kill();
+        let _ = first.wait();
+        let alone = together.as_ref().and_then(|&(second, ..)| {
+            names_when(&|monitor| (monitor.process(second)?.ppid != first_pid).then_some(second))
+        });
+        drop(input);
+        let _ = std::fs::remove_dir_all(&folder);
+        let (_, app, helper) = together.expect("the app started itself");
+        assert_eq!(app.as_deref(), Some("Acme"));
+        assert_eq!(helper.as_deref(), Some("Acme (Helper)"));
+        let (_, app, helper) = alone.expect("the second one outlived the first");
+        assert_eq!(app, None);
+        assert_eq!(helper.as_deref(), Some("Acme"));
     }
 
     #[test]

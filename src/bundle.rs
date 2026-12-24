@@ -36,9 +36,8 @@ fn cache() -> &'static Mutex<HashMap<String, Entry>> {
 
 /// Bundle path of the installed, user-facing app with `identifier`, if any.
 ///
-/// A bundle identifier that belongs to a system agent under
-/// `/System/Library/` (Dock, Control Center…) is rejected the same way rule
-/// 1 rejects its bundle, except Finder.
+/// A bundle identifier that belongs to a system agent (Dock, Control Center…)
+/// is rejected the same way rule 1 rejects its bundle.
 pub fn resolve(identifier: &str) -> Option<String> {
     if identifier.is_empty() {
         return None;

@@ -642,8 +642,8 @@ Each process goes to the first rule that matches:
 | 6 | none of the above | a group named after the executable |
 
 Agents that macOS ships as bundles under `/System/Library/`, such as Dock or
-Control Center, do not count as apps under rule 1; Finder does. Their bundle
-identifiers are ignored under rule 4 too.
+Control Center, or updates on its own under `/Library/Apple/` do not count as apps
+under rule 1; Finder does. Their bundle identifiers are ignored under rule 4 too.
 
 Rule 2 is why a system service working for your browser is charged to the
 browser, and rule 3 is why everything you start from a terminal is charged to
@@ -798,11 +798,27 @@ little about what is running:
 | Named only after a version | what the program calls itself (`argv[0]`), if it is one plain name or an absolute path without spaces | `2.1.357` → `claude` |
 | `node`, `python`, `ruby`, `perl`, `sh`, `bash`, `zsh` | the file name of the script, when it comes first | `node` → `e2e-server.mjs` |
 | The same, running a tool monirust knows | the tool, with its subcommand when that is known too | `node` → `playwright test` |
-| Started with a Chromium `--type=` | the executable and its role | `chrome-headless-shell (GPU)` |
+| Started with a known Chromium `--type=`, as the helpers of many apps are | the executable and its role | `Acme Helper` → `Acme Helper (GPU)` |
+| Started by a browser for one of its extensions, unless it is a tool inside an app | the executable and Browser Extension | `acme` → `acme (Browser Extension)` |
+| An app's own, named after a release channel (`stable`, `beta`, `nightly`…) | the name of the app | `stable` → `Acme` |
+| Inside an app, started by another process of the same file | the name and Helper, while that process runs | `Acme` → `Acme (Helper)` |
+| An app extension with a generic name | the executable and what it is for: Notifications, Siri, Widget or Share | `ServiceExtension` → `ServiceExtension (Notifications)` |
+
+The roles are GPU, Renderer, Utility, Plugin, Zygote and Crash Handler. A utility
+that monirust knows says what it is for instead: Network, Storage, Audio, Video
+Capture or Tracing; and a renderer that runs browser extensions adds Extension. A
+name that ends in parentheses gets the role inside them, as in
+`Acme Helper (Beta, GPU)`, and one that already says its role stays as it is.
+
+What an extension is for is read once from its bundle, never in a folder that
+macOS guards. Programs outside any app, such as system extensions, keep their
+name.
 
 **Arguments are never shown as they are**, because they can hold passwords and
-tokens. A script gives its name only when it is the first thing after the
-interpreter; monirust does not interpret options. With any option before it, as
+tokens. A role is always monirust's own word for a value it knows, and the address
+of a browser extension is left out. A
+script gives its name only when it is the first thing after the interpreter;
+monirust does not interpret options. With any option before it, as
 in `python -u app.py` or `node --inspect app.js`, or when the interpreter has
 changed its own title, the row shows the executable's
 name, as it does for inline code (`-e`, `-c`), an address or anything else in
