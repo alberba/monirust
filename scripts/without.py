@@ -21,9 +21,8 @@ Makes each change in a throwaway copy of this checkout, uncommitted edits
 included, runs the tests there and says in one line what they answered:
 
   RED           a test failed, and which: the safeguard has a test
-  GREEN         every test passed: nothing notices that it is gone
-  NOT BUILT     every test passed, but they do not include a file of the change:
-                choose other tests
+  GREEN         every test passed: nothing notices that it is gone. A note says
+                when cargo does not list a file among the sources of these tests
   NOT COMPILED  the change says nothing about the tests: write it otherwise
   NO END        no test had failed when the time limit ended the run
 
@@ -42,6 +41,8 @@ included, runs the tests there and says in one line what they answered:
 
   TESTS         What to run, as `cargo test` takes it (default: every test):
                 -- --lib quit::    -- --test cli
+                The tests inside src/app/ need --bin monirust. Those of tests/
+                build it too, but do not run them
   --seconds N   Time limit of each run of the tests (default 120)
   --output      Print also what cargo said
 
@@ -327,16 +328,18 @@ class Run:
         return found + names    # Those of a target that did not end.
 
 
-def not_built(folder, paths):
-    """Those of `paths` that no build in this copy has included."""
-    # Cargo lists there the sources of each target. That a change compiled
-    # nothing would not do: putting back the change before it also compiles.
-    built = {"Cargo.toml", "Cargo.lock"}
-    for listing in glob.glob(os.path.join(folder, "target/*/deps/*.d")):
-        for line in read(listing).splitlines():
-            if line.endswith(":"):
-                built.add(os.path.normpath(line[:-1]))
-    return [path for path in paths if path not in built]
+def not_listed(folder, paths):
+    """Those of `paths` that cargo does not list as sources of a build in this
+    copy. Only for a note: a test can also read a file when it runs."""
+    # That a change compiled nothing would not do: putting back the change
+    # before it also compiles.
+    tree, listed = os.path.join(folder, "tree"), set()
+    for listing in glob.glob(os.path.join(folder, "target/**/*.d"), recursive=True):
+        if os.path.isfile(listing):
+            for line in read(listing).splitlines():
+                if line.endswith(":"):
+                    listed.add(os.path.realpath(os.path.join(tree, line[:-1])))
+    return [path for path in paths if os.path.realpath(os.path.join(tree, path)) not in listed]
 
 
 def test(folder, tests, seconds, show, changed=()):
@@ -365,8 +368,9 @@ def test(folder, tests, seconds, show, changed=()):
         raise Failure("no test has that name")
     counted = f"{sum(passed)} tests" if passed else "the tests"
     detail = f"{counted} passed in {time.monotonic() - start:.0f} s"
-    if missing := not_built(folder, changed):
-        return "NOT BUILT", f"{detail}, without {', '.join(missing)}"
+    if missing := not_listed(folder, changed):
+        detail += (f"; cargo does not list {', '.join(missing)} among the sources of these tests: "
+                   "check that they can see it")
     return "GREEN", detail
 
 
