@@ -2823,7 +2823,7 @@ fn fill(cell: &NSTableCellView, col: Col, row: Row, state: &mut State) {
 /// be read.
 fn app_icon(bundle: &str) -> Retained<NSImage> {
     let workspace = NSWorkspace::sharedWorkspace();
-    if disk::may_read(bundle) {
+    if disk::may_read_icon(bundle) {
         return workspace.iconForFile(&NSString::from_str(bundle));
     }
     #[expect(deprecated, reason = "its successor needs one more dependency")]

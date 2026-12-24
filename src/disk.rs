@@ -6,12 +6,37 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use crate::launch_items::is_apple_cryptex;
-use crate::project;
+use crate::{known, project};
 
 /// Whether what is at `path` can be read, wherever its links lead. Ask before
 /// any disk access that follows links, `stat` included.
 pub fn may_read(path: &str) -> bool {
     project::can_read(path) || leads_to_cryptex(path)
+}
+
+/// Whether AppKit can read what the bundle at `path` declares: it follows any
+/// link inside. The file is in one of these places; the last one is that of an
+/// app for iPad.
+pub fn may_read_declaration(path: &str) -> bool {
+    ["Contents", ".", "Resources", "WrappedBundle"]
+        .iter()
+        .all(|folder| may_read(&format!("{path}/{folder}/Info.plist")))
+}
+
+/// The same for the icon of the app at `path`: the one it declares, the one in
+/// its catalogue, or one that someone gave it in Finder.
+pub fn may_read_icon(path: &str) -> bool {
+    if !may_read_declaration(path) {
+        return false;
+    }
+    let contents = Path::new(path).join("Contents");
+    let declared = known::declaration(&contents).and_then(|info| info.string("CFBundleIconFile"));
+    let resources = format!("{path}/Contents/Resources");
+    let named = declared.is_none_or(|name| {
+        // The extension can be left out.
+        may_read(&format!("{resources}/{name}")) && may_read(&format!("{resources}/{name}.icns"))
+    });
+    named && may_read(&format!("{resources}/Assets.car")) && may_read(&format!("{path}/Icon\r"))
 }
 
 /// Whether `path` is in one of the volumes macOS keeps for its own apps, or
@@ -104,6 +129,48 @@ mod tests {
         assert!(!may_read("/Users/nobody-here/Documents/X.app"));
         assert!(!may_read("relative/X.app"));
         assert!(may_read(&root.path("not-there")));
+    }
+
+    #[test]
+    fn links_inside_an_app_count() {
+        let root = Scratch::new("inside");
+        let app = |name: &str| {
+            let app = root.path(&format!("{name}.app"));
+            fs::create_dir_all(format!("{app}/Contents/Resources")).unwrap();
+            let info =
+                "<plist><dict><key>CFBundleIconFile</key><string>Face</string></dict></plist>";
+            fs::write(format!("{app}/Contents/Info.plist"), info).unwrap();
+            app
+        };
+        let whole = app("whole");
+        assert!(may_read_declaration(&whole) && may_read_icon(&whole));
+        for (index, inside) in [
+            "Contents",
+            "Contents/Info.plist",
+            "Info.plist",
+            "Resources",
+            "WrappedBundle",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let app = app(&format!("declares{index}"));
+            let link = format!("{app}/{inside}");
+            let _ = fs::rename(&link, root.path(&format!("old{index}")));
+            symlink("/dev", &link).unwrap();
+            assert!(!may_read_declaration(&app), "{inside}");
+            assert!(!may_read_icon(&app), "{inside}");
+        }
+        for (index, inside) in ["Face", "Face.icns", "Assets.car"].iter().enumerate() {
+            let app = app(&format!("icon{index}"));
+            symlink("/dev/null", format!("{app}/Contents/Resources/{inside}")).unwrap();
+            assert!(may_read_declaration(&app), "{inside}");
+            assert!(!may_read_icon(&app), "{inside}");
+        }
+        let app = app("finder");
+        symlink("/dev/null", format!("{app}/Icon\r")).unwrap();
+        assert!(!may_read_icon(&app));
+        assert!(may_read_icon("/Applications/Safari.app"));
     }
 
     #[test]

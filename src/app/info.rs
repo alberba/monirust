@@ -1064,15 +1064,16 @@ fn is_there(path: &str) -> bool {
 }
 
 fn bundle_info(path: &str) -> (Option<String>, Option<String>) {
-    // Also when the file itself is a link.
-    if !disk::may_read(&format!("{path}/Contents/Info.plist")) {
+    if !disk::may_read_declaration(path) {
         return (None, None);
     }
     let Some(bundle) = NSBundle::bundleWithPath(&NSString::from_str(path)) else {
         return (None, None);
     };
+    // Without the translations, which are more files that could be links.
+    let info = bundle.infoDictionary();
     let string_key = |key: &NSString| -> Option<String> {
-        let value = bundle.objectForInfoDictionaryKey(key)?;
+        let value = info.as_ref()?.objectForKey(key)?;
         let text = value.downcast_ref::<NSString>()?.to_string();
         (!text.is_empty()).then_some(text)
     };

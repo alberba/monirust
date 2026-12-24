@@ -175,14 +175,14 @@ fn extension_contents(path: &str) -> Option<&Path> {
         .then_some(contents)
 }
 
-/// The extension point that the bundle with these `contents` says it extends.
-pub(crate) fn declared_point(contents: &Path) -> Option<String> {
+/// What the `Info.plist` in `folder` says.
+pub(crate) fn declaration(folder: &Path) -> Option<plist::Dictionary> {
     // Anyone can put anything there: a pipe would wait for a writer, and a huge
     // file would fill the memory.
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
-        .open(contents.join("Info.plist"))
+        .open(folder.join("Info.plist"))
         .ok()?;
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_DECLARATION {
@@ -191,7 +191,12 @@ pub(crate) fn declared_point(contents: &Path) -> Option<String> {
     let mut data = Vec::new();
     // It can grow after its length was read.
     file.take(MAX_DECLARATION).read_to_end(&mut data).ok()?;
-    let info = plist::parse(&data)?;
+    plist::parse(&data)
+}
+
+/// The extension point that the bundle with these `contents` says it extends.
+pub(crate) fn declared_point(contents: &Path) -> Option<String> {
+    let info = declaration(contents)?;
     [
         ("NSExtension", "NSExtensionPointIdentifier"),
         ("EXAppExtensionAttributes", "EXExtensionPointIdentifier"),
