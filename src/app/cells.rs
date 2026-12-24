@@ -296,7 +296,13 @@ impl Col {
                 | NSAutoresizingMaskOptions::ViewMinYMargin
                 | NSAutoresizingMaskOptions::ViewMaxYMargin,
         );
-        text.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+        text.setLineBreakMode(if self == Col::Name {
+            // The end tells helpers apart, and holds the branch or the mark of
+            // an abandoned process.
+            NSLineBreakMode::ByTruncatingMiddle
+        } else {
+            NSLineBreakMode::ByTruncatingTail
+        });
         text.setUsesSingleLineMode(true);
         let size = NSFont::systemFontSize();
         if self.is_numeric() {
