@@ -30,11 +30,10 @@ Usage: scripts/try-window.sh COMMAND
                             Instructions, CPU and memory, over 60 seconds by
                             default, 12 at least; fails when a window was
                             covered or, with `closed`, when it was sampled as
-                            if it were not. Compare two builds by their
-                            instructions, as CPU also varies with the clock
-                            speed and the kind of core. Both vary with what the
-                            Mac does, and more just after opening: measure
-                            again, and trust no difference within the spread
+                            if it were not. Compare two builds by the median
+                            of their instructions. The mean follows the odd
+                            costly refresh, and CPU also varies with the clock
+                            speed and the kind of core
   stop RUN                  Quit the copy and remove all it left
   self-test                 Check the rule that decides what `press` refuses
   clean                     Remove what earlier runs of this script left, and
@@ -244,7 +243,7 @@ measure() {
 		[[ $copy == this || -d $dir/$copy ]] || continue
 		pid=$(pid_of "$copy")
 		copies+=("$copy")
-		processes+=("$copy=$pid")
+		processes+=("$copy=$pid=$dir/$copy/log")
 		[[ -z $closed ]] || continue
 		# One beside the other enough for both to be seen, and in front.
 		driver place "$pid" $((60 + ${#copies[@]} * 120)) $((80 + ${#copies[@]} * 120)) ||
@@ -253,7 +252,7 @@ measure() {
 	sleep 6    # What moving them costs is not measured.
 	for copy in "${copies[@]}"; do before+=("$(refreshes "$copy")"); done
 	driver measure "$seconds" "${processes[@]}"
-	seconds=$((seconds / 6 * 6))
+	seconds=$((seconds / 2 * 2))
 	for copy in "${copies[@]}"; do
 		count=$(($(refreshes "$copy") - before[number]))
 		counts+=("$count")
@@ -262,7 +261,7 @@ measure() {
 			((count == 0)) || bad="the window of '$copy' was sampled $count times"
 			continue
 		fi
-		echo "$copy: refreshed $count times of $((seconds / 2))"
+		echo "$copy: refreshed $count times, $((seconds / 2)) expected at least"
 		# Nine of ten, and one that falls on the edge.
 		(((count + 1) * 20 >= seconds * 9)) || bad="the window of '$copy' was covered, hidden or slow"
 	done
