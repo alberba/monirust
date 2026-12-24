@@ -190,8 +190,9 @@ impl Parts<'_> {
     fn judge_loose_files(&self, folder: &Path) -> Option<()> {
         self.reach(folder, "CodeResources")?;
         if let Some(loose) = self.reach(folder, "_CodeSignature")? {
-            for file in std::fs::read_dir(loose).into_iter().flatten().flatten() {
-                self.step(&file.path())?;
+            // Its files can be opened by name also when it cannot be listed.
+            for file in std::fs::read_dir(loose).ok()? {
+                self.step(&file.ok()?.path())?;
             }
         }
         Some(())
@@ -700,6 +701,22 @@ mod tests {
             bundle.link_out(part);
             assert_eq!(bundle.classify(""), None, "{part}");
         }
+    }
+
+    #[test]
+    fn a_loose_signature_that_cannot_be_listed_leaves_it_unread() {
+        use std::os::unix::fs::PermissionsExt;
+        let bundle = Bundle::new();
+        bundle.link_out("Contents/_CodeSignature/CodeDirectory");
+        let loose = bundle.at("Contents/_CodeSignature");
+        let set_mode = |mode| {
+            fs::set_permissions(&loose, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        set_mode(0o311);
+        let signature = bundle.classify("");
+        // So that the folder can be removed.
+        set_mode(0o755);
+        assert_eq!(signature, None);
     }
 
     #[test]
