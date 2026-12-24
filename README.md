@@ -339,9 +339,9 @@ copy is left untouched and the sheet says what went wrong. The checksum proves
 the download is intact, not who made it: releases are unsigned apart from an
 ad hoc signature.
 
-Running from outside a writable `.app` bundle, such as `cargo run`, cannot
-replace itself; the sheet shows the install command to run by hand instead of
-the Update button. The Homebrew cask declares `auto_updates true`, so the app
+Running from outside a writable `.app` bundle, such as `cargo run`, or from a
+folder that macOS guards or another volume, cannot replace itself; the sheet
+shows the install command to run by hand instead of the Update button. The Homebrew cask declares `auto_updates true`, so the app
 and Homebrew coexist.
 
 ### Build from source
