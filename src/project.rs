@@ -14,6 +14,9 @@ use std::io::{ErrorKind, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::rc::Rc;
 
+use objc2::rc::autoreleasepool;
+use objc2_foundation::NSString;
+
 use crate::sys;
 
 /// Samples an answer is reused for (~1 min at the two-second interval), so
@@ -460,9 +463,15 @@ fn main_git_dir(git_dir: &str) -> Option<&str> {
 }
 
 /// Whether macOS may guard `path`, by its name alone: a private folder of
-/// any user's home. Case is ignored, as the disk ignores it.
+/// any user's home, however the disk lets it be written, or a path that does
+/// not say where it leads.
 fn is_private(path: &str, homes: &[String]) -> bool {
     let path = without_data_volume(path);
+    // `/.vol/<device>/<inode>`, `/.nofollow/…` and `/.resolve/…` reach any
+    // folder. A later macOS can add others, and no work is kept there.
+    if path.starts_with("/.") {
+        return true;
+    }
     let in_any_home =
         below(path, "/Users").and_then(|user| user.split_once('/').map(|(_, rest)| rest));
     let mut in_homes = homes
@@ -473,15 +482,48 @@ fn is_private(path: &str, homes: &[String]) -> bool {
         let first = rest.split('/').next().unwrap_or(rest);
         PRIVATE_FOLDERS
             .iter()
-            .any(|folder| folder.eq_ignore_ascii_case(first))
+            .any(|folder| same_name(folder, first))
     })
+}
+
+/// Whether the disk may take one name for the other. In doubt they are the
+/// same: a dotless `ı` counts as an `i`.
+fn same_name(one: &str, other: &str) -> bool {
+    if one.is_ascii() && other.is_ascii() {
+        return one.eq_ignore_ascii_case(other);
+    }
+    // Most names differ here already. What follows an ASCII letter can put an
+    // accent on it, but never turns it into another letter.
+    let differ = match (one.as_bytes().first(), other.as_bytes().first()) {
+        (Some(a), Some(b)) => a.is_ascii() && b.is_ascii() && !a.eq_ignore_ascii_case(b),
+        _ => true,
+    };
+    !differ && (one == other || folded(one) == folded(other))
+}
+
+/// `name` without what the disk ignores: case, in every script and with
+/// letters such as `ſ` and `ﬁ`, and whether accents are composed.
+fn folded(name: &str) -> String {
+    let apart = autoreleasepool(|_| {
+        NSString::from_str(name)
+            .decomposedStringWithCanonicalMapping()
+            .to_string()
+    });
+    // The upper case brings together `ſ` and `s`, or `ß` and `ss`; the lower
+    // case before it, `ẞ` and `ß`.
+    apart
+        .chars()
+        .flat_map(char::to_lowercase)
+        .flat_map(char::to_uppercase)
+        .flat_map(char::to_lowercase)
+        .collect()
 }
 
 /// Whether `path` is on the startup disk, given every mount point: other
 /// volumes can be removable or on the network, wherever they are mounted.
 fn on_startup_disk(path: &str, mounts: &[String]) -> bool {
     let path = without_data_volume(path);
-    if path.eq_ignore_ascii_case("/Volumes") || below(path, "/Volumes").is_some() {
+    if same_path(path, "/Volumes") || below(path, "/Volumes").is_some() {
         return false;
     }
     !mounts.iter().any(|mount| {
@@ -491,15 +533,32 @@ fn on_startup_disk(path: &str, mounts: &[String]) -> bool {
         // The kernel names some mounts through the data volume, such as
         // `/System/Volumes/Data/home`.
         let mount = without_data_volume(mount);
-        path.eq_ignore_ascii_case(mount) || below(path, mount).is_some()
+        same_path(path, mount) || below(path, mount).is_some()
     })
 }
 
 /// What follows `folder` in `path`, if `path` is inside it.
 fn below<'p>(path: &'p str, folder: &str) -> Option<&'p str> {
-    let start = path.get(..folder.len())?;
-    let rest = path[folder.len()..].strip_prefix('/')?;
-    start.eq_ignore_ascii_case(folder).then_some(rest)
+    let mut rest = path.strip_prefix('/')?;
+    for name in folder.strip_prefix('/')?.split('/') {
+        let (first, after) = rest.split_once('/')?;
+        if !same_name(first, name) {
+            return None;
+        }
+        rest = after;
+    }
+    Some(rest)
+}
+
+fn same_path(one: &str, other: &str) -> bool {
+    let (mut one, mut other) = (one.split('/'), other.split('/'));
+    loop {
+        match (one.next(), other.next()) {
+            (None, None) => return true,
+            (Some(a), Some(b)) if same_name(a, b) => {}
+            _ => return false,
+        }
+    }
 }
 
 /// Whether `folder` is the home folder, one that contains it, or the root.
@@ -507,14 +566,14 @@ fn contains_home(folder: &str, homes: &[String]) -> bool {
     folder == "/"
         || homes
             .iter()
-            .any(|home| home.eq_ignore_ascii_case(folder) || below(home, folder).is_some())
+            .any(|home| same_path(home, folder) || below(home, folder).is_some())
 }
 
 /// `/System/Volumes/Data/Users/…` is another name for `/Users/…`.
 fn without_data_volume(path: &str) -> &str {
-    // The disk ignores case.
     match below(path, sys::DATA_VOLUME) {
-        Some(_) => &path[sys::DATA_VOLUME.len()..],
+        // From the slash before it.
+        Some(rest) => &path[path.len() - rest.len() - 1..],
         None => path,
     }
 }
@@ -886,6 +945,127 @@ mod tests {
         }
         // A home folder outside /Users.
         assert!(is_private("/home/eve/Desktop/x", &["/home/eve".to_owned()]));
+    }
+
+    #[test]
+    fn a_path_that_hides_where_it_leads_is_refused() {
+        use std::os::unix::fs::{MetadataExt, symlink};
+        let root = Folder::new("hidden-way");
+        root.repository("shop");
+        let shop = root.path("shop");
+        let folder = fs::metadata(&shop).unwrap();
+        let by_number = format!("/.vol/{}/{}", folder.dev(), folder.ino());
+        let mut finder = Finder::new(None);
+        assert!(matches!(
+            finder.find_written(&shop, 1),
+            Found::Repository(..)
+        ));
+        for path in [
+            by_number,
+            format!("/.nofollow{shop}"),
+            format!("/.resolve/1{shop}"),
+        ] {
+            // The place is invented, so the kernel can be asked.
+            assert!(fs::metadata(&path).is_ok(), "{path} leads somewhere");
+            assert_eq!(look(&path), Found::Nothing, "{path}");
+            assert_eq!(finder.find_written(&path, 1), Found::Nothing, "{path}");
+            assert_eq!(read_head(&format!("{path}/.git"), &[], &[]), None, "{path}");
+            let link = root.path("link");
+            symlink(&path, &link).unwrap();
+            for path in [
+                path.clone(),
+                format!("{}{path}", sys::DATA_VOLUME),
+                format!("/opt/..{path}"),
+                format!("{path}/../../../../../opt/tool"),
+                link.clone(),
+            ] {
+                assert!(!leads_to_allowed(&path, &[], &[]), "{path}");
+            }
+            fs::remove_file(&link).unwrap();
+        }
+        assert!(allowed("/opt/.vol/1/2", &[], &[]), "only at the root");
+    }
+
+    #[test]
+    fn names_are_compared_as_the_disk_does() {
+        // Only the last pair differs for the disk, and is refused in doubt.
+        for (index, (one, other, same_on_disk)) in [
+            ("Downloads", "download\u{17f}", true),
+            ("Desktop", "Des\u{212a}top", true),
+            ("System", "Sy\u{fb06}em", true),
+            ("jos\u{e9}", "JOSE\u{301}", true),
+            ("\u{1ec7}", "e\u{302}\u{323}", true),
+            ("stra\u{df}e", "STRASSE", true),
+            ("stra\u{df}e", "STRA\u{1e9e}E", true),
+            ("\u{3c3}\u{3c2}", "\u{3a3}\u{3a3}", true),
+            ("\u{434}\u{43e}\u{43c}", "\u{414}\u{41e}\u{41c}", true),
+            ("\u{d55c}", "\u{1112}\u{1161}\u{11ab}", true),
+            ("Pictures", "P\u{131}ctures", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let root = Folder::new(&format!("same-name-{index}"));
+            root.folder(one);
+            let found = fs::metadata(root.path(other)).is_ok();
+            assert_eq!(found, same_on_disk, "{one} {other}, the disk");
+            assert!(same_name(one, other), "{one} {other}");
+            assert!(same_name(other, one), "{other} {one}");
+        }
+        let root = Folder::new("other-name");
+        for (one, other) in [
+            ("jose", "jos\u{e9}"),
+            ("Documents", "Documents\u{301}"),
+            ("Documents", "Docu\u{200b}ments"),
+            ("Documents", "\u{ff24}ocuments"),
+            ("dise\u{f1}o", "disen\u{303}ador"),
+            ("\u{65e5}\u{672c}", "\u{65e5}\u{8a18}"),
+        ] {
+            root.folder(one);
+            assert!(fs::metadata(root.path(other)).is_err(), "{one} {other}");
+            assert!(!same_name(one, other), "{one} {other}");
+        }
+    }
+
+    #[test]
+    fn a_guarded_folder_is_known_in_any_spelling() {
+        let homes = [alice(), vec!["/home/jos\u{e9}".to_owned()]].concat();
+        let mounts = ["/".to_owned(), "/Users/alice/a\u{f1}o".to_owned()];
+        let look = |path: &str| allowed(path, &homes, &mounts);
+        for path in [
+            "/Users/alice/Download\u{17f}/x",
+            "/Users/alice/Des\u{212a}top",
+            "/U\u{17f}ers/bob/Documents/x",
+            "/home/jose\u{301}/Documents/x",
+            "/home/JOS\u{c9}/Mu\u{17f}ic/../code",
+            "/Sy\u{fb06}em/Volumes/Data/Users/bob/Documents/x",
+            "/Volume\u{17f}/Backup/x",
+            "/Users/alice/an\u{303}o/x",
+            "/Users/alice/A\u{d1}O",
+        ] {
+            assert!(!look(path), "{path}");
+        }
+        for path in [
+            "/Users/alice/a\u{f1}os/x",
+            "/Users/alice/dise\u{f1}o/Documents",
+            "/Users/alice/M\u{fa}sica/x",
+            "/home/jose\u{301}/c\u{f3}digo",
+            "/Users/jos\u{e9}/\u{65e5}\u{672c}/\u{434}\u{43e}\u{43c}",
+        ] {
+            assert!(look(path), "{path}");
+        }
+        assert!(contains_home("/home/jose\u{301}", &homes));
+        assert!(contains_home("/HOME", &homes));
+        assert_eq!(
+            without_data_volume("/Sy\u{fb06}em/Volumes/Data/opt/x"),
+            "/opt/x"
+        );
+        // Folders with accents or in other scripts are still read.
+        let root = Folder::new("scripts");
+        for name in ["dise\u{f1}o", "disen\u{303}ador", "\u{65e5}\u{672c}"] {
+            root.repository(name);
+            assert_eq!(repository(&root.path(name)).name, name);
+        }
     }
 
     #[test]
